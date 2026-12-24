@@ -61,3 +61,20 @@ Lors de la première connexion à l'application, utilisez les identifiants du co
 - **Identifiant :** `administrateur`
 - **Mot de passe :** `administrateur` *(modifiable via la variable d'environnement `ADMIN_DEFAULT_PASSWORD` ou depuis l'interface d'administration après connexion)*
 
+---
+
+## 6. Mise à jour sécurisée sans perte de données (avec sauvegarde automatique)
+
+Utilisez ce script pour sauvegarder le dossier `data/`, récupérer la dernière version depuis GitHub sans conflit et restaurer vos données existantes avant de redémarrer le conteneur :
+
+```bash
+cd /opt/arch
+docker compose down
+BACKUP="/opt/arch_data_backup_$(date +%Y%m%d_%H%M%S)"
+cp -a data "$BACKUP"
+git fetch origin
+git reset --hard origin/main
+rm -rf data && cp -a "$BACKUP" data
+docker compose up -d --build
+```
+
