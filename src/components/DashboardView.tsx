@@ -169,7 +169,7 @@ export function DashboardView({
           </p>
           <div className="mt-2.5 space-y-1.5">
             <div className="flex items-center justify-between text-xs font-medium text-zinc-600 dark:text-zinc-400">
-              <span>Capacité indicative (5 Go)</span>
+              <span>Capacité indicative</span>
               <span className="font-mono-tabular text-zinc-900 dark:text-zinc-100">{storageUsagePct}%</span>
             </div>
             <div className="h-1.5 w-full rounded-xs bg-zinc-200 dark:bg-zinc-800 overflow-hidden">
