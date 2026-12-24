@@ -98,6 +98,7 @@ export function AdminUsersView({ currentUser, sites, onCurrentUserUpdated, onToa
   const [isAdmin, setIsAdmin] = useState(false);
   const [isActive, setIsActive] = useState(true);
   const [permissions, setPermissions] = useState<UserPermissions>({ ...DEFAULT_READER_PERMS });
+  const [workSiteMode, setWorkSiteMode] = useState<'all' | 'specific'>('all');
   const [scopeMode, setScopeMode] = useState<'all' | 'restricted'>('all');
   const [allowedSiteIds, setAllowedSiteIds] = useState<string[]>([]);
   const [allowedClassificationIds, setAllowedClassificationIds] = useState<string[]>([]);
@@ -136,6 +137,7 @@ export function AdminUsersView({ currentUser, sites, onCurrentUserUpdated, onToa
     setIsAdmin(false);
     setIsActive(true);
     setPermissions({ ...DEFAULT_READER_PERMS });
+    setWorkSiteMode('all');
     setScopeMode('all');
     setAllowedSiteIds([]);
     setAllowedClassificationIds([]);
@@ -154,8 +156,10 @@ export function AdminUsersView({ currentUser, sites, onCurrentUserUpdated, onToa
     setIsAdmin(u.isAdmin);
     setIsActive(u.isActive);
     setPermissions(withDerivedStructure({ ...u.permissions }));
+    const nextAllowedSites = [...(u.allowedSiteIds || [])];
+    setWorkSiteMode(!u.isAdmin && u.scopeMode === 'restricted' && nextAllowedSites.length > 0 ? 'specific' : 'all');
     setScopeMode(u.scopeMode);
-    setAllowedSiteIds([...(u.allowedSiteIds || [])]);
+    setAllowedSiteIds(nextAllowedSites);
     setAllowedClassificationIds([...(u.allowedClassificationIds || [])]);
     setAllowedCompanyIds([...(u.allowedCompanyIds || [])]);
     setAllowedSubCompanyIds([...(u.allowedSubCompanyIds || [])]);
@@ -175,6 +179,41 @@ export function AdminUsersView({ currentUser, sites, onCurrentUserUpdated, onToa
     setter((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]));
   };
 
+  const handleSelectWorkSiteMode = (mode: 'all' | 'specific') => {
+    setWorkSiteMode(mode);
+    if (mode === 'all') {
+      setAllowedSiteIds([]);
+      if (
+        allowedClassificationIds.length === 0 &&
+        allowedCompanyIds.length === 0 &&
+        allowedSubCompanyIds.length === 0
+      ) {
+        setScopeMode('all');
+      }
+    } else {
+      setScopeMode('restricted');
+    }
+  };
+
+  const handleToggleWorkSite = (siteId: string) => {
+    setAllowedSiteIds((prev) => {
+      const next = prev.includes(siteId) ? prev.filter((id) => id !== siteId) : [...prev, siteId];
+      if (next.length > 0) {
+        setWorkSiteMode('specific');
+        setScopeMode('restricted');
+      }
+      return next;
+    });
+  };
+
+  const handleToggleScopeSite = (siteId: string) => {
+    setAllowedSiteIds((prev) => {
+      const next = prev.includes(siteId) ? prev.filter((id) => id !== siteId) : [...prev, siteId];
+      setWorkSiteMode(next.length > 0 ? 'specific' : 'all');
+      return next;
+    });
+  };
+
   const toggleMonthGroupsScope = (subIds: string[]) => {
     const allChecked = subIds.length > 0 && subIds.every((id) => allowedSubCompanyIds.includes(id));
     setAllowedSubCompanyIds((prev) => {
@@ -189,10 +228,14 @@ export function AdminUsersView({ currentUser, sites, onCurrentUserUpdated, onToa
 
   const handleSave = async (e: FormEvent) => {
     e.preventDefault();
+    if (!isAdmin && workSiteMode === 'specific' && allowedSiteIds.length === 0) {
+      onToast('error', 'Veuillez sélectionner au moins un site d’activité ou choisir « Tous les sites ».');
+      return;
+    }
     setSaving(true);
     try {
       const normalizedPerms = isAdmin ? ALL_TRUE_PERMS : withDerivedStructure(permissions);
-      const restricted = !isAdmin && scopeMode === 'restricted';
+      const restricted = !isAdmin && (workSiteMode === 'specific' || scopeMode === 'restricted');
 
       if (editingUser) {
         const res = await api.updateUser(editingUser.id, {
@@ -258,13 +301,22 @@ export function AdminUsersView({ currentUser, sites, onCurrentUserUpdated, onToa
   };
 
   const summarizeScope = (u: UserProfile) => {
-    if (u.isAdmin || u.scopeMode === 'all') return 'Toute l’arborescence';
+    if (u.isAdmin || u.scopeMode === 'all') return 'Tous les sites';
     const parts: string[] = [];
-    if (u.allowedSiteIds?.length) parts.push(`${u.allowedSiteIds.length} site${u.allowedSiteIds.length > 1 ? 's' : ''}`);
+    if (u.allowedSiteIds?.length) {
+      const names = u.allowedSiteIds
+        .map((id) => sites.find((s) => s.id === id)?.name)
+        .filter((name): name is string => Boolean(name));
+      parts.push(
+        names.length > 0
+          ? names.join(', ')
+          : `${u.allowedSiteIds.length} site${u.allowedSiteIds.length > 1 ? 's' : ''}`
+      );
+    }
     if (u.allowedClassificationIds?.length) parts.push(`${u.allowedClassificationIds.length} clas.`);
     if (u.allowedCompanyIds?.length) parts.push(`${u.allowedCompanyIds.length} ass.`);
     if (u.allowedSubCompanyIds?.length) parts.push(`${u.allowedSubCompanyIds.length} grp./ctr.`);
-    return parts.length ? `Restreint (${parts.join(' · ')})` : 'Restreint (aucun accès)';
+    return parts.length ? parts.join(' · ') : 'Restreint (aucun accès)';
   };
 
   return (
@@ -297,7 +349,7 @@ export function AdminUsersView({ currentUser, sites, onCurrentUserUpdated, onToa
                 <tr className="bg-zinc-100 dark:bg-zinc-800/80 border-b border-zinc-300 dark:border-zinc-700 text-xs font-bold text-zinc-800 dark:text-zinc-200">
                   <th className="py-3 px-5">Utilisateur</th>
                   <th className="py-3 px-4">Rôle & Permissions</th>
-                  <th className="py-3 px-4">Périmètre</th>
+                  <th className="py-3 px-4">Site(s) d’activité</th>
                   <th className="py-3 px-4">Statut</th>
                   <th className="py-3 px-4 text-right">Créé le</th>
                   <th className="py-3 px-5 text-right">Actions</th>
@@ -455,6 +507,80 @@ export function AdminUsersView({ currentUser, sites, onCurrentUserUpdated, onToa
                 </label>
               </div>
 
+              {/* Site d'activité */}
+              <div className="space-y-3 p-4 rounded-md border border-zinc-300 dark:border-zinc-700 bg-zinc-50/70 dark:bg-zinc-950">
+                <div className="flex items-center gap-2">
+                  <MapPin className="w-4 h-4 text-brand shrink-0" />
+                  <h3 className="text-xs font-bold text-zinc-950 dark:text-zinc-50">
+                    Site d’activité
+                  </h3>
+                </div>
+
+                {isAdmin ? (
+                  <p className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
+                    Tous les sites (les administrateurs travaillent sur l’ensemble des sites).
+                  </p>
+                ) : (
+                  <>
+                    <div className="flex flex-wrap items-center gap-5 text-sm font-medium">
+                      <label className="inline-flex items-center gap-2 cursor-pointer">
+                        <input
+                          type="radio"
+                          name="workSiteMode"
+                          checked={workSiteMode === 'all'}
+                          onChange={() => handleSelectWorkSiteMode('all')}
+                        />
+                        <span className="text-zinc-900 dark:text-zinc-100">Tous les sites</span>
+                      </label>
+                      <label className="inline-flex items-center gap-2 cursor-pointer">
+                        <input
+                          type="radio"
+                          name="workSiteMode"
+                          checked={workSiteMode === 'specific'}
+                          onChange={() => handleSelectWorkSiteMode('specific')}
+                        />
+                        <span className="text-zinc-900 dark:text-zinc-100">Site(s) spécifique(s)</span>
+                      </label>
+                    </div>
+
+                    {workSiteMode === 'specific' && (
+                      <div className="pt-1">
+                        {sites.length === 0 ? (
+                          <p className="text-xs font-medium text-zinc-600 dark:text-zinc-400">
+                            Aucun site disponible.
+                          </p>
+                        ) : (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            {sites.map((site) => {
+                              const checked = allowedSiteIds.includes(site.id);
+                              return (
+                                <label
+                                  key={site.id}
+                                  className={`flex items-center gap-2.5 px-3 py-2 rounded-md border text-xs font-semibold cursor-pointer transition-colors ${
+                                    checked
+                                      ? 'border-brand bg-brand-soft text-brand'
+                                      : 'border-zinc-300 dark:border-zinc-700 bg-white dark:bg-[#161920] text-zinc-900 dark:text-zinc-100 hover:bg-zinc-100/70 dark:hover:bg-zinc-800/60'
+                                  }`}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() => handleToggleWorkSite(site.id)}
+                                    className="rounded border-zinc-400"
+                                  />
+                                  <MapPin className="w-3.5 h-3.5 shrink-0" />
+                                  <span className="truncate">{site.name}</span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+
               {/* Granular permissions matrix */}
               {!isAdmin && (
                 <>
@@ -610,7 +736,11 @@ export function AdminUsersView({ currentUser, sites, onCurrentUserUpdated, onToa
                           type="radio"
                           name="scopeMode"
                           checked={scopeMode === 'all'}
-                          onChange={() => setScopeMode('all')}
+                          onChange={() => {
+                            setScopeMode('all');
+                            setWorkSiteMode('all');
+                            setAllowedSiteIds([]);
+                          }}
                         />
                         <span className="text-zinc-900 dark:text-zinc-100">Accès global (toute l’arborescence)</span>
                       </label>
@@ -654,7 +784,7 @@ export function AdminUsersView({ currentUser, sites, onCurrentUserUpdated, onToa
                                     <input
                                       type="checkbox"
                                       checked={siteChecked}
-                                      onChange={() => toggleIdInList(setAllowedSiteIds, site.id)}
+                                      onChange={() => handleToggleScopeSite(site.id)}
                                     />
                                     <MapPin className="w-3.5 h-3.5 text-brand shrink-0" />
                                     <span className="truncate">{site.name}</span>
@@ -709,9 +839,6 @@ export function AdminUsersView({ currentUser, sites, onCurrentUserUpdated, onToa
                                               />
                                               <Layers className="w-3.5 h-3.5 text-brand shrink-0" />
                                               <span className="truncate">{cls.name}</span>
-                                              <span className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-                                                · {isCentre ? 'Centre' : 'Assurance'}
-                                              </span>
                                             </label>
                                           </div>
 

@@ -572,13 +572,93 @@ const brandUpload = multer({
   },
 });
 
+const SESSION_COOKIE_NAME = 'arch_session';
+const SESSION_TTL_SECONDS = 24 * 60 * 60;
+
+function parseCookieValue(req: Request, name: string): string {
+  const raw = req.headers.cookie;
+  if (!raw) return '';
+  const parts = raw.split(';');
+  for (const part of parts) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === name) {
+      try {
+        return decodeURIComponent(part.slice(idx + 1).trim());
+      } catch {
+        return part.slice(idx + 1).trim();
+      }
+    }
+  }
+  return '';
+}
+
+function isSecureRequest(req: Request): boolean {
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  if (req.secure || forwardedProto === 'https') return true;
+  const origin = String(req.headers.origin || '').toLowerCase();
+  if (origin.startsWith('https://')) return true;
+  const referer = String(req.headers.referer || '').toLowerCase();
+  return referer.startsWith('https://');
+}
+
+function setSessionCookie(req: Request, res: Response, token: string, maxAgeSeconds: number): void {
+  const attrs = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${maxAgeSeconds}`,
+  ];
+  if (isSecureRequest(req)) {
+    attrs.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    attrs.push('SameSite=Strict');
+  }
+  res.setHeader('Set-Cookie', attrs.join('; '));
+}
+
+function isValidCookieCsrf(req: Request): boolean {
+  const xrw = String(req.headers['x-requested-with'] || '').trim().toLowerCase();
+  if (xrw === 'xmlhttprequest') return true;
+  const origin = String(req.headers.origin || '').trim();
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  if (origin && host) {
+    try {
+      const originHost = new URL(origin).host.toLowerCase();
+      if (originHost === host) return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
   const header = req.headers.authorization || '';
-  const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+  const bearerToken = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+  const cookieToken = !bearerToken ? parseCookieValue(req, SESSION_COOKIE_NAME) : '';
+  const token = bearerToken || cookieToken;
+  const usingCookieAuth = !bearerToken && Boolean(cookieToken);
+
   if (!token) {
     res.status(401).json({ error: 'Authentification requise.' });
     return;
   }
+
+  if (usingCookieAuth && !['GET', 'HEAD', 'OPTIONS'].includes(req.method.toUpperCase())) {
+    if (!isValidCookieCsrf(req)) {
+      res.status(403).json({ error: 'Requête non autorisée.' });
+      return;
+    }
+  }
+
   const sessionRow = db
     .prepare(
       `SELECT s.token, s.expires_at, u.*
@@ -589,15 +669,18 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
     .get(token) as any;
 
   if (!sessionRow) {
+    if (usingCookieAuth) setSessionCookie(req, res, '', 0);
     res.status(401).json({ error: 'Session invalide ou expirée.' });
     return;
   }
   if (new Date(sessionRow.expires_at).getTime() < Date.now()) {
     db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+    if (usingCookieAuth) setSessionCookie(req, res, '', 0);
     res.status(401).json({ error: 'Session expirée. Veuillez vous reconnecter.' });
     return;
   }
   if (!sessionRow.is_active) {
+    if (usingCookieAuth) setSessionCookie(req, res, '', 0);
     res.status(403).json({ error: 'Ce compte utilisateur est désactivé.' });
     return;
   }
@@ -631,6 +714,7 @@ function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction): vo
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '5mb' }));
 
   // Public white-label configuration & document types
@@ -704,6 +788,8 @@ async function startServer() {
       details: `Rôle : ${row.role_label}`,
     });
 
+    setSessionCookie(req, res, token, SESSION_TTL_SECONDS);
+
     res.json({
       token,
       user: parseUserRow(row),
@@ -716,6 +802,7 @@ async function startServer() {
     if (req.authToken) {
       db.prepare('DELETE FROM sessions WHERE token = ?').run(req.authToken);
     }
+    setSessionCookie(req, res, '', 0);
     if (req.user) {
       recordAuditLog({
         userId: req.user.id,

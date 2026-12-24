@@ -31,7 +31,6 @@ import {
 } from 'lucide-react';
 import {
   FRENCH_MONTHS,
-  type ClassificationType,
   type ClipboardState,
   type CompanyNode,
   type DocumentFormat,
@@ -49,7 +48,6 @@ import { api, fetchAuthenticatedBlob } from '../lib/api.ts';
 import { downloadDocument, printDocument } from '../lib/documentActions.ts';
 import { formatDateFr, formatLabel, getSuggestedNextYear } from '../lib/format.ts';
 import { PaginationBar } from './PaginationBar.tsx';
-import { ClassificationTypeCheckboxes } from './ClassificationTypeCheckboxes.tsx';
 
 function DocumentThumbnail({ doc }: { doc: DocumentRecord }) {
   const [thumbUrl, setThumbUrl] = useState<string | null>(null);
@@ -188,7 +186,6 @@ export function ExplorerView({
     id: string;
     name: string;
   } | null>(null);
-  const [savingClsType, setSavingClsType] = useState(false);
 
   const canUploadScan = user.isAdmin || user.permissions.uploadScan;
   const canDownload = user.isAdmin || user.permissions.download;
@@ -306,23 +303,6 @@ export function ExplorerView({
   ]
     .filter(Boolean)
     .join(' / ');
-
-  const handleClassificationTypeChange = async (nextType: ClassificationType) => {
-    if (!resolved.classification || resolved.classification.type === nextType || savingClsType) return;
-    setSavingClsType(true);
-    try {
-      await api.updateClassification(resolved.classification.id, { type: nextType });
-      onToast(
-        'success',
-        `Classeur « ${resolved.classification.name} » défini sur ${nextType === 'centre' ? 'Centre' : 'Assurance'}.`
-      );
-      onRefreshAll();
-    } catch (err: any) {
-      onToast('error', err?.message || 'Modification impossible.');
-    } finally {
-      setSavingClsType(false);
-    }
-  };
 
   // Reset to page 1 when switching folder or changing filters/sort
   useEffect(() => {
@@ -696,15 +676,6 @@ export function ExplorerView({
             {level === 'company' && (resolved.company?.name || 'Assurance')}
             {level === 'sub_company' && (resolved.subCompany?.name || (isCentre ? 'Centre' : 'Groupe'))}
           </h1>
-
-          {level === 'root' && resolved.classification && (
-            <ClassificationTypeCheckboxes
-              compact
-              value={resolved.classification.type || 'assurance'}
-              disabled={!canManageClassifications || savingClsType}
-              onChange={handleClassificationTypeChange}
-            />
-          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -776,9 +747,7 @@ export function ExplorerView({
           items={resolved.site.classifications.map((cls) => ({
             id: cls.id,
             title: cls.name,
-            subtitle: `${cls.years.length} année${cls.years.length > 1 ? 's' : ''} · ${
-              cls.type === 'centre' ? 'Centre' : 'Assurance'
-            }`,
+            subtitle: `${cls.years.length} année${cls.years.length > 1 ? 's' : ''}`,
             icon: 'classification',
           }))}
           emptyTitle={`Aucun classeur dans ${resolved.site.name}`}

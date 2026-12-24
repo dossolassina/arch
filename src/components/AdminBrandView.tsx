@@ -83,7 +83,6 @@ export function AdminBrandView({
   const [confirmDeleteSite, setConfirmDeleteSite] = useState<GedSite | null>(null);
 
   // Classeurs CRUD state
-  const [newClassificationSiteId, setNewClassificationSiteId] = useState<string>('');
   const [newClassificationName, setNewClassificationName] = useState('');
   const [newClassificationType, setNewClassificationType] = useState<ClassificationType>('assurance');
   const [creatingClassification, setCreatingClassification] = useState(false);
@@ -117,16 +116,6 @@ export function AdminBrandView({
   const [addingPeriod, setAddingPeriod] = useState(false);
   const [newYearLabel, setNewYearLabel] = useState(String(new Date().getFullYear()));
   const [newMonthNum, setNewMonthNum] = useState(new Date().getMonth() + 1);
-
-  useEffect(() => {
-    if (sites.length === 0) {
-      setNewClassificationSiteId('');
-      return;
-    }
-    if (!sites.some((s) => s.id === newClassificationSiteId)) {
-      setNewClassificationSiteId(sites[0].id);
-    }
-  }, [sites, newClassificationSiteId]);
 
   // Keep selectedClassificationId, selectedYearId & selectedMonthId synchronized
   useEffect(() => {
@@ -266,7 +255,6 @@ export function AdminBrandView({
     try {
       const res = await api.createSite(trimmed);
       setNewSiteName('');
-      setNewClassificationSiteId(res.site.id);
       onToast('success', `Site « ${res.site.name} » créé.`);
       onStructureUpdated();
     } catch (err: any) {
@@ -311,7 +299,7 @@ export function AdminBrandView({
     }
     setCreatingClassification(true);
     try {
-      const targetSiteId = newClassificationSiteId || sites[0]?.id || undefined;
+      const targetSiteId = sites[0]?.id || undefined;
       const res = await api.createClassification(trimmed, newClassificationType, targetSiteId);
       setNewClassificationName('');
       setNewClassificationType('assurance');
@@ -771,22 +759,6 @@ export function AdminBrandView({
 
         <form onSubmit={handleAddClassification} className="space-y-3">
           <div className="flex flex-col lg:flex-row items-stretch lg:items-end gap-3">
-            {sites.length > 0 && (
-              <div className="lg:w-52 space-y-1">
-                <label className="block text-xs font-semibold text-zinc-800 dark:text-zinc-200">Site *</label>
-                <select
-                  value={newClassificationSiteId || sites[0]?.id || ''}
-                  onChange={(e) => setNewClassificationSiteId(e.target.value)}
-                  className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
-                >
-                  {sites.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
             <div className="flex-1 space-y-1">
               <label className="block text-xs font-semibold text-zinc-800 dark:text-zinc-200">
                 Nouveau classeur *

@@ -28,6 +28,7 @@ export function getAuthToken(): string | null {
 
 async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers || {});
+  headers.set('X-Requested-With', 'XMLHttpRequest');
   if (memoryToken) {
     headers.set('Authorization', `Bearer ${memoryToken}`);
   }
@@ -35,7 +36,11 @@ async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T
     headers.set('Content-Type', 'application/json');
   }
 
-  const response = await fetch(path, { ...options, headers });
+  const response = await fetch(path, {
+    ...options,
+    credentials: 'same-origin',
+    headers,
+  });
   if (!response.ok) {
     let message = `Erreur serveur (${response.status})`;
     try {
@@ -53,10 +58,11 @@ export async function fetchAuthenticatedBlob(
   url: string
 ): Promise<{ blob: Blob; contentType: string; filename: string | null }> {
   const headers = new Headers();
+  headers.set('X-Requested-With', 'XMLHttpRequest');
   if (memoryToken) {
     headers.set('Authorization', `Bearer ${memoryToken}`);
   }
-  const response = await fetch(url, { headers });
+  const response = await fetch(url, { credentials: 'same-origin', headers });
   if (!response.ok) {
     let message = 'Impossible de charger le fichier.';
     try {
