@@ -45,6 +45,8 @@ export interface DocumentTypeItem {
   documentCount?: number;
 }
 
+export type ClassificationType = 'assurance' | 'centre';
+
 export interface SubCompanyNode {
   id: string;
   companyId: string;
@@ -64,6 +66,8 @@ export interface MonthNode {
   yearId: string;
   monthNumber: number;
   label: string;
+  directSubCompanyId?: string;
+  documentCount?: number;
   companies: CompanyNode[];
 }
 
@@ -71,6 +75,7 @@ export interface YearNode {
   id: string;
   classificationId: string;
   classificationName?: string;
+  classificationType?: ClassificationType;
   label: string;
   months: MonthNode[];
 }
@@ -78,6 +83,7 @@ export interface YearNode {
 export interface GedClassification {
   id: string;
   name: string;
+  type: ClassificationType;
   sortOrder: number;
   createdAt: string;
   years: YearNode[];
@@ -112,6 +118,7 @@ export interface DocumentRecord {
   // Resolved strict hierarchy breadcrumb fields
   classificationId?: string;
   classificationName?: string;
+  classificationType?: ClassificationType;
   yearId: string;
   yearLabel: string;
   monthId: string;

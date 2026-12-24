@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
-  Building2,
   Edit2,
   FolderPlus,
   Layers,
@@ -16,12 +15,14 @@ import {
 import {
   FRENCH_MONTHS,
   type BrandSettings,
+  type ClassificationType,
   type DocumentTypeItem,
   type GedClassification,
   type YearNode,
 } from '../types/ged.ts';
 import { api } from '../lib/api.ts';
 import { formatFooterLegalText, getSuggestedNextYear } from '../lib/format.ts';
+import { ClassificationTypeCheckboxes } from './ClassificationTypeCheckboxes.tsx';
 
 interface AdminBrandViewProps {
   brand: BrandSettings;
@@ -71,7 +72,9 @@ export function AdminBrandView({
 
   // Classeurs CRUD state
   const [newClassificationName, setNewClassificationName] = useState('');
+  const [newClassificationType, setNewClassificationType] = useState<ClassificationType>('assurance');
   const [creatingClassification, setCreatingClassification] = useState(false);
+  const [updatingClsTypeId, setUpdatingClsTypeId] = useState<string | null>(null);
   const [editingClassificationId, setEditingClassificationId] = useState<string | null>(null);
   const [editingClassificationName, setEditingClassificationName] = useState('');
   const [confirmDeleteClassification, setConfirmDeleteClassification] = useState<GedClassification | null>(null);
@@ -85,17 +88,14 @@ export function AdminBrandView({
   const [resetCountdown, setResetCountdown] = useState(30);
   const resetExecutingRef = useRef(false);
 
-  // Companies & Sub-companies management directly inside Personnalisation
+  // Groups management directly inside Personnalisation
   const [selectedClassificationId, setSelectedClassificationId] = useState<string>('');
   const [selectedYearId, setSelectedYearId] = useState<string>('');
   const [selectedMonthId, setSelectedMonthId] = useState<string>('');
-  const [newCompanyName, setNewCompanyName] = useState('');
-  const [initialSubCompanyName, setInitialSubCompanyName] = useState('');
-  const [creatingCompany, setCreatingCompany] = useState(false);
-
-  const [newSubInputs, setNewSubInputs] = useState<Record<string, string>>({});
-  const [editingCompanyId, setEditingCompanyId] = useState<string | null>(null);
-  const [editingCompanyName, setEditingCompanyName] = useState('');
+  const [newGroupName, setNewGroupName] = useState('');
+  const [creatingGroup, setCreatingGroup] = useState(false);
+  const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
+  const [editingGroupName, setEditingGroupName] = useState('');
   const [addingPeriod, setAddingPeriod] = useState(false);
   const [newYearLabel, setNewYearLabel] = useState(String(new Date().getFullYear()));
   const [newMonthNum, setNewMonthNum] = useState(new Date().getMonth() + 1);
@@ -236,8 +236,9 @@ export function AdminBrandView({
     }
     setCreatingClassification(true);
     try {
-      const res = await api.createClassification(trimmed);
+      const res = await api.createClassification(trimmed, newClassificationType);
       setNewClassificationName('');
+      setNewClassificationType('assurance');
       setSelectedClassificationId(res.classification.id);
       onToast('success', `Classeur « ${res.classification.name} » créé.`);
       onStructureUpdated();
@@ -245,6 +246,23 @@ export function AdminBrandView({
       onToast('error', err?.message || 'Impossible de créer ce classeur.');
     } finally {
       setCreatingClassification(false);
+    }
+  };
+
+  const handleChangeClassificationType = async (cls: GedClassification, nextType: ClassificationType) => {
+    if (cls.type === nextType || updatingClsTypeId === cls.id) return;
+    setUpdatingClsTypeId(cls.id);
+    try {
+      await api.updateClassification(cls.id, { type: nextType });
+      onToast(
+        'success',
+        `Classeur « ${cls.name} » défini sur ${nextType === 'centre' ? 'Centre' : 'Assurance'}.`
+      );
+      onStructureUpdated();
+    } catch (err: any) {
+      onToast('error', err?.message || 'Modification impossible.');
+    } finally {
+      setUpdatingClsTypeId(null);
     }
   };
 
@@ -419,73 +437,57 @@ export function AdminBrandView({
     }
   };
 
-  const handleAddCompany = async (e: FormEvent) => {
+  const activeClsIsCentre = activeClassification?.type === 'centre';
+  const activeMonthGroups = useMemo(
+    () => (activeMonth ? activeMonth.companies.flatMap((c) => c.subCompanies) : []),
+    [activeMonth]
+  );
+
+  const handleAddGroup = async (e: FormEvent) => {
     e.preventDefault();
     if (!selectedMonthId) {
       onToast('error', 'Veuillez d’abord sélectionner ou créer une année et un mois.');
       return;
     }
-    if (newCompanyName.trim().length < 2) {
-      onToast('error', 'Le nom de l’entreprise doit contenir au moins 2 caractères.');
+    if (activeClsIsCentre) return;
+    const trimmed = newGroupName.trim();
+    if (trimmed.length < 2) {
+      onToast('error', 'Le nom du groupe doit contenir au moins 2 caractères.');
       return;
     }
-    setCreatingCompany(true);
+    setCreatingGroup(true);
     try {
-      const created = await api.createCompany(selectedMonthId, newCompanyName.trim());
-      if (initialSubCompanyName.trim().length >= 2) {
-        await api.createSubCompany(created.id, initialSubCompanyName.trim());
-      }
-      setNewCompanyName('');
-      setInitialSubCompanyName('');
-      onToast(
-        'success',
-        initialSubCompanyName.trim().length >= 2
-          ? `Entreprise « ${created.name} » et groupe « ${initialSubCompanyName.trim()} » ajoutés.`
-          : `Entreprise « ${created.name} » ajoutée.`
-      );
+      await api.createSubCompanyForMonth(selectedMonthId, trimmed);
+      setNewGroupName('');
+      onToast('success', `Groupe « ${trimmed} » ajouté.`);
       onStructureUpdated();
     } catch (err: any) {
-      onToast('error', err?.message || 'Impossible d’ajouter cette entreprise.');
+      onToast('error', err?.message || 'Impossible d’ajouter ce groupe.');
     } finally {
-      setCreatingCompany(false);
+      setCreatingGroup(false);
     }
   };
 
-  const handleRenameCompany = async (companyId: string) => {
-    if (editingCompanyName.trim().length < 2) return;
+  const handleRenameGroup = async (groupId: string) => {
+    const trimmed = editingGroupName.trim();
+    if (trimmed.length < 2) return;
     try {
-      await api.renameCompany(companyId, editingCompanyName.trim());
-      setEditingCompanyId(null);
-      onToast('success', 'Entreprise renommée.');
+      await api.renameSubCompany(groupId, trimmed);
+      setEditingGroupId(null);
+      onToast('success', 'Groupe renommé.');
       onStructureUpdated();
     } catch (err: any) {
       onToast('error', err?.message || 'Renommage impossible.');
     }
   };
 
-  const handleDeleteCompany = async (companyId: string, name: string) => {
+  const handleDeleteGroup = async (groupId: string, name: string) => {
     try {
-      await api.deleteCompany(companyId);
-      onToast('info', `Entreprise « ${name} » supprimée.`);
+      await api.deleteSubCompany(groupId);
+      onToast('info', `Groupe « ${name} » supprimé.`);
       onStructureUpdated();
     } catch (err: any) {
       onToast('error', err?.message || 'Suppression impossible.');
-    }
-  };
-
-  const handleAddSubCompany = async (companyId: string) => {
-    const subName = (newSubInputs[companyId] || '').trim();
-    if (subName.length < 2) {
-      onToast('error', 'Le nom du groupe doit contenir au moins 2 caractères.');
-      return;
-    }
-    try {
-      await api.createSubCompany(companyId, subName);
-      setNewSubInputs((prev) => ({ ...prev, [companyId]: '' }));
-      onToast('success', `Groupe « ${subName} » ajouté.`);
-      onStructureUpdated();
-    } catch (err: any) {
-      onToast('error', err?.message || 'Ajout de groupe impossible.');
     }
   };
 
@@ -514,120 +516,152 @@ export function AdminBrandView({
           </h2>
         </div>
 
-        <form onSubmit={handleAddClassification} className="flex flex-col sm:flex-row items-stretch sm:items-end gap-3">
-          <div className="flex-1 space-y-1">
-            <label className="block text-xs font-semibold text-zinc-800 dark:text-zinc-200">
-              Nouveau classeur *
-            </label>
-            <input
-              type="text"
-              required
-              value={newClassificationName}
-              onChange={(e) => setNewClassificationName(e.target.value)}
-              placeholder="ex. Archives RH, Direction Juridique, Comptabilité..."
-              className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
-            />
+        <form onSubmit={handleAddClassification} className="space-y-3">
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-end gap-3">
+            <div className="flex-1 space-y-1">
+              <label className="block text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+                Nouveau classeur *
+              </label>
+              <input
+                type="text"
+                required
+                value={newClassificationName}
+                onChange={(e) => setNewClassificationName(e.target.value)}
+                placeholder="ex. Archives RH, Direction Juridique, Comptabilité..."
+                className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
+              />
+            </div>
+            <div className="space-y-1">
+              <ClassificationTypeCheckboxes
+                value={newClassificationType}
+                onChange={setNewClassificationType}
+                label="Type de classeur"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={creatingClassification}
+              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-md text-sm font-semibold text-white bg-brand disabled:opacity-50 cursor-pointer whitespace-nowrap"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Ajouter le classeur</span>
+            </button>
           </div>
-          <button
-            type="submit"
-            disabled={creatingClassification}
-            className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-md text-sm font-semibold text-white bg-brand disabled:opacity-50 cursor-pointer whitespace-nowrap"
-          >
-            <Plus className="w-4 h-4" />
-            <span>Ajouter le classeur</span>
-          </button>
         </form>
 
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
           {classifications.map((cls) => {
-            const companyTotal = cls.years.reduce(
-              (sum, y) => sum + y.months.reduce((msum, m) => msum + m.companies.length, 0),
+            const isCentre = cls.type === 'centre';
+            const groupTotal = cls.years.reduce(
+              (sum, y) =>
+                sum +
+                y.months.reduce(
+                  (msum, m) => msum + m.companies.reduce((csum, c) => csum + c.subCompanies.length, 0),
+                  0
+                ),
+              0
+            );
+            const docTotal = cls.years.reduce(
+              (sum, y) => sum + y.months.reduce((msum, m) => msum + (m.documentCount ?? 0), 0),
               0
             );
             const isEditing = editingClassificationId === cls.id;
             return (
               <div
                 key={cls.id}
-                className="p-3.5 rounded-md border border-zinc-300 dark:border-zinc-700 bg-zinc-50/70 dark:bg-zinc-900/60 flex items-center justify-between gap-2"
+                className="p-3.5 rounded-md border border-zinc-300 dark:border-zinc-700 bg-zinc-50/70 dark:bg-zinc-900/60 space-y-2.5"
               >
-                {isEditing ? (
-                  <div className="flex-1 flex items-center gap-1.5">
-                    <input
-                      type="text"
-                      value={editingClassificationName}
-                      onChange={(e) => setEditingClassificationName(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault();
-                          handleRenameClassification(cls.id);
-                        }
-                      }}
-                      className="flex-1 min-w-0 px-2.5 py-1 rounded border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => handleRenameClassification(cls.id)}
-                      className="px-2.5 py-1 rounded bg-brand text-white text-xs font-semibold cursor-pointer"
-                    >
-                      OK
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setEditingClassificationId(null)}
-                      className="px-2 py-1 text-xs font-semibold text-zinc-700 dark:text-zinc-300 cursor-pointer"
-                    >
-                      Annuler
-                    </button>
-                  </div>
-                ) : (
-                  <>
-                    <div className="min-w-0">
-                      <p className="font-display text-sm font-bold text-zinc-950 dark:text-zinc-50 truncate">
-                        {cls.name}
-                      </p>
-                      <p className="text-xs font-mono-tabular font-medium text-zinc-600 dark:text-zinc-400 mt-0.5">
-                        {cls.years.length} année{cls.years.length > 1 ? 's' : ''} · {companyTotal} entreprise
-                        {companyTotal > 1 ? 's' : ''}
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-1 shrink-0">
+                <div className="flex items-center justify-between gap-2">
+                  {isEditing ? (
+                    <div className="flex-1 flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        value={editingClassificationName}
+                        onChange={(e) => setEditingClassificationName(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleRenameClassification(cls.id);
+                          }
+                        }}
+                        className="flex-1 min-w-0 px-2.5 py-1 rounded border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
+                      />
                       <button
                         type="button"
-                        onClick={() => {
-                          setEditingClassificationId(cls.id);
-                          setEditingClassificationName(cls.name);
-                        }}
-                        title="Renommer le classeur"
-                        className="p-1.5 rounded text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
+                        onClick={() => handleRenameClassification(cls.id)}
+                        className="px-2.5 py-1 rounded bg-brand text-white text-xs font-semibold cursor-pointer"
                       >
-                        <Edit2 className="w-3.5 h-3.5" />
+                        OK
                       </button>
-                      {classifications.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => setEditingClassificationId(null)}
+                        className="px-2 py-1 text-xs font-semibold text-zinc-700 dark:text-zinc-300 cursor-pointer"
+                      >
+                        Annuler
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="min-w-0">
+                        <p className="font-display text-sm font-bold text-zinc-950 dark:text-zinc-50 truncate">
+                          {cls.name}
+                        </p>
+                        <p className="text-xs font-mono-tabular font-medium text-zinc-600 dark:text-zinc-400 mt-0.5">
+                          {cls.years.length} année{cls.years.length > 1 ? 's' : ''} ·{' '}
+                          {isCentre
+                            ? `${docTotal} document${docTotal > 1 ? 's' : ''}`
+                            : `${groupTotal} groupe${groupTotal > 1 ? 's' : ''}`}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
                         <button
                           type="button"
-                          onClick={() => setConfirmDeleteClassification(cls)}
-                          title="Supprimer le classeur"
-                          className="p-1.5 rounded text-red-600 dark:text-red-400 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer"
+                          onClick={() => {
+                            setEditingClassificationId(cls.id);
+                            setEditingClassificationName(cls.name);
+                          }}
+                          title="Renommer le classeur"
+                          className="p-1.5 rounded text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
                         >
-                          <Trash2 className="w-3.5 h-3.5" />
+                          <Edit2 className="w-3.5 h-3.5" />
                         </button>
-                      )}
-                    </div>
-                  </>
-                )}
+                        {classifications.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteClassification(cls)}
+                            title="Supprimer le classeur"
+                            className="p-1.5 rounded text-red-600 dark:text-red-400 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                <div className="pt-2 border-t border-zinc-200 dark:border-zinc-800">
+                  <ClassificationTypeCheckboxes
+                    compact
+                    value={cls.type || 'assurance'}
+                    disabled={updatingClsTypeId === cls.id}
+                    onChange={(nextType) => handleChangeClassificationType(cls, nextType)}
+                  />
+                </div>
               </div>
             );
           })}
         </div>
       </section>
 
-      {/* SECTION 1: Entreprises & Sous-entreprises management (requested directly in Personnalisation) */}
+      {/* SECTION 1: Gestion des groupes */}
       <section className="p-6 rounded-lg bg-white dark:bg-[#161920] border border-zinc-300 dark:border-zinc-700 space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-zinc-200 dark:border-zinc-800">
           <div className="flex items-center gap-3">
-            <Building2 className="w-5 h-5 text-brand shrink-0" />
+            <Layers className="w-5 h-5 text-brand shrink-0" />
             <h2 className="font-display text-base font-bold text-zinc-950 dark:text-zinc-50">
-              Gestion des entreprises & groupes
+              Gestion des groupes
             </h2>
           </div>
 
@@ -689,9 +723,9 @@ export function AdminBrandView({
           </form>
         )}
 
-        {/* Period picker + Add company form */}
-        <form onSubmit={handleAddCompany} className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
-          <div className="md:col-span-2 space-y-1">
+        {/* Period picker + Add group form */}
+        <form onSubmit={handleAddGroup} className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+          <div className="md:col-span-3 space-y-1">
             <label className="block text-xs font-semibold text-zinc-800 dark:text-zinc-200">Classeur</label>
             <select
               value={selectedClassificationId}
@@ -754,163 +788,121 @@ export function AdminBrandView({
             </select>
           </div>
 
-          <div className="md:col-span-2 space-y-1">
-            <label className="block text-xs font-semibold text-zinc-800 dark:text-zinc-200">
-              Nom de l’entreprise *
-            </label>
-            <input
-              type="text"
-              required
-              value={newCompanyName}
-              onChange={(e) => setNewCompanyName(e.target.value)}
-              placeholder="ex. Groupe Atlas"
-              className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
-            />
-          </div>
+          {!activeClsIsCentre && (
+            <>
+              <div className="md:col-span-3 space-y-1">
+                <label className="block text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+                  Nom du groupe *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={newGroupName}
+                  onChange={(e) => setNewGroupName(e.target.value)}
+                  placeholder="ex. Siège social, Agence Lyon"
+                  className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
+                />
+              </div>
 
-          <div className="md:col-span-2 space-y-1">
-            <label className="block text-xs font-semibold text-zinc-800 dark:text-zinc-200">
-              Groupe
-            </label>
-            <input
-              type="text"
-              value={initialSubCompanyName}
-              onChange={(e) => setInitialSubCompanyName(e.target.value)}
-              placeholder="ex. Siège social"
-              className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
-            />
-          </div>
-
-          <div className="md:col-span-2">
-            <button
-              type="submit"
-              disabled={creatingCompany || !selectedMonthId}
-              className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-md text-sm font-semibold text-white bg-brand disabled:opacity-50 cursor-pointer whitespace-nowrap"
-            >
-              <Plus className="w-4 h-4" />
-              <span>Ajouter</span>
-            </button>
-          </div>
+              <div className="md:col-span-2">
+                <button
+                  type="submit"
+                  disabled={creatingGroup || !selectedMonthId}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-md text-sm font-semibold text-white bg-brand disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>Ajouter</span>
+                </button>
+              </div>
+            </>
+          )}
         </form>
 
-        {/* Existing companies list for the selected period */}
-        {activeMonth && (
+        {/* Existing groups list for the selected period (Assurance) or month summary (Centre) */}
+        {activeMonth && activeClsIsCentre && (
+          <p className="text-sm text-zinc-700 dark:text-zinc-300 p-4 rounded-md border border-zinc-300 dark:border-zinc-700 bg-zinc-50/70 dark:bg-zinc-900/60">
+            Les documents du classeur <strong className="font-semibold text-zinc-950 dark:text-zinc-50">{activeClassification?.name}</strong> sont enregistrés directement dans chaque mois ({activeMonth.documentCount ?? 0} document{(activeMonth.documentCount ?? 0) > 1 ? 's' : ''} en {activeMonth.label} {activeYear?.label}).
+          </p>
+        )}
+
+        {activeMonth && !activeClsIsCentre && (
           <div className="space-y-2.5 pt-2">
             <p className="text-xs font-bold text-zinc-700 dark:text-zinc-300">
-              Entreprises enregistrées en {activeMonth.label} {activeYear?.label} ({activeMonth.companies.length})
+              Groupes enregistrés en {activeMonth.label} {activeYear?.label} ({activeMonthGroups.length})
             </p>
-            {activeMonth.companies.length === 0 ? (
+            {activeMonthGroups.length === 0 ? (
               <p className="text-sm text-zinc-600 dark:text-zinc-400 p-4 rounded-md border border-dashed border-zinc-300 dark:border-zinc-700 text-center">
-                Aucune entreprise dans cette période. Utilisez le formulaire ci-dessus pour en ajouter une.
+                Aucun groupe dans cette période. Utilisez le formulaire ci-dessus pour en ajouter un.
               </p>
             ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                {activeMonth.companies.map((company) => (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                {activeMonthGroups.map((sc) => (
                   <div
-                    key={company.id}
-                    className="p-4 rounded-md border border-zinc-300 dark:border-zinc-700 bg-zinc-50/70 dark:bg-zinc-900/60 space-y-3"
+                    key={sc.id}
+                    className="p-3.5 rounded-md border border-zinc-300 dark:border-zinc-700 bg-zinc-50/70 dark:bg-zinc-900/60 flex items-center justify-between gap-2"
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      {editingCompanyId === company.id ? (
-                        <div className="flex-1 flex items-center gap-2">
-                          <input
-                            type="text"
-                            value={editingCompanyName}
-                            onChange={(e) => setEditingCompanyName(e.target.value)}
-                            className="flex-1 px-2.5 py-1 rounded border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => handleRenameCompany(company.id)}
-                            className="px-2.5 py-1 rounded bg-brand text-white text-xs font-semibold cursor-pointer"
-                          >
-                            OK
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setEditingCompanyId(null)}
-                            className="px-2 py-1 text-xs font-semibold text-zinc-700 dark:text-zinc-300 cursor-pointer"
-                          >
-                            Annuler
-                          </button>
-                        </div>
-                      ) : (
-                        <>
-                          <span className="font-display text-sm font-bold text-zinc-950 dark:text-zinc-50 truncate">
-                            {company.name}
-                          </span>
-                          <div className="flex items-center gap-1 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setEditingCompanyId(company.id);
-                                setEditingCompanyName(company.name);
-                              }}
-                              title="Renommer l’entreprise"
-                              className="p-1.5 rounded text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
-                            >
-                              <Edit2 className="w-3.5 h-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteCompany(company.id, company.name)}
-                              title="Supprimer l’entreprise"
-                              className="p-1.5 rounded text-red-600 dark:text-red-400 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                        </>
-                      )}
-                    </div>
-
-                    {/* Sub-companies list + quick add */}
-                    <div className="space-y-2">
-                      {company.subCompanies.length > 0 ? (
-                        <div className="text-[13px] font-medium text-zinc-800 dark:text-zinc-200 space-y-1">
-                          {company.subCompanies.map((sc) => (
-                            <div
-                              key={sc.id}
-                              className="flex items-center justify-between text-xs py-1 px-2.5 rounded bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800"
-                            >
-                              <span className="font-semibold text-zinc-900 dark:text-zinc-100">{sc.name}</span>
-                              <span className="font-mono-tabular text-zinc-600 dark:text-zinc-400">
-                                {sc.documentCount} doc{sc.documentCount > 1 ? 's' : ''}
-                              </span>
-                            </div>
-                          ))}
-                        </div>
-                      ) : (
-                        <p className="text-xs font-medium text-zinc-600 dark:text-zinc-400">
-                          Aucun groupe (ajoutez-en un pour déposer des documents).
-                        </p>
-                      )}
-
-                      <div className="flex items-center gap-1.5 pt-1">
+                    {editingGroupId === sc.id ? (
+                      <div className="flex-1 flex items-center gap-1.5">
                         <input
                           type="text"
-                          value={newSubInputs[company.id] || ''}
-                          onChange={(e) =>
-                            setNewSubInputs((prev) => ({ ...prev, [company.id]: e.target.value }))
-                          }
+                          value={editingGroupName}
+                          onChange={(e) => setEditingGroupName(e.target.value)}
                           onKeyDown={(e) => {
                             if (e.key === 'Enter') {
                               e.preventDefault();
-                              handleAddSubCompany(company.id);
+                              handleRenameGroup(sc.id);
                             }
                           }}
-                          placeholder="Ajouter un groupe..."
-                          className="flex-1 px-2.5 py-1.5 rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-xs text-zinc-950 dark:text-zinc-50"
+                          className="flex-1 min-w-0 px-2.5 py-1 rounded border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
                         />
                         <button
                           type="button"
-                          onClick={() => handleAddSubCompany(company.id)}
-                          className="px-2.5 py-1.5 rounded text-xs font-semibold border border-zinc-400 dark:border-zinc-600 text-zinc-900 dark:text-zinc-100 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 cursor-pointer whitespace-nowrap"
+                          onClick={() => handleRenameGroup(sc.id)}
+                          className="px-2.5 py-1 rounded bg-brand text-white text-xs font-semibold cursor-pointer"
                         >
-                          + Groupe
+                          OK
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingGroupId(null)}
+                          className="px-2 py-1 text-xs font-semibold text-zinc-700 dark:text-zinc-300 cursor-pointer"
+                        >
+                          Annuler
                         </button>
                       </div>
-                    </div>
+                    ) : (
+                      <>
+                        <div className="min-w-0">
+                          <p className="font-display text-sm font-bold text-zinc-950 dark:text-zinc-50 truncate">
+                            {sc.name}
+                          </p>
+                          <p className="text-xs font-mono-tabular font-medium text-zinc-600 dark:text-zinc-400 mt-0.5">
+                            {sc.documentCount} document{sc.documentCount > 1 ? 's' : ''}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingGroupId(sc.id);
+                              setEditingGroupName(sc.name);
+                            }}
+                            title="Renommer le groupe"
+                            className="p-1.5 rounded text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
+                          >
+                            <Edit2 className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteGroup(sc.id, sc.name)}
+                            title="Supprimer le groupe"
+                            className="p-1.5 rounded text-red-600 dark:text-red-400 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </>
+                    )}
                   </div>
                 ))}
               </div>

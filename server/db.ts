@@ -224,14 +224,53 @@ export function resolveConfinedUploadPath(relativePath: string): string | null {
   return resolved;
 }
 
+export const INTERNAL_COMPANY_NAME = '__default_company__';
+export const CENTRE_LEAF_GROUP_NAME = '__centre_docs__';
+
+export function ensureCentreMonthLeafSubCompany(monthId: string): string {
+  const existing = db
+    .prepare(
+      `SELECT sc.id FROM sub_companies sc
+       JOIN companies c ON c.id = sc.company_id
+       WHERE c.month_id = ? AND sc.name = ?
+       LIMIT 1`
+    )
+    .get(monthId, CENTRE_LEAF_GROUP_NAME) as { id: string } | undefined;
+  if (existing) return existing.id;
+
+  const now = new Date().toISOString();
+  let company = db
+    .prepare('SELECT id FROM companies WHERE month_id = ? AND name = ? LIMIT 1')
+    .get(monthId, INTERNAL_COMPANY_NAME) as { id: string } | undefined;
+  if (!company) {
+    const companyId = createId('co');
+    db.prepare('INSERT INTO companies (id, month_id, name, created_at) VALUES (?, ?, ?, ?)').run(
+      companyId,
+      monthId,
+      INTERNAL_COMPANY_NAME,
+      now
+    );
+    company = { id: companyId };
+  }
+
+  const subId = createId('sub');
+  db.prepare('INSERT INTO sub_companies (id, company_id, name, created_at) VALUES (?, ?, ?, ?)').run(
+    subId,
+    company.id,
+    CENTRE_LEAF_GROUP_NAME,
+    now
+  );
+  return subId;
+}
+
 export function getSubCompanyFolderSegments(subCompanyId: string): string[] | null {
   const row = db
     .prepare(
       `SELECT
         gc.name as classification_name,
+        gc.classification_type as classification_type,
         y.label as year_label,
         m.label as month_label,
-        c.name as company_name,
         sc.name as sub_company_name
        FROM sub_companies sc
        JOIN companies c ON c.id = sc.company_id
@@ -243,20 +282,22 @@ export function getSubCompanyFolderSegments(subCompanyId: string): string[] | nu
     .get(subCompanyId) as
     | {
         classification_name: string;
+        classification_type: string;
         year_label: string;
         month_label: string;
-        company_name: string;
         sub_company_name: string;
       }
     | undefined;
   if (!row) return null;
-  return [
+  const baseSegments = [
     sanitizeFsSegment(row.classification_name, 'Classeur'),
     sanitizeFsSegment(row.year_label, 'Annee'),
     sanitizeFsSegment(row.month_label, 'Mois'),
-    sanitizeFsSegment(row.company_name, 'Entreprise'),
-    sanitizeFsSegment(row.sub_company_name, 'Groupe'),
   ];
+  if (row.classification_type === 'centre') {
+    return baseSegments;
+  }
+  return [...baseSegments, sanitizeFsSegment(row.sub_company_name, 'Groupe')];
 }
 
 export function ensureUploadSubdir(segments: string[]): string | null {
@@ -406,14 +447,19 @@ export function syncUploadDirectoryTree(): void {
   };
 
   // 1. Ensure every level of the DB hierarchy exists in /data/uploads
-  const classifications = db.prepare('SELECT id, name FROM ged_classifications').all() as Array<{
+  const classifications = db
+    .prepare('SELECT id, name, classification_type FROM ged_classifications')
+    .all() as Array<{
     id: string;
     name: string;
+    classification_type: string;
   }>;
   const clsMap = new Map<string, string>();
+  const clsTypeMap = new Map<string, string>();
   for (const cls of classifications) {
     const seg = sanitizeFsSegment(cls.name, 'Classeur');
     clsMap.set(cls.id, seg);
+    clsTypeMap.set(cls.id, cls.classification_type === 'centre' ? 'centre' : 'assurance');
     registerDir([seg]);
   }
 
@@ -423,11 +469,13 @@ export function syncUploadDirectoryTree(): void {
     label: string;
   }>;
   const yearSegMap = new Map<string, string[]>();
+  const yearClsTypeMap = new Map<string, string>();
   for (const y of years) {
     const clsSeg = clsMap.get(y.classification_id);
     if (!clsSeg) continue;
     const segs = [clsSeg, sanitizeFsSegment(y.label, 'Annee')];
     yearSegMap.set(y.id, segs);
+    yearClsTypeMap.set(y.id, clsTypeMap.get(y.classification_id) || 'assurance');
     registerDir(segs);
   }
 
@@ -437,26 +485,23 @@ export function syncUploadDirectoryTree(): void {
     label: string;
   }>;
   const monthSegMap = new Map<string, string[]>();
+  const monthClsTypeMap = new Map<string, string>();
   for (const m of months) {
     const ySegs = yearSegMap.get(m.year_id);
     if (!ySegs) continue;
     const segs = [...ySegs, sanitizeFsSegment(m.label, 'Mois')];
     monthSegMap.set(m.id, segs);
+    monthClsTypeMap.set(m.id, yearClsTypeMap.get(m.year_id) || 'assurance');
     registerDir(segs);
   }
 
-  const companies = db.prepare('SELECT id, month_id, name FROM companies').all() as Array<{
+  const companies = db.prepare('SELECT id, month_id FROM companies').all() as Array<{
     id: string;
     month_id: string;
-    name: string;
   }>;
-  const compSegMap = new Map<string, string[]>();
+  const compMonthMap = new Map<string, string>();
   for (const c of companies) {
-    const mSegs = monthSegMap.get(c.month_id);
-    if (!mSegs) continue;
-    const segs = [...mSegs, sanitizeFsSegment(c.name, 'Entreprise')];
-    compSegMap.set(c.id, segs);
-    registerDir(segs);
+    compMonthMap.set(c.id, c.month_id);
   }
 
   const subCompanies = db.prepare('SELECT id, company_id, name FROM sub_companies').all() as Array<{
@@ -466,11 +511,20 @@ export function syncUploadDirectoryTree(): void {
   }>;
   const subSegMap = new Map<string, string[]>();
   for (const sc of subCompanies) {
-    const cSegs = compSegMap.get(sc.company_id);
-    if (!cSegs) continue;
-    const segs = [...cSegs, sanitizeFsSegment(sc.name, 'Groupe')];
-    subSegMap.set(sc.id, segs);
-    registerDir(segs);
+    const monthId = compMonthMap.get(sc.company_id);
+    if (!monthId) continue;
+    const mSegs = monthSegMap.get(monthId);
+    if (!mSegs) continue;
+    const clsType = monthClsTypeMap.get(monthId) || 'assurance';
+    if (clsType === 'centre') {
+      subSegMap.set(sc.id, mSegs);
+      registerDir(mSegs);
+    } else {
+      if (sc.name === CENTRE_LEAF_GROUP_NAME) continue;
+      const segs = [...mSegs, sanitizeFsSegment(sc.name, 'Groupe')];
+      subSegMap.set(sc.id, segs);
+      registerDir(segs);
+    }
   }
 
   // 2. Relocate any document whose physical path does not match its current sub-company directory
@@ -680,12 +734,9 @@ export function resetAllApplicationData(
       `© ${currentYear} Arch — Gestion Électronique de Documents. Tous droits réservés.`
     );
 
-    db.prepare('INSERT INTO ged_classifications (id, name, sort_order, created_at) VALUES (?, ?, ?, ?)').run(
-      'cls_default',
-      'Classeur principal',
-      0,
-      nowIso
-    );
+    db.prepare(
+      'INSERT INTO ged_classifications (id, name, classification_type, sort_order, created_at) VALUES (?, ?, ?, ?, ?)'
+    ).run('cls_default', 'Classeur principal', 'assurance', 0, nowIso);
 
     db.prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('demo_seeded', '1')").run();
   });
@@ -753,6 +804,7 @@ export function initDatabase(): void {
     CREATE TABLE IF NOT EXISTS ged_classifications (
       id TEXT PRIMARY KEY,
       name TEXT UNIQUE NOT NULL,
+      classification_type TEXT NOT NULL DEFAULT 'assurance',
       sort_order INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL
     );
@@ -851,15 +903,18 @@ export function initDatabase(): void {
     CREATE INDEX IF NOT EXISTS idx_audit_logs_category ON audit_logs(category);
   `);
 
+  // Safely migrate ged_classifications to add classification_type ('assurance' | 'centre')
+  const clsCols = db.prepare('PRAGMA table_info(ged_classifications)').all() as Array<{ name: string }>;
+  if (!clsCols.some((c) => c.name === 'classification_type')) {
+    db.exec("ALTER TABLE ged_classifications ADD COLUMN classification_type TEXT NOT NULL DEFAULT 'assurance'");
+  }
+
   // Seed default classeur if none exist yet, and migrate legacy default name
   const classificationCount = (db.prepare('SELECT COUNT(*) as c FROM ged_classifications').get() as any).c;
   if (classificationCount === 0) {
-    db.prepare('INSERT INTO ged_classifications (id, name, sort_order, created_at) VALUES (?, ?, ?, ?)').run(
-      'cls_default',
-      'Classeur principal',
-      0,
-      new Date().toISOString()
-    );
+    db.prepare(
+      'INSERT INTO ged_classifications (id, name, classification_type, sort_order, created_at) VALUES (?, ?, ?, ?, ?)'
+    ).run('cls_default', 'Classeur principal', 'assurance', 0, new Date().toISOString());
   } else {
     db.prepare("UPDATE ged_classifications SET name = 'Classeur principal' WHERE id = 'cls_default' AND name = 'Classement GED'").run();
   }

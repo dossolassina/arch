@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Building2,
   Calendar,
   ChevronDown,
   ChevronRight,
@@ -109,13 +108,11 @@ export function SidebarTree({
         const firstYear = firstCls.years[0];
         if (firstYear) {
           next[firstYear.id] = true;
-          const recentMonths = getRecentMonthsForYear(firstYear);
-          const defaultMonth = recentMonths[recentMonths.length - 1];
-          if (defaultMonth) {
-            next[defaultMonth.id] = true;
-            const firstCompany = defaultMonth.companies[0];
-            if (firstCompany) {
-              next[firstCompany.id] = true;
+          if (firstCls.type !== 'centre') {
+            const recentMonths = getRecentMonthsForYear(firstYear);
+            const defaultMonth = recentMonths[recentMonths.length - 1];
+            if (defaultMonth) {
+              next[defaultMonth.id] = true;
             }
           }
         }
@@ -186,9 +183,9 @@ export function SidebarTree({
           const matchedMonths = year.months
             .map((month) => {
               if (matches(month.label)) return month;
+              if (cls.type === 'centre') return null;
               const matchedCompanies = month.companies
                 .map((company) => {
-                  if (matches(company.name)) return company;
                   const matchedSubs = company.subCompanies.filter((sc) => matches(sc.name));
                   if (matchedSubs.length === 0) return null;
                   return { ...company, subCompanies: matchedSubs };
@@ -479,8 +476,38 @@ export function SidebarTree({
                               {yearOpen && (
                                 <div className="ml-3.5 pl-2 border-l border-zinc-300 dark:border-zinc-700 mt-0.5 space-y-0.5">
                                   {(isFilteringTree ? year.months : getRecentMonthsForYear(year)).map((month) => {
-                                    const monthOpen = isFilteringTree || Boolean(expanded[month.id]);
                                     const monthActive = isSelected('explorer', 'month', month.id);
+                                    if (cls.type === 'centre') {
+                                      return (
+                                        <button
+                                          key={month.id}
+                                          type="button"
+                                          onClick={() =>
+                                            handleSelect({ kind: 'explorer', level: 'month', id: month.id })
+                                          }
+                                          className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-left transition-colors cursor-pointer ${
+                                            monthActive
+                                              ? 'bg-brand-soft text-brand font-bold'
+                                              : 'text-zinc-800 dark:text-zinc-200 font-medium hover:bg-zinc-200/70 dark:hover:bg-zinc-800 hover:text-zinc-950 dark:hover:text-white'
+                                          }`}
+                                        >
+                                          <span className="flex items-center gap-2 min-w-0">
+                                            {monthActive ? (
+                                              <FolderOpen className="w-3.5 h-3.5 shrink-0" />
+                                            ) : (
+                                              <Folder className="w-3.5 h-3.5 shrink-0" />
+                                            )}
+                                            <span className="truncate">{month.label}</span>
+                                          </span>
+                                          <span className="text-xs font-mono-tabular font-semibold text-zinc-600 dark:text-zinc-400 shrink-0">
+                                            {month.documentCount ?? 0}
+                                          </span>
+                                        </button>
+                                      );
+                                    }
+
+                                    const monthOpen = isFilteringTree || Boolean(expanded[month.id]);
+                                    const monthGroups = month.companies.flatMap((c) => c.subCompanies);
                                     return (
                                       <div key={month.id}>
                                         <div
@@ -519,80 +546,32 @@ export function SidebarTree({
                                           </button>
                                         </div>
 
-                                        {monthOpen && (
+                                        {monthOpen && monthGroups.length > 0 && (
                                           <div className="ml-3.5 pl-2 border-l border-zinc-300 dark:border-zinc-700 mt-0.5 space-y-0.5">
-                                            {month.companies.map((company) => {
-                                              const compOpen = isFilteringTree || Boolean(expanded[company.id]);
-                                              const compActive = isSelected('explorer', 'company', company.id);
+                                            {monthGroups.map((sc) => {
+                                              const scActive = isSelected('explorer', 'sub_company', sc.id);
                                               return (
-                                                <div key={company.id}>
-                                                  <div
-                                                    className={`flex items-center gap-1 px-2 py-1.5 rounded-md transition-colors ${
-                                                      compActive
-                                                        ? 'bg-brand-soft text-brand font-bold'
-                                                        : 'text-zinc-800 dark:text-zinc-200 font-medium hover:bg-zinc-200/70 dark:hover:bg-zinc-800'
-                                                    }`}
-                                                  >
-                                                    <button
-                                                      type="button"
-                                                      onClick={() => toggleExpand(company.id)}
-                                                      aria-label={`Déplier ${company.name}`}
-                                                      className="p-0.5 text-zinc-600 dark:text-zinc-400 hover:text-zinc-950 dark:hover:text-white cursor-pointer"
-                                                    >
-                                                      {compOpen ? (
-                                                        <ChevronDown className="w-3.5 h-3.5" />
-                                                      ) : (
-                                                        <ChevronRight className="w-3.5 h-3.5" />
-                                                      )}
-                                                    </button>
-                                                    <button
-                                                      type="button"
-                                                      onClick={() => {
-                                                        setExpanded((p) => ({ ...p, [company.id]: true }));
-                                                        handleSelect({
-                                                          kind: 'explorer',
-                                                          level: 'company',
-                                                          id: company.id,
-                                                        });
-                                                      }}
-                                                      className="flex-1 flex items-center gap-2 min-w-0 text-left cursor-pointer"
-                                                    >
-                                                      <Building2 className="w-3.5 h-3.5 shrink-0" />
-                                                      <span className="truncate">{company.name}</span>
-                                                    </button>
-                                                  </div>
-
-                                                  {compOpen && (
-                                                    <div className="ml-3.5 pl-2 border-l border-zinc-300 dark:border-zinc-700 mt-0.5 space-y-0.5">
-                                                      {company.subCompanies.map((sc) => {
-                                                        const scActive = isSelected('explorer', 'sub_company', sc.id);
-                                                        return (
-                                                          <button
-                                                            key={sc.id}
-                                                            type="button"
-                                                            onClick={() =>
-                                                              handleSelect({
-                                                                kind: 'explorer',
-                                                                level: 'sub_company',
-                                                                id: sc.id,
-                                                              })
-                                                            }
-                                                            className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-left transition-colors cursor-pointer ${
-                                                              scActive
-                                                                ? 'bg-brand-soft text-brand font-bold'
-                                                                : 'text-zinc-800 dark:text-zinc-300 font-medium hover:bg-zinc-200/70 dark:hover:bg-zinc-800 hover:text-zinc-950 dark:hover:text-white'
-                                                            }`}
-                                                          >
-                                                            <span className="truncate text-[13px]">{sc.name}</span>
-                                                            <span className="text-xs font-mono-tabular font-semibold text-zinc-600 dark:text-zinc-400 shrink-0">
-                                                              {sc.documentCount}
-                                                            </span>
-                                                          </button>
-                                                        );
-                                                      })}
-                                                    </div>
-                                                  )}
-                                                </div>
+                                                <button
+                                                  key={sc.id}
+                                                  type="button"
+                                                  onClick={() =>
+                                                    handleSelect({
+                                                      kind: 'explorer',
+                                                      level: 'sub_company',
+                                                      id: sc.id,
+                                                    })
+                                                  }
+                                                  className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-left transition-colors cursor-pointer ${
+                                                    scActive
+                                                      ? 'bg-brand-soft text-brand font-bold'
+                                                      : 'text-zinc-800 dark:text-zinc-300 font-medium hover:bg-zinc-200/70 dark:hover:bg-zinc-800 hover:text-zinc-950 dark:hover:text-white'
+                                                  }`}
+                                                >
+                                                  <span className="truncate text-[13px]">{sc.name}</span>
+                                                  <span className="text-xs font-mono-tabular font-semibold text-zinc-600 dark:text-zinc-400 shrink-0">
+                                                    {sc.documentCount}
+                                                  </span>
+                                                </button>
                                               );
                                             })}
                                           </div>

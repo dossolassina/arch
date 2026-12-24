@@ -2,6 +2,7 @@ import type {
   AuditCategory,
   AuditLogRecord,
   BrandSettings,
+  ClassificationType,
   DashboardStats,
   DocumentRecord,
   DocumentTypeItem,
@@ -91,13 +92,18 @@ export const api = {
   getTree: () => apiRequest<{ tree: YearNode[]; classifications: GedClassification[] }>('/api/tree'),
 
   // Classeurs CRUD
-  createClassification: (name: string) =>
+  createClassification: (name: string, type: ClassificationType = 'assurance') =>
     apiRequest<{ classification: GedClassification }>('/api/classifications', {
       method: 'POST',
-      body: JSON.stringify({ name }),
+      body: JSON.stringify({ name, type }),
+    }),
+  updateClassification: (id: string, payload: { name?: string; type?: ClassificationType }) =>
+    apiRequest<{ id: string; name: string; type: ClassificationType }>(`/api/classifications/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
     }),
   renameClassification: (id: string, name: string) =>
-    apiRequest<{ id: string; name: string }>(`/api/classifications/${id}`, {
+    apiRequest<{ id: string; name: string; type: ClassificationType }>(`/api/classifications/${id}`, {
       method: 'PATCH',
       body: JSON.stringify({ name }),
     }),
@@ -150,6 +156,11 @@ export const api = {
     apiRequest<{ id: string; companyId: string; name: string }>('/api/structure/sub-companies', {
       method: 'POST',
       body: JSON.stringify({ companyId, name }),
+    }),
+  createSubCompanyForMonth: (monthId: string, name: string) =>
+    apiRequest<{ id: string; companyId: string; name: string }>('/api/structure/sub-companies', {
+      method: 'POST',
+      body: JSON.stringify({ monthId, name }),
     }),
   renameSubCompany: (id: string, name: string) =>
     apiRequest<{ id: string; name: string }>(`/api/structure/sub-companies/${id}`, {

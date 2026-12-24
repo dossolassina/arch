@@ -9,15 +9,18 @@ import {
   ALL_PERMISSIONS,
   allocateUniqueUploadFilePath,
   BRAND_DIR,
+  CENTRE_LEAF_GROUP_NAME,
   createId,
   DATA_DIR,
   db,
   deleteDocumentsForSubtree,
   deleteUploadFileSafely,
+  ensureCentreMonthLeafSubCompany,
   FRENCH_MONTHS_SERVER,
   getBrandSettings,
   hashPassword,
   initDatabase,
+  INTERNAL_COMPANY_NAME,
   moveFileSafely,
   parseUserRow,
   purgeExpiredTrashDocuments,
@@ -34,6 +37,7 @@ import {
   verifyPassword,
 } from './server/db.ts';
 import type {
+  ClassificationType,
   CompanyNode,
   DocumentFormat,
   DocumentRecord,
@@ -198,6 +202,7 @@ function mapDocumentRow(row: any): DocumentRecord {
     deletedByName: row.deleted_by_name || null,
     classificationId: row.classification_id,
     classificationName: row.classification_name,
+    classificationType: (row.classification_type === 'centre' ? 'centre' : 'assurance') as ClassificationType,
     yearId: row.year_id,
     yearLabel: row.year_label,
     monthId: row.month_id,
@@ -221,7 +226,8 @@ const DOC_SELECT_JOIN = `
     y.id as year_id,
     y.label as year_label,
     gc.id as classification_id,
-    gc.name as classification_name
+    gc.name as classification_name,
+    gc.classification_type as classification_type
   FROM documents d
   JOIN document_types dt ON dt.id = d.document_type_id
   JOIN sub_companies sc ON sc.id = d.sub_company_id
@@ -257,6 +263,35 @@ function getScopedClassifications(user: UserProfile): GedClassification[] {
     .all() as any[];
   const years = db.prepare('SELECT * FROM years ORDER BY label DESC').all() as any[];
   const months = db.prepare('SELECT * FROM months ORDER BY month_number ASC').all() as any[];
+
+  const clsTypeById = new Map<string, ClassificationType>(
+    classifications.map((c) => [c.id, c.classification_type === 'centre' ? 'centre' : 'assurance'])
+  );
+  const yearClsTypeById = new Map<string, ClassificationType>(
+    years.map((y) => [y.id, clsTypeById.get(y.classification_id || 'cls_default') || 'assurance'])
+  );
+  const monthClsTypeById = new Map<string, ClassificationType>(
+    months.map((m) => [m.id, yearClsTypeById.get(m.year_id) || 'assurance'])
+  );
+
+  // Ensure every month in a 'centre' classeur has a leaf sub_company for direct uploads & RBAC
+  const centreMonthIds = months.filter((m) => monthClsTypeById.get(m.id) === 'centre').map((m) => m.id);
+  if (centreMonthIds.length > 0) {
+    const existingLeafRows = db
+      .prepare(
+        `SELECT c.month_id FROM sub_companies sc
+         JOIN companies c ON c.id = sc.company_id
+         WHERE sc.name = ?`
+      )
+      .all(CENTRE_LEAF_GROUP_NAME) as Array<{ month_id: string }>;
+    const existingLeafMonths = new Set(existingLeafRows.map((r) => r.month_id));
+    for (const mId of centreMonthIds) {
+      if (!existingLeafMonths.has(mId)) {
+        ensureCentreMonthLeafSubCompany(mId);
+      }
+    }
+  }
+
   const companies = db.prepare('SELECT * FROM companies ORDER BY name ASC').all() as any[];
   const subCompanies = db
     .prepare(
@@ -267,24 +302,52 @@ function getScopedClassifications(user: UserProfile): GedClassification[] {
     )
     .all() as any[];
 
+  const companyMonthById = new Map<string, string>(companies.map((c) => [c.id, c.month_id]));
   const subByCompany = new Map<string, SubCompanyNode[]>();
+  const centreLeafSubByMonth = new Map<string, string>();
+  const accessibleFirstSubByMonth = new Map<string, string>();
+  const accessibleDocCountByMonth = new Map<string, number>();
+
   for (const sc of subCompanies) {
     if (!canAccessSubCompany(user, sc.company_id, sc.id)) continue;
+    const monthId = companyMonthById.get(sc.company_id);
+    if (!monthId) continue;
+    const clsType = monthClsTypeById.get(monthId) || 'assurance';
+    const docCount = Number(sc.doc_count || 0);
+
+    accessibleDocCountByMonth.set(monthId, (accessibleDocCountByMonth.get(monthId) || 0) + docCount);
+    if (!accessibleFirstSubByMonth.has(monthId)) {
+      accessibleFirstSubByMonth.set(monthId, sc.id);
+    }
+    if (sc.name === CENTRE_LEAF_GROUP_NAME) {
+      centreLeafSubByMonth.set(monthId, sc.id);
+      continue;
+    }
+    if (clsType === 'centre') {
+      continue;
+    }
+
     const list = subByCompany.get(sc.company_id) || [];
     list.push({
       id: sc.id,
       companyId: sc.company_id,
       name: sc.name,
-      documentCount: Number(sc.doc_count || 0),
+      documentCount: docCount,
     });
     subByCompany.set(sc.company_id, list);
   }
 
   const companyByMonth = new Map<string, CompanyNode[]>();
+  const explicitlyAllowedMonthSet = new Set<string>();
   for (const c of companies) {
-    const allowedSubs = subByCompany.get(c.id) || [];
+    const clsType = monthClsTypeById.get(c.month_id) || 'assurance';
     const explicitlyAllowedCompany =
       user.isAdmin || user.scopeMode === 'all' || user.allowedCompanyIds.includes(c.id);
+    if (explicitlyAllowedCompany) {
+      explicitlyAllowedMonthSet.add(c.month_id);
+    }
+    if (clsType === 'centre') continue;
+    const allowedSubs = subByCompany.get(c.id) || [];
     if (!explicitlyAllowedCompany && allowedSubs.length === 0) continue;
     const list = companyByMonth.get(c.month_id) || [];
     list.push({
@@ -298,14 +361,29 @@ function getScopedClassifications(user: UserProfile): GedClassification[] {
 
   const monthByYear = new Map<string, MonthNode[]>();
   for (const m of months) {
-    const allowedCompanies = companyByMonth.get(m.id) || [];
-    if (user.scopeMode === 'restricted' && !user.isAdmin && allowedCompanies.length === 0) continue;
+    const clsType = monthClsTypeById.get(m.id) || 'assurance';
+    const allowedCompanies = clsType === 'centre' ? [] : companyByMonth.get(m.id) || [];
+    const directSubCompanyId =
+      clsType === 'centre'
+        ? centreLeafSubByMonth.get(m.id) || accessibleFirstSubByMonth.get(m.id)
+        : undefined;
+
+    if (user.scopeMode === 'restricted' && !user.isAdmin) {
+      if (clsType === 'centre') {
+        if (!directSubCompanyId && !explicitlyAllowedMonthSet.has(m.id)) continue;
+      } else if (allowedCompanies.length === 0) {
+        continue;
+      }
+    }
+
     const list = monthByYear.get(m.year_id) || [];
     list.push({
       id: m.id,
       yearId: m.year_id,
       monthNumber: Number(m.month_number),
       label: m.label,
+      directSubCompanyId,
+      documentCount: accessibleDocCountByMonth.get(m.id) || 0,
       companies: allowedCompanies,
     });
     monthByYear.set(m.year_id, list);
@@ -322,6 +400,7 @@ function getScopedClassifications(user: UserProfile): GedClassification[] {
       id: y.id,
       classificationId: clsId,
       classificationName: classificationNameById.get(clsId) || 'Classeur principal',
+      classificationType: clsTypeById.get(clsId) || 'assurance',
       label: y.label,
       months: allowedMonths,
     });
@@ -335,6 +414,7 @@ function getScopedClassifications(user: UserProfile): GedClassification[] {
     result.push({
       id: cls.id,
       name: cls.name,
+      type: cls.classification_type === 'centre' ? 'centre' : 'assurance',
       sortOrder: Number(cls.sort_order || 0),
       createdAt: cls.created_at,
       years: clsYears,
@@ -591,15 +671,16 @@ async function startServer() {
       formatCounts[doc.format] = (formatCounts[doc.format] || 0) + 1;
     }
 
-    const tree = getScopedTree(user);
-    const companySet = new Set<string>();
+    const classifications = getScopedClassifications(user);
     const subCompanySet = new Set<string>();
-    for (const y of tree) {
-      for (const m of y.months) {
-        for (const c of m.companies) {
-          companySet.add(c.id);
-          for (const sc of c.subCompanies) {
-            subCompanySet.add(sc.id);
+    for (const cls of classifications) {
+      if (cls.type === 'centre') continue;
+      for (const y of cls.years) {
+        for (const m of y.months) {
+          for (const c of m.companies) {
+            for (const sc of c.subCompanies) {
+              subCompanySet.add(sc.id);
+            }
           }
         }
       }
@@ -608,7 +689,7 @@ async function startServer() {
     res.json({
       totalDocuments: scopedActive.length,
       totalSizeBytes,
-      totalCompanies: companySet.size,
+      totalCompanies: classifications.length,
       totalSubCompanies: subCompanySet.size,
       trashCount,
       byType: Array.from(byTypeMap.values()),
@@ -644,14 +725,17 @@ async function startServer() {
 
     const activeDocRows = db
       .prepare(
-        `SELECT id, sub_company_id, title, original_filename, stored_filename
-         FROM documents
-         WHERE deleted_at IS NULL
-         ORDER BY created_at ASC`
+        `SELECT d.id, d.sub_company_id, c.month_id AS month_id, d.title, d.original_filename, d.stored_filename
+         FROM documents d
+         JOIN sub_companies sc ON sc.id = d.sub_company_id
+         JOIN companies c ON c.id = sc.company_id
+         WHERE d.deleted_at IS NULL
+         ORDER BY d.created_at ASC`
       )
       .all() as Array<{
       id: string;
       sub_company_id: string;
+      month_id: string;
       title: string;
       original_filename: string;
       stored_filename: string;
@@ -727,6 +811,32 @@ async function startServer() {
       return candidate;
     };
 
+    const docsByMonth = new Map<string, any[]>();
+    for (const docList of docsBySubCompany.values()) {
+      for (const doc of docList) {
+        const mList = docsByMonth.get(doc.month_id) || [];
+        mList.push(doc);
+        docsByMonth.set(doc.month_id, mList);
+      }
+    }
+
+    const addDocsToZipFolder = (folderSegments: string[], docs: any[]) => {
+      for (const doc of docs) {
+        const fullPath = resolveConfinedUploadPath(doc.stored_filename);
+        if (!fullPath || !fs.existsSync(fullPath)) continue;
+        try {
+          if (!fs.lstatSync(fullPath).isFile()) continue;
+        } catch {
+          continue;
+        }
+        const ext = path.extname(doc.original_filename || doc.stored_filename || '').toLowerCase();
+        const preferred = doc.original_filename || `${doc.title || 'document'}${ext}`;
+        const entryPath = allocateUniqueZipEntry(folderSegments, preferred, ext);
+        zipfile.addFile(fullPath, entryPath);
+        fileCount++;
+      }
+    };
+
     for (const cls of classifications) {
       const clsSeg = sanitizeFsSegment(cls.name, 'Classeur');
       ensureZipDir([clsSeg]);
@@ -737,30 +847,16 @@ async function startServer() {
 
         for (const month of year.months) {
           const monthSeg = sanitizeFsSegment(month.label, 'Mois');
-          ensureZipDir([clsSeg, yearSeg, monthSeg]);
+          const monthFolderSegments = ensureZipDir([clsSeg, yearSeg, monthSeg]);
 
-          for (const company of month.companies) {
-            const compSeg = sanitizeFsSegment(company.name, 'Entreprise');
-            ensureZipDir([clsSeg, yearSeg, monthSeg, compSeg]);
-
-            for (const sub of company.subCompanies) {
-              const subSeg = sanitizeFsSegment(sub.name, 'Groupe');
-              const folderSegments = ensureZipDir([clsSeg, yearSeg, monthSeg, compSeg, subSeg]);
-              const docs = docsBySubCompany.get(sub.id) || [];
-
-              for (const doc of docs) {
-                const fullPath = resolveConfinedUploadPath(doc.stored_filename);
-                if (!fullPath || !fs.existsSync(fullPath)) continue;
-                try {
-                  if (!fs.lstatSync(fullPath).isFile()) continue;
-                } catch {
-                  continue;
-                }
-                const ext = path.extname(doc.original_filename || doc.stored_filename || '').toLowerCase();
-                const preferred = doc.original_filename || `${doc.title || 'document'}${ext}`;
-                const entryPath = allocateUniqueZipEntry(folderSegments, preferred, ext);
-                zipfile.addFile(fullPath, entryPath);
-                fileCount++;
+          if (cls.type === 'centre') {
+            addDocsToZipFolder(monthFolderSegments, docsByMonth.get(month.id) || []);
+          } else {
+            for (const company of month.companies) {
+              for (const sub of company.subCompanies) {
+                const subSeg = sanitizeFsSegment(sub.name, 'Groupe');
+                const folderSegments = ensureZipDir([clsSeg, yearSeg, monthSeg, subSeg]);
+                addDocsToZipFolder(folderSegments, docsBySubCompany.get(sub.id) || []);
               }
             }
           }
@@ -789,6 +885,8 @@ async function startServer() {
 
   app.post('/api/classifications', requireAuth, requirePermission('manageStructure'), (req: AuthedRequest, res) => {
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const rawType = typeof req.body?.type === 'string' ? req.body.type.trim().toLowerCase() : 'assurance';
+    const type: ClassificationType = rawType === 'centre' ? 'centre' : 'assurance';
     if (name.length < 2 || name.length > 80) {
       res.status(400).json({ error: 'Le nom du classeur doit contenir entre 2 et 80 caractères.' });
       return;
@@ -801,12 +899,9 @@ async function startServer() {
     const maxOrder = (db.prepare('SELECT MAX(sort_order) as m FROM ged_classifications').get() as any)?.m ?? 0;
     const id = createId('cls');
     const now = new Date().toISOString();
-    db.prepare('INSERT INTO ged_classifications (id, name, sort_order, created_at) VALUES (?, ?, ?, ?)').run(
-      id,
-      name,
-      Number(maxOrder) + 1,
-      now
-    );
+    db.prepare(
+      'INSERT INTO ged_classifications (id, name, classification_type, sort_order, created_at) VALUES (?, ?, ?, ?, ?)'
+    ).run(id, name, type, Number(maxOrder) + 1, now);
     syncUploadDirectoryTree();
     recordAuditLog({
       userId: req.user!.id,
@@ -818,47 +913,124 @@ async function startServer() {
       targetType: 'classification',
       targetId: id,
       targetLabel: name,
+      details: `Type : ${type === 'centre' ? 'Centre' : 'Assurance'}`,
     });
     res.status(201).json({
-      classification: { id, name, sortOrder: Number(maxOrder) + 1, createdAt: now, years: [] },
+      classification: { id, name, type, sortOrder: Number(maxOrder) + 1, createdAt: now, years: [] },
     });
   });
 
   app.patch('/api/classifications/:id', requireAuth, requirePermission('manageStructure'), (req: AuthedRequest, res) => {
-    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
-    if (name.length < 2 || name.length > 80) {
-      res.status(400).json({ error: 'Le nom du classeur doit contenir entre 2 et 80 caractères.' });
-      return;
-    }
-    const prev = db.prepare('SELECT name FROM ged_classifications WHERE id = ?').get(req.params.id) as
-      | { name: string }
-      | undefined;
+    const prev = db
+      .prepare('SELECT name, classification_type FROM ged_classifications WHERE id = ?')
+      .get(req.params.id) as { name: string; classification_type: string } | undefined;
     if (!prev) {
       res.status(404).json({ error: 'Classeur introuvable.' });
       return;
     }
-    const dup = db
-      .prepare('SELECT id FROM ged_classifications WHERE lower(name) = lower(?) AND id != ?')
-      .get(name, req.params.id);
-    if (dup) {
-      res.status(409).json({ error: `Le classeur « ${name} » existe déjà.` });
+
+    const hasName = typeof req.body?.name === 'string';
+    const nextName = hasName ? req.body.name.trim() : prev.name;
+    if (nextName.length < 2 || nextName.length > 80) {
+      res.status(400).json({ error: 'Le nom du classeur doit contenir entre 2 et 80 caractères.' });
       return;
     }
-    db.prepare('UPDATE ged_classifications SET name = ? WHERE id = ?').run(name, req.params.id);
+
+    const prevType: ClassificationType = prev.classification_type === 'centre' ? 'centre' : 'assurance';
+    let nextType: ClassificationType = prevType;
+    if (req.body?.type !== undefined) {
+      if (req.body.type !== 'assurance' && req.body.type !== 'centre') {
+        res.status(400).json({ error: 'Type de classeur invalide.' });
+        return;
+      }
+      nextType = req.body.type;
+    }
+
+    if (hasName) {
+      const dup = db
+        .prepare('SELECT id FROM ged_classifications WHERE lower(name) = lower(?) AND id != ?')
+        .get(nextName, req.params.id);
+      if (dup) {
+        res.status(409).json({ error: `Le classeur « ${nextName} » existe déjà.` });
+        return;
+      }
+    }
+
+    db.prepare('UPDATE ged_classifications SET name = ?, classification_type = ? WHERE id = ?').run(
+      nextName,
+      nextType,
+      req.params.id
+    );
+
+    if (prevType !== nextType) {
+      if (nextType === 'centre') {
+        const clsMonths = db
+          .prepare(
+            `SELECT m.id FROM months m
+             JOIN years y ON y.id = m.year_id
+             WHERE y.classification_id = ?`
+          )
+          .all(req.params.id) as Array<{ id: string }>;
+        for (const m of clsMonths) {
+          ensureCentreMonthLeafSubCompany(m.id);
+        }
+      } else {
+        // Switching from 'centre' -> 'assurance': preserve non-empty leaf containers as 'Général', remove empty ones
+        const leafSubs = db
+          .prepare(
+            `SELECT sc.id, sc.company_id, c.month_id FROM sub_companies sc
+             JOIN companies c ON c.id = sc.company_id
+             JOIN months m ON m.id = c.month_id
+             JOIN years y ON y.id = m.year_id
+             WHERE y.classification_id = ? AND sc.name = ?`
+          )
+          .all(req.params.id, CENTRE_LEAF_GROUP_NAME) as Array<{ id: string; company_id: string; month_id: string }>;
+        for (const leaf of leafSubs) {
+          const docCount = (
+            db.prepare('SELECT COUNT(*) as c FROM documents WHERE sub_company_id = ?').get(leaf.id) as any
+          )?.c ?? 0;
+          if (docCount === 0) {
+            db.prepare('DELETE FROM sub_companies WHERE id = ?').run(leaf.id);
+          } else {
+            let candidate = 'Général';
+            let counter = 2;
+            while (
+              db
+                .prepare(
+                  `SELECT sc.id FROM sub_companies sc
+                   JOIN companies c ON c.id = sc.company_id
+                   WHERE c.month_id = ? AND lower(sc.name) = lower(?) AND sc.id != ?`
+                )
+                .get(leaf.month_id, candidate, leaf.id)
+            ) {
+              candidate = `Général (${counter})`;
+              counter++;
+            }
+            db.prepare('UPDATE sub_companies SET name = ? WHERE id = ?').run(candidate, leaf.id);
+          }
+        }
+      }
+    }
+
     syncUploadDirectoryTree();
+    const detailsParts: string[] = [];
+    if (prev.name !== nextName) detailsParts.push(`Ancien nom : ${prev.name}`);
+    if (prevType !== nextType) {
+      detailsParts.push(`Type : ${nextType === 'centre' ? 'Centre' : 'Assurance'}`);
+    }
     recordAuditLog({
       userId: req.user!.id,
       username: req.user!.username,
       userFullName: req.user!.fullName,
-      action: 'structure.classification_rename',
-      actionLabel: 'Renommage de classeur',
+      action: prevType !== nextType && prev.name === nextName ? 'structure.classification_type' : 'structure.classification_rename',
+      actionLabel: prevType !== nextType && prev.name === nextName ? 'Modification du type de classeur' : 'Modification de classeur',
       category: 'structure',
       targetType: 'classification',
       targetId: req.params.id,
-      targetLabel: name,
-      details: `Ancien nom : ${prev.name}`,
+      targetLabel: nextName,
+      details: detailsParts.join(' · '),
     });
-    res.json({ id: req.params.id, name });
+    res.json({ id: req.params.id, name: nextName, type: nextType });
   });
 
   app.delete('/api/classifications/:id', requireAuth, requirePermission('manageStructure'), (req: AuthedRequest, res) => {
@@ -900,25 +1072,30 @@ async function startServer() {
     }
     let classificationId = typeof req.body?.classificationId === 'string' ? req.body.classificationId.trim() : '';
     let classificationName = 'Classeur principal';
+    let classificationType: ClassificationType = 'assurance';
     if (classificationId) {
-      const clsExists = db.prepare('SELECT id, name FROM ged_classifications WHERE id = ?').get(classificationId) as
-        | { id: string; name: string }
-        | undefined;
+      const clsExists = db
+        .prepare('SELECT id, name, classification_type FROM ged_classifications WHERE id = ?')
+        .get(classificationId) as { id: string; name: string; classification_type: string } | undefined;
       if (!clsExists) {
         res.status(404).json({ error: 'Classeur introuvable.' });
         return;
       }
       classificationName = clsExists.name;
+      classificationType = clsExists.classification_type === 'centre' ? 'centre' : 'assurance';
     } else {
       const firstCls = db
-        .prepare('SELECT id, name FROM ged_classifications ORDER BY sort_order ASC, created_at ASC LIMIT 1')
-        .get() as { id: string; name: string } | undefined;
+        .prepare(
+          'SELECT id, name, classification_type FROM ged_classifications ORDER BY sort_order ASC, created_at ASC LIMIT 1'
+        )
+        .get() as { id: string; name: string; classification_type: string } | undefined;
       if (!firstCls) {
         res.status(400).json({ error: 'Aucun classeur disponible.' });
         return;
       }
       classificationId = firstCls.id;
       classificationName = firstCls.name;
+      classificationType = firstCls.classification_type === 'centre' ? 'centre' : 'assurance';
     }
 
     const existing = db
@@ -946,6 +1123,9 @@ async function startServer() {
         const monthId = createId('mo');
         insertMonthStmt.run(monthId, id, m.number, m.label, nowIso);
         createdMonths.push({ id: monthId, yearId: id, monthNumber: m.number, label: m.label });
+        if (classificationType === 'centre') {
+          ensureCentreMonthLeafSubCompany(monthId);
+        }
       }
     });
     insertYearWithMonths();
@@ -1049,6 +1229,16 @@ async function startServer() {
       label,
       new Date().toISOString()
     );
+    const parentCls = db
+      .prepare(
+        `SELECT gc.classification_type FROM years y
+         JOIN ged_classifications gc ON gc.id = y.classification_id
+         WHERE y.id = ?`
+      )
+      .get(yearId) as { classification_type: string } | undefined;
+    if (parentCls?.classification_type === 'centre') {
+      ensureCentreMonthLeafSubCompany(id);
+    }
     syncUploadDirectoryTree();
     recordAuditLog({
       userId: req.user!.id,
@@ -1203,19 +1393,59 @@ async function startServer() {
   });
 
   app.post('/api/structure/sub-companies', requireAuth, requirePermission('manageStructure'), (req: AuthedRequest, res) => {
-    const companyId = typeof req.body?.companyId === 'string' ? req.body.companyId : '';
+    let companyId = typeof req.body?.companyId === 'string' ? req.body.companyId : '';
+    const monthId = typeof req.body?.monthId === 'string' ? req.body.monthId : '';
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
-    if (!companyId || name.length < 2) {
+    if ((!companyId && !monthId) || name.length < 2) {
       res.status(400).json({ error: 'Le nom du groupe doit contenir au moins 2 caractères.' });
       return;
     }
-    const dup = db
-      .prepare('SELECT id FROM sub_companies WHERE company_id = ? AND lower(name) = lower(?)')
-      .get(companyId, name);
-    if (dup) {
-      res.status(409).json({ error: `Le groupe « ${name} » existe déjà dans cette entreprise.` });
+    if (name === CENTRE_LEAF_GROUP_NAME || name === INTERNAL_COMPANY_NAME) {
+      res.status(400).json({ error: 'Ce nom de groupe est réservé.' });
       return;
     }
+
+    if (monthId) {
+      const monthRow = db.prepare('SELECT id FROM months WHERE id = ?').get(monthId);
+      if (!monthRow) {
+        res.status(404).json({ error: 'Mois introuvable.' });
+        return;
+      }
+      const dupInMonth = db
+        .prepare(
+          `SELECT sc.id FROM sub_companies sc
+           JOIN companies c ON c.id = sc.company_id
+           WHERE c.month_id = ? AND lower(sc.name) = lower(?)`
+        )
+        .get(monthId, name);
+      if (dupInMonth) {
+        res.status(409).json({ error: `Le groupe « ${name} » existe déjà dans ce mois.` });
+        return;
+      }
+      let container = db
+        .prepare('SELECT id FROM companies WHERE month_id = ? AND name = ? LIMIT 1')
+        .get(monthId, INTERNAL_COMPANY_NAME) as { id: string } | undefined;
+      if (!container) {
+        const newCoId = createId('co');
+        db.prepare('INSERT INTO companies (id, month_id, name, created_at) VALUES (?, ?, ?, ?)').run(
+          newCoId,
+          monthId,
+          INTERNAL_COMPANY_NAME,
+          new Date().toISOString()
+        );
+        container = { id: newCoId };
+      }
+      companyId = container.id;
+    } else {
+      const dup = db
+        .prepare('SELECT id FROM sub_companies WHERE company_id = ? AND lower(name) = lower(?)')
+        .get(companyId, name);
+      if (dup) {
+        res.status(409).json({ error: `Le groupe « ${name} » existe déjà dans ce dossier.` });
+        return;
+      }
+    }
+
     const id = createId('sub');
     db.prepare('INSERT INTO sub_companies (id, company_id, name, created_at) VALUES (?, ?, ?, ?)').run(
       id,
@@ -1354,9 +1584,9 @@ async function startServer() {
     if (typeof q === 'string' && q.trim()) {
       const like = `%${q.trim().toLowerCase()}%`;
       conditions.push(
-        `(lower(d.title) LIKE ? OR lower(d.original_filename) LIKE ? OR lower(d.notes) LIKE ? OR lower(d.tags_json) LIKE ? OR lower(c.name) LIKE ? OR lower(sc.name) LIKE ? OR lower(dt.label) LIKE ?)`
+        `(lower(d.title) LIKE ? OR lower(d.original_filename) LIKE ? OR lower(d.notes) LIKE ? OR lower(d.tags_json) LIKE ? OR (gc.classification_type = 'assurance' AND sc.name != ? AND lower(sc.name) LIKE ?) OR lower(dt.label) LIKE ?)`
       );
-      params.push(like, like, like, like, like, like, like);
+      params.push(like, like, like, like, CENTRE_LEAF_GROUP_NAME, like, like);
     }
 
     // Strict RBAC scope filtering directly in SQL so COUNT/LIMIT/OFFSET remain exact at 10-year scale

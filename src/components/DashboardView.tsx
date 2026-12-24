@@ -21,6 +21,7 @@ interface DashboardViewProps {
   refreshTick: number;
   brand: BrandSettings;
   onOpenSubCompany: (subCompanyId: string) => void;
+  onOpenMonth: (monthId: string) => void;
   onPreviewDocument: (doc: DocumentRecord) => void;
   onOpenTrash: () => void;
   onOpenExplorerRoot: () => void;
@@ -33,6 +34,7 @@ export function DashboardView({
   refreshTick,
   brand,
   onOpenSubCompany,
+  onOpenMonth,
   onPreviewDocument,
   onOpenTrash,
   onOpenExplorerRoot,
@@ -83,15 +85,34 @@ export function DashboardView({
 
   if (!stats) return null;
 
-  const quickSubCompanies: Array<{ id: string; path: string; name: string; count: number }> = [];
+  const quickSubCompanies: Array<{
+    kind: 'sub_company' | 'month';
+    id: string;
+    path: string;
+    name: string;
+    count: number;
+  }> = [];
   for (const y of tree) {
+    const clsPrefix = y.classificationName ? `${y.classificationName} / ` : '';
+    const isCentre = y.classificationType === 'centre';
     for (const m of y.months) {
+      if (isCentre) {
+        quickSubCompanies.push({
+          kind: 'month',
+          id: m.id,
+          name: `${m.label} ${y.label}`,
+          path: y.classificationName || 'Centre',
+          count: m.documentCount ?? 0,
+        });
+        continue;
+      }
       for (const c of m.companies) {
         for (const sc of c.subCompanies) {
           quickSubCompanies.push({
+            kind: 'sub_company',
             id: sc.id,
             name: sc.name,
-            path: `${y.label} / ${m.label} / ${c.name}`,
+            path: `${clsPrefix}${y.label} / ${m.label}`,
             count: sc.documentCount,
           });
         }
@@ -192,7 +213,7 @@ export function DashboardView({
             {stats.totalSubCompanies}
           </p>
           <p className="mt-2 text-xs font-medium text-zinc-600 dark:text-zinc-400">
-            Répartis sur <strong className="font-mono-tabular text-zinc-900 dark:text-zinc-100">{stats.totalCompanies}</strong> entreprise{stats.totalCompanies > 1 ? 's' : ''}
+            Répartis sur <strong className="font-mono-tabular text-zinc-900 dark:text-zinc-100">{stats.totalCompanies}</strong> classeur{stats.totalCompanies > 1 ? 's' : ''}
           </p>
         </div>
 
@@ -283,9 +304,9 @@ export function DashboardView({
             <div className="divide-y divide-zinc-200 dark:divide-zinc-800 flex-1 overflow-y-auto max-h-[340px]">
               {quickSubCompanies.slice(0, 6).map((sc) => (
                 <button
-                  key={sc.id}
+                  key={`${sc.kind}_${sc.id}`}
                   type="button"
-                  onClick={() => onOpenSubCompany(sc.id)}
+                  onClick={() => (sc.kind === 'month' ? onOpenMonth(sc.id) : onOpenSubCompany(sc.id))}
                   className="w-full py-3 flex items-center justify-between gap-3 text-left hover:bg-zinc-50 dark:hover:bg-zinc-800/50 px-2 -mx-2 rounded-md transition-colors cursor-pointer group"
                 >
                   <div className="min-w-0">
@@ -378,7 +399,11 @@ export function DashboardView({
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            onOpenSubCompany(doc.subCompanyId);
+                            if (doc.classificationType === 'centre') {
+                              onOpenMonth(doc.monthId);
+                            } else {
+                              onOpenSubCompany(doc.subCompanyId);
+                            }
                           }}
                           className="text-[13px] font-medium text-zinc-800 dark:text-zinc-200 hover:text-brand hover:underline truncate block max-w-full cursor-pointer"
                         >

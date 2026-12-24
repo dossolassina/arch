@@ -77,20 +77,38 @@ export function AdminUsersView({ currentUser, tree, onCurrentUserUpdated, onToas
     loadUsers();
   }, []);
 
-  // Flatten companies & sub-companies from tree for RBAC scope assignment
+  // Flatten months & groups from tree for RBAC scope assignment
   const scopeGroups = useMemo(() => {
     const list: Array<{
-      companyId: string;
+      key: string;
+      isCentre: boolean;
+      directSubId?: string;
       label: string;
       subCompanies: Array<{ id: string; name: string }>;
     }> = [];
     for (const y of tree) {
+      const clsPrefix = y.classificationName ? `${y.classificationName} · ` : '';
+      const isCentre = y.classificationType === 'centre';
       for (const m of y.months) {
-        for (const c of m.companies) {
+        if (isCentre) {
+          if (m.directSubCompanyId) {
+            list.push({
+              key: m.id,
+              isCentre: true,
+              directSubId: m.directSubCompanyId,
+              label: `${clsPrefix}${m.label} ${y.label}`,
+              subCompanies: [],
+            });
+          }
+          continue;
+        }
+        const monthSubs = m.companies.flatMap((c) => c.subCompanies.map((sc) => ({ id: sc.id, name: sc.name })));
+        if (monthSubs.length > 0) {
           list.push({
-            companyId: c.id,
-            label: `${c.name} (${m.label} ${y.label})`,
-            subCompanies: c.subCompanies.map((sc) => ({ id: sc.id, name: sc.name })),
+            key: m.id,
+            isCentre: false,
+            label: `${clsPrefix}${m.label} ${y.label}`,
+            subCompanies: monthSubs,
           });
         }
       }
@@ -128,10 +146,16 @@ export function AdminUsersView({ currentUser, tree, onCurrentUserUpdated, onToas
     setModalOpen(true);
   };
 
-  const toggleCompanyScope = (companyId: string) => {
-    setAllowedCompanyIds((prev) =>
-      prev.includes(companyId) ? prev.filter((id) => id !== companyId) : [...prev, companyId]
-    );
+  const toggleMonthGroupsScope = (subIds: string[]) => {
+    const allChecked = subIds.length > 0 && subIds.every((id) => allowedSubCompanyIds.includes(id));
+    setAllowedSubCompanyIds((prev) => {
+      if (allChecked) {
+        return prev.filter((id) => !subIds.includes(id));
+      }
+      const next = new Set(prev);
+      for (const id of subIds) next.add(id);
+      return Array.from(next);
+    });
   };
 
   const toggleSubCompanyScope = (subId: string) => {
@@ -469,10 +493,10 @@ export function AdminUsersView({ currentUser, tree, onCurrentUserUpdated, onToas
                     </div>
                   </div>
 
-                  {/* Scope restrictions by Company / Sub-company */}
+                  {/* Scope restrictions by Period / Group */}
                   <div className="space-y-3 pt-2 border-t border-zinc-300 dark:border-zinc-700">
                     <h3 className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
-                      Périmètre d’accès aux entreprises & groupes
+                      Périmètre d’accès aux dossiers & groupes
                     </h3>
                     <div className="flex items-center gap-4 text-sm font-medium">
                       <label className="inline-flex items-center gap-2 cursor-pointer">
@@ -482,7 +506,7 @@ export function AdminUsersView({ currentUser, tree, onCurrentUserUpdated, onToas
                           checked={scopeMode === 'all'}
                           onChange={() => setScopeMode('all')}
                         />
-                        <span className="text-zinc-900 dark:text-zinc-100">Accès global (toutes les entités)</span>
+                        <span className="text-zinc-900 dark:text-zinc-100">Accès global (tous les dossiers)</span>
                       </label>
                       <label className="inline-flex items-center gap-2 cursor-pointer">
                         <input
@@ -499,40 +523,58 @@ export function AdminUsersView({ currentUser, tree, onCurrentUserUpdated, onToas
                       <div className="max-h-48 overflow-y-auto p-3 rounded-md border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 space-y-3">
                         {scopeGroups.length === 0 ? (
                           <p className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
-                            Aucune entreprise disponible dans l’arborescence.
+                            Aucun dossier disponible dans l’arborescence.
                           </p>
                         ) : (
-                          scopeGroups.map((group) => (
-                            <div key={group.companyId} className="space-y-1.5">
-                              <label className="flex items-center gap-2 text-xs font-bold text-zinc-950 dark:text-zinc-50 cursor-pointer">
-                                <input
-                                  type="checkbox"
-                                  checked={allowedCompanyIds.includes(group.companyId)}
-                                  onChange={() => toggleCompanyScope(group.companyId)}
-                                />
-                                <span>{group.label} (entreprise entière)</span>
-                              </label>
-                              <div className="ml-6 flex flex-wrap gap-3">
-                                {group.subCompanies.map((sc) => (
-                                  <label
-                                    key={sc.id}
-                                    className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-800 dark:text-zinc-200 cursor-pointer"
-                                  >
-                                    <input
-                                      type="checkbox"
-                                      checked={
-                                        allowedCompanyIds.includes(group.companyId) ||
-                                        allowedSubCompanyIds.includes(sc.id)
-                                      }
-                                      disabled={allowedCompanyIds.includes(group.companyId)}
-                                      onChange={() => toggleSubCompanyScope(sc.id)}
-                                    />
-                                    <span>{sc.name}</span>
-                                  </label>
-                                ))}
+                          scopeGroups.map((group) => {
+                            if (group.isCentre && group.directSubId) {
+                              return (
+                                <label
+                                  key={group.key}
+                                  className="flex items-center gap-2 text-xs font-bold text-zinc-950 dark:text-zinc-50 cursor-pointer"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={allowedSubCompanyIds.includes(group.directSubId)}
+                                    onChange={() => toggleSubCompanyScope(group.directSubId!)}
+                                  />
+                                  <span>{group.label}</span>
+                                </label>
+                              );
+                            }
+
+                            const subIds = group.subCompanies.map((sc) => sc.id);
+                            const allMonthChecked =
+                              subIds.length > 0 && subIds.every((id) => allowedSubCompanyIds.includes(id));
+
+                            return (
+                              <div key={group.key} className="space-y-1.5">
+                                <label className="flex items-center gap-2 text-xs font-bold text-zinc-950 dark:text-zinc-50 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={allMonthChecked}
+                                    onChange={() => toggleMonthGroupsScope(subIds)}
+                                  />
+                                  <span>{group.label}</span>
+                                </label>
+                                <div className="ml-6 flex flex-wrap gap-3">
+                                  {group.subCompanies.map((sc) => (
+                                    <label
+                                      key={sc.id}
+                                      className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-800 dark:text-zinc-200 cursor-pointer"
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        checked={allowedSubCompanyIds.includes(sc.id)}
+                                        onChange={() => toggleSubCompanyScope(sc.id)}
+                                      />
+                                      <span>{sc.name}</span>
+                                    </label>
+                                  ))}
+                                </div>
                               </div>
-                            </div>
-                          ))
+                            );
+                          })
                         )}
                       </div>
                     )}

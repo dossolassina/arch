@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import type {
   BrandSettings,
+  ClassificationType,
   ClipboardState,
   DashboardStats,
   DocumentRecord,
@@ -44,6 +45,7 @@ import { ScannerModal } from './components/ScannerModal.tsx';
 import { ShareModal } from './components/ShareModal.tsx';
 import { MoveCopyModal } from './components/MoveCopyModal.tsx';
 import { PublicShareView } from './components/PublicShareView.tsx';
+import { ClassificationTypeCheckboxes } from './components/ClassificationTypeCheckboxes.tsx';
 
 const DEFAULT_BRAND: BrandSettings = {
   appName: 'Arch',
@@ -166,6 +168,7 @@ function ArchApp() {
   const [quickYearInput, setQuickYearInput] = useState(String(new Date().getFullYear() + 1));
   const [quickClassificationOpen, setQuickClassificationOpen] = useState(false);
   const [quickClassificationInput, setQuickClassificationInput] = useState('');
+  const [quickClassificationType, setQuickClassificationType] = useState<ClassificationType>('assurance');
   const [pendingTrashDocs, setPendingTrashDocs] = useState<DocumentRecord[] | null>(null);
   const [trashingBusy, setTrashingBusy] = useState(false);
   const [exportingZip, setExportingZip] = useState(false);
@@ -334,9 +337,10 @@ function ArchApp() {
       return;
     }
     try {
-      const res = await api.createClassification(trimmed);
+      const res = await api.createClassification(trimmed, quickClassificationType);
       setQuickClassificationOpen(false);
       setQuickClassificationInput('');
+      setQuickClassificationType('assurance');
       addToast('success', `Classeur « ${res.classification.name} » créé.`);
       await refreshWorkspace();
       setActiveView({ kind: 'explorer', level: 'root', id: res.classification.id });
@@ -400,6 +404,7 @@ function ArchApp() {
         }}
         onQuickCreateClassification={() => {
           setQuickClassificationInput('');
+          setQuickClassificationType('assurance');
           setQuickClassificationOpen(true);
         }}
         canExportZip={canExportZip}
@@ -535,6 +540,7 @@ function ArchApp() {
               refreshTick={refreshTick}
               brand={brand}
               onOpenSubCompany={(subId) => setActiveView({ kind: 'explorer', level: 'sub_company', id: subId })}
+              onOpenMonth={(monthId) => setActiveView({ kind: 'explorer', level: 'month', id: monthId })}
               onPreviewDocument={(doc) => setPreviewDoc(doc)}
               onOpenTrash={() => setActiveView({ kind: 'trash' })}
               onOpenExplorerRoot={() => setActiveView({ kind: 'explorer', level: 'root' })}
@@ -577,6 +583,7 @@ function ArchApp() {
               onGlobalQueryChange={setGlobalQuery}
               onPreviewDocument={(doc) => setPreviewDoc(doc)}
               onOpenSubCompany={(subId) => setActiveView({ kind: 'explorer', level: 'sub_company', id: subId })}
+              onOpenMonth={(monthId) => setActiveView({ kind: 'explorer', level: 'month', id: monthId })}
               onToast={addToast}
             />
           )}
@@ -800,17 +807,24 @@ function ArchApp() {
             <h3 className="font-display text-base font-bold text-zinc-950 dark:text-zinc-50">
               Nouveau classeur
             </h3>
-            <input
-              type="text"
-              autoFocus
-              value={quickClassificationInput}
-              onChange={(e) => setQuickClassificationInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') handleCreateQuickClassification();
-              }}
-              placeholder="ex. Archives RH, Direction Juridique"
-              className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
-            />
+            <div className="space-y-3">
+              <input
+                type="text"
+                autoFocus
+                value={quickClassificationInput}
+                onChange={(e) => setQuickClassificationInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') handleCreateQuickClassification();
+                }}
+                placeholder="ex. Archives RH, Direction Juridique"
+                className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
+              />
+              <ClassificationTypeCheckboxes
+                value={quickClassificationType}
+                onChange={setQuickClassificationType}
+                label="Type de classeur"
+              />
+            </div>
             <div className="flex justify-end gap-2">
               <button
                 type="button"

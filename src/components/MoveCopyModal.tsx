@@ -15,14 +15,26 @@ export function MoveCopyModal({ mode, count, tree, onClose, onConfirm }: MoveCop
     const list: Array<{ id: string; label: string; path: string; sub: string }> = [];
     for (const y of tree) {
       const clsPrefix = y.classificationName ? `${y.classificationName} / ` : '';
+      const isCentre = y.classificationType === 'centre';
       for (const m of y.months) {
+        if (isCentre) {
+          if (m.directSubCompanyId) {
+            list.push({
+              id: m.directSubCompanyId,
+              path: `${clsPrefix}${y.label}`,
+              sub: m.label,
+              label: `${clsPrefix}${y.label} / ${m.label}`,
+            });
+          }
+          continue;
+        }
         for (const c of m.companies) {
           for (const sc of c.subCompanies) {
             list.push({
               id: sc.id,
-              path: `${clsPrefix}${y.label} / ${m.label} / ${c.name}`,
+              path: `${clsPrefix}${y.label} / ${m.label}`,
               sub: sc.name,
-              label: `${clsPrefix}${y.label} / ${m.label} / ${c.name} / ${sc.name}`,
+              label: `${clsPrefix}${y.label} / ${m.label} / ${sc.name}`,
             });
           }
         }
@@ -61,7 +73,7 @@ export function MoveCopyModal({ mode, count, tree, onClose, onConfirm }: MoveCop
               {mode === 'copy' ? 'Copier' : 'Déplacer'} {count} document{count > 1 ? 's' : ''}
             </h2>
             <p className="text-xs text-zinc-600 dark:text-zinc-400 mt-0.5">
-              Choisissez le groupe de destination (toute année, mois ou entreprise autorisée)
+              Choisissez la destination (groupe ou mois autorisé)
             </p>
           </div>
           <button
@@ -78,13 +90,13 @@ export function MoveCopyModal({ mode, count, tree, onClose, onConfirm }: MoveCop
             type="text"
             value={filterText}
             onChange={(e) => setFilterText(e.target.value)}
-            placeholder="Filtrer par année, mois, entreprise ou groupe..."
+            placeholder="Filtrer par classeur, année, mois ou groupe..."
             className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-slate-900 dark:text-slate-100"
           />
 
           <div className="max-h-64 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg">
             {filtered.length === 0 ? (
-              <div className="p-6 text-center text-xs text-slate-500">Aucun groupe correspondant.</div>
+              <div className="p-6 text-center text-xs text-slate-500">Aucune destination correspondante.</div>
             ) : (
               filtered.map((dest) => {
                 const active = dest.id === selectedId;

@@ -49,8 +49,13 @@ export function formatLabel(format: DocumentFormat): string {
   }
 }
 
-export function formatBreadcrumbPath(doc: Pick<DocumentRecord, 'yearLabel' | 'monthLabel' | 'companyName' | 'subCompanyName'>): string {
-  return `${doc.yearLabel} / ${doc.monthLabel} / ${doc.companyName} / ${doc.subCompanyName}`;
+export function formatBreadcrumbPath(
+  doc: Pick<DocumentRecord, 'yearLabel' | 'monthLabel' | 'subCompanyName' | 'classificationType'>
+): string {
+  if (doc.classificationType === 'centre') {
+    return `${doc.yearLabel} / ${doc.monthLabel}`;
+  }
+  return `${doc.yearLabel} / ${doc.monthLabel} / ${doc.subCompanyName}`;
 }
 
 export const TRASH_RETENTION_DAYS = 30;
