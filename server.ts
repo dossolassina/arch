@@ -15,13 +15,13 @@ import {
   db,
   deleteDocumentsForSubtree,
   deleteUploadFileSafely,
-  ensureCentreMonthLeafSubCompany,
   FRENCH_MONTHS_SERVER,
   getBrandSettings,
   hashPassword,
   initDatabase,
   INTERNAL_COMPANY_NAME,
   moveFileSafely,
+  normalizeUserPermissions,
   parseUserRow,
   purgeExpiredTrashDocuments,
   recordAuditLog,
@@ -43,6 +43,7 @@ import type {
   DocumentRecord,
   DocumentTypeItem,
   GedClassification,
+  GedSite,
   MonthNode,
   SubCompanyNode,
   UserPermissions,
@@ -53,9 +54,10 @@ import type {
 initDatabase();
 setInterval(() => {
   try {
-    purgeExpiredTrashDocuments();
+    purgeExpiredTrashDocuments(true);
+    db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(new Date().toISOString());
   } catch (err) {
-    console.error('Periodic trash retention purge failed:', err);
+    console.error('Periodic maintenance failed:', err);
   }
 }, 60 * 60 * 1000).unref();
 
@@ -118,11 +120,69 @@ function isValidHexColor(value: unknown): value is string {
   return typeof value === 'string' && /^#[0-9a-fA-F]{6}$/.test(value);
 }
 
-function canAccessSubCompany(user: UserProfile, companyId: string, subCompanyId: string): boolean {
+function canAccessSite(user: UserProfile, siteId: string | null | undefined): boolean {
   if (user.isAdmin || user.scopeMode === 'all') return true;
-  if (user.allowedSubCompanyIds.includes(subCompanyId)) return true;
-  if (user.allowedCompanyIds.includes(companyId)) return true;
+  return Boolean(siteId && user.allowedSiteIds.includes(siteId));
+}
+
+function canAccessClassification(
+  user: UserProfile,
+  siteId: string | null | undefined,
+  classificationId: string | null | undefined
+): boolean {
+  if (canAccessSite(user, siteId)) return true;
+  return Boolean(classificationId && user.allowedClassificationIds.includes(classificationId));
+}
+
+function canAccessHierarchy(
+  user: UserProfile,
+  target: {
+    siteId?: string | null;
+    classificationId?: string | null;
+    companyId?: string | null;
+    subCompanyId?: string | null;
+  }
+): boolean {
+  if (user.isAdmin || user.scopeMode === 'all') return true;
+  if (target.siteId && user.allowedSiteIds.includes(target.siteId)) return true;
+  if (target.classificationId && user.allowedClassificationIds.includes(target.classificationId)) return true;
+  if (target.companyId && user.allowedCompanyIds.includes(target.companyId)) return true;
+  if (target.subCompanyId && user.allowedSubCompanyIds.includes(target.subCompanyId)) return true;
   return false;
+}
+
+function buildDocumentScopeClause(user: UserProfile, params: unknown[]): string | 'EMPTY' | null {
+  if (user.isAdmin || user.scopeMode === 'all') return null;
+  const scopeParts: string[] = [];
+  if (user.allowedSiteIds.length > 0) {
+    scopeParts.push(`gc.site_id IN (${user.allowedSiteIds.map(() => '?').join(',')})`);
+    params.push(...user.allowedSiteIds);
+  }
+  if (user.allowedClassificationIds.length > 0) {
+    scopeParts.push(`gc.id IN (${user.allowedClassificationIds.map(() => '?').join(',')})`);
+    params.push(...user.allowedClassificationIds);
+  }
+  if (user.allowedCompanyIds.length > 0) {
+    scopeParts.push(`c.id IN (${user.allowedCompanyIds.map(() => '?').join(',')})`);
+    params.push(...user.allowedCompanyIds);
+  }
+  if (user.allowedSubCompanyIds.length > 0) {
+    scopeParts.push(`sc.id IN (${user.allowedSubCompanyIds.map(() => '?').join(',')})`);
+    params.push(...user.allowedSubCompanyIds);
+  }
+  if (scopeParts.length === 0) return 'EMPTY';
+  return `(${scopeParts.join(' OR ')})`;
+}
+
+function formatDocumentAuditLocation(row: {
+  classification_type?: string;
+  company_name?: string;
+  sub_company_name?: string;
+}): string {
+  if (row.classification_type === 'centre' || row.company_name === INTERNAL_COMPANY_NAME) {
+    return row.sub_company_name || '';
+  }
+  return `${row.company_name || ''} / ${row.sub_company_name || ''}`;
 }
 
 function getSubCompanyHierarchy(subCompanyId: string): {
@@ -130,14 +190,18 @@ function getSubCompanyHierarchy(subCompanyId: string): {
   companyId: string;
   monthId: string;
   yearId: string;
+  classificationId: string;
+  siteId: string;
 } | null {
   const row = db
     .prepare(
-      `SELECT sc.id as subCompanyId, c.id as companyId, m.id as monthId, y.id as yearId
+      `SELECT sc.id as subCompanyId, c.id as companyId, m.id as monthId, y.id as yearId,
+              gc.id as classificationId, gc.site_id as siteId
        FROM sub_companies sc
        JOIN companies c ON c.id = sc.company_id
        JOIN months m ON m.id = c.month_id
        JOIN years y ON y.id = m.year_id
+       JOIN ged_classifications gc ON gc.id = y.classification_id
        WHERE sc.id = ?`
     )
     .get(subCompanyId) as any;
@@ -226,6 +290,7 @@ const DOC_SELECT_JOIN = `
     y.id as year_id,
     y.label as year_label,
     gc.id as classification_id,
+    gc.site_id as site_id,
     gc.name as classification_name,
     gc.classification_type as classification_type
   FROM documents d
@@ -240,9 +305,10 @@ const DOC_SELECT_JOIN = `
 function getDocumentTypes(): DocumentTypeItem[] {
   const rows = db
     .prepare(
-      `SELECT dt.*,
-        (SELECT COUNT(*) FROM documents d WHERE d.document_type_id = dt.id AND d.deleted_at IS NULL) as document_count
+      `SELECT dt.*, COUNT(d.id) as document_count
        FROM document_types dt
+       LEFT JOIN documents d ON d.document_type_id = dt.id AND d.deleted_at IS NULL
+       GROUP BY dt.id
        ORDER BY dt.sort_order ASC, dt.label ASC`
     )
     .all() as any[];
@@ -258,74 +324,65 @@ function getDocumentTypes(): DocumentTypeItem[] {
 }
 
 function getScopedClassifications(user: UserProfile): GedClassification[] {
+  const unrestricted = user.isAdmin || user.scopeMode === 'all';
+  const allowedSiteSet = new Set(user.allowedSiteIds);
+  const allowedClsSet = new Set(user.allowedClassificationIds);
+  const allowedCompanySet = new Set(user.allowedCompanyIds);
+  const allowedSubSet = new Set(user.allowedSubCompanyIds);
+
+  const sites = db
+    .prepare('SELECT id, name FROM ged_sites ORDER BY sort_order ASC, created_at ASC, name ASC')
+    .all() as Array<{ id: string; name: string }>;
+  const siteNameById = new Map<string, string>(sites.map((s) => [s.id, s.name]));
+  const fallbackSiteId = sites[0]?.id || 'site_default';
+
   const classifications = db
     .prepare('SELECT * FROM ged_classifications ORDER BY sort_order ASC, created_at ASC, name ASC')
     .all() as any[];
   const years = db.prepare('SELECT * FROM years ORDER BY label DESC').all() as any[];
   const months = db.prepare('SELECT * FROM months ORDER BY month_number ASC').all() as any[];
 
-  const clsTypeById = new Map<string, ClassificationType>(
-    classifications.map((c) => [c.id, c.classification_type === 'centre' ? 'centre' : 'assurance'])
-  );
-  const yearClsTypeById = new Map<string, ClassificationType>(
-    years.map((y) => [y.id, clsTypeById.get(y.classification_id || 'cls_default') || 'assurance'])
-  );
-  const monthClsTypeById = new Map<string, ClassificationType>(
-    months.map((m) => [m.id, yearClsTypeById.get(m.year_id) || 'assurance'])
-  );
-
-  // Ensure every month in a 'centre' classeur has a leaf sub_company for direct uploads & RBAC
-  const centreMonthIds = months.filter((m) => monthClsTypeById.get(m.id) === 'centre').map((m) => m.id);
-  if (centreMonthIds.length > 0) {
-    const existingLeafRows = db
-      .prepare(
-        `SELECT c.month_id FROM sub_companies sc
-         JOIN companies c ON c.id = sc.company_id
-         WHERE sc.name = ?`
-      )
-      .all(CENTRE_LEAF_GROUP_NAME) as Array<{ month_id: string }>;
-    const existingLeafMonths = new Set(existingLeafRows.map((r) => r.month_id));
-    for (const mId of centreMonthIds) {
-      if (!existingLeafMonths.has(mId)) {
-        ensureCentreMonthLeafSubCompany(mId);
-      }
+  const clsSiteById = new Map<string, string>();
+  const clsTypeById = new Map<string, ClassificationType>();
+  const clsExplicitlyAllowed = new Set<string>();
+  for (const c of classifications) {
+    const resolvedSiteId = c.site_id && siteNameById.has(c.site_id) ? c.site_id : fallbackSiteId;
+    clsSiteById.set(c.id, resolvedSiteId);
+    clsTypeById.set(c.id, c.classification_type === 'centre' ? 'centre' : 'assurance');
+    if (unrestricted || allowedSiteSet.has(resolvedSiteId) || allowedClsSet.has(c.id)) {
+      clsExplicitlyAllowed.add(c.id);
     }
   }
 
+  const yearClsById = new Map<string, string>(years.map((y) => [y.id, y.classification_id || 'cls_default']));
+  const monthClsById = new Map<string, string>(
+    months.map((m) => [m.id, yearClsById.get(m.year_id) || 'cls_default'])
+  );
+
   const companies = db.prepare('SELECT * FROM companies ORDER BY name ASC').all() as any[];
-  const subCompanies = db
-    .prepare(
-      `SELECT sc.*,
-        (SELECT COUNT(*) FROM documents d WHERE d.sub_company_id = sc.id AND d.deleted_at IS NULL) as doc_count
-       FROM sub_companies sc
-       ORDER BY sc.name ASC`
-    )
-    .all() as any[];
+  const subCompanies = db.prepare('SELECT * FROM sub_companies ORDER BY name ASC').all() as any[];
+
+  // Single grouped query for active document counts (avoids correlated subquery per sub_company)
+  const docCountRows = db
+    .prepare('SELECT sub_company_id, COUNT(*) as c FROM documents WHERE deleted_at IS NULL GROUP BY sub_company_id')
+    .all() as Array<{ sub_company_id: string; c: number }>;
+  const docCountBySubId = new Map<string, number>(docCountRows.map((r) => [r.sub_company_id, Number(r.c || 0)]));
 
   const companyMonthById = new Map<string, string>(companies.map((c) => [c.id, c.month_id]));
   const subByCompany = new Map<string, SubCompanyNode[]>();
-  const centreLeafSubByMonth = new Map<string, string>();
-  const accessibleFirstSubByMonth = new Map<string, string>();
   const accessibleDocCountByMonth = new Map<string, number>();
 
   for (const sc of subCompanies) {
-    if (!canAccessSubCompany(user, sc.company_id, sc.id)) continue;
+    if (sc.name === CENTRE_LEAF_GROUP_NAME) continue;
     const monthId = companyMonthById.get(sc.company_id);
     if (!monthId) continue;
-    const clsType = monthClsTypeById.get(monthId) || 'assurance';
-    const docCount = Number(sc.doc_count || 0);
+    const clsId = monthClsById.get(monthId) || 'cls_default';
+    const isAllowed =
+      clsExplicitlyAllowed.has(clsId) || allowedCompanySet.has(sc.company_id) || allowedSubSet.has(sc.id);
+    if (!isAllowed) continue;
 
+    const docCount = docCountBySubId.get(sc.id) || 0;
     accessibleDocCountByMonth.set(monthId, (accessibleDocCountByMonth.get(monthId) || 0) + docCount);
-    if (!accessibleFirstSubByMonth.has(monthId)) {
-      accessibleFirstSubByMonth.set(monthId, sc.id);
-    }
-    if (sc.name === CENTRE_LEAF_GROUP_NAME) {
-      centreLeafSubByMonth.set(monthId, sc.id);
-      continue;
-    }
-    if (clsType === 'centre') {
-      continue;
-    }
 
     const list = subByCompany.get(sc.company_id) || [];
     list.push({
@@ -340,20 +397,34 @@ function getScopedClassifications(user: UserProfile): GedClassification[] {
   const companyByMonth = new Map<string, CompanyNode[]>();
   const explicitlyAllowedMonthSet = new Set<string>();
   for (const c of companies) {
-    const clsType = monthClsTypeById.get(c.month_id) || 'assurance';
-    const explicitlyAllowedCompany =
-      user.isAdmin || user.scopeMode === 'all' || user.allowedCompanyIds.includes(c.id);
+    const clsId = monthClsById.get(c.month_id) || 'cls_default';
+    const clsType = clsTypeById.get(clsId) || 'assurance';
+    const explicitlyAllowedCompany = clsExplicitlyAllowed.has(clsId) || allowedCompanySet.has(c.id);
     if (explicitlyAllowedCompany) {
       explicitlyAllowedMonthSet.add(c.month_id);
     }
-    if (clsType === 'centre') continue;
     const allowedSubs = subByCompany.get(c.id) || [];
+
+    if (clsType === 'centre') {
+      if (allowedSubs.length === 0) continue;
+      const list = companyByMonth.get(c.month_id) || [];
+      list.push({
+        id: c.id,
+        monthId: c.month_id,
+        name: c.name,
+        subCompanies: allowedSubs,
+      });
+      companyByMonth.set(c.month_id, list);
+      continue;
+    }
+
+    if (c.name === INTERNAL_COMPANY_NAME && allowedSubs.length === 0) continue;
     if (!explicitlyAllowedCompany && allowedSubs.length === 0) continue;
     const list = companyByMonth.get(c.month_id) || [];
     list.push({
       id: c.id,
       monthId: c.month_id,
-      name: c.name,
+      name: c.name === INTERNAL_COMPANY_NAME ? 'Assurance générale' : c.name,
       subCompanies: allowedSubs,
     });
     companyByMonth.set(c.month_id, list);
@@ -361,16 +432,17 @@ function getScopedClassifications(user: UserProfile): GedClassification[] {
 
   const monthByYear = new Map<string, MonthNode[]>();
   for (const m of months) {
-    const clsType = monthClsTypeById.get(m.id) || 'assurance';
-    const allowedCompanies = clsType === 'centre' ? [] : companyByMonth.get(m.id) || [];
-    const directSubCompanyId =
+    const clsId = monthClsById.get(m.id) || 'cls_default';
+    const clsType = clsTypeById.get(clsId) || 'assurance';
+    const allowedCompanies = companyByMonth.get(m.id) || [];
+    const centreSubsCount =
       clsType === 'centre'
-        ? centreLeafSubByMonth.get(m.id) || accessibleFirstSubByMonth.get(m.id)
-        : undefined;
+        ? allowedCompanies.reduce((acc, c) => acc + c.subCompanies.length, 0)
+        : 0;
 
-    if (user.scopeMode === 'restricted' && !user.isAdmin) {
+    if (!clsExplicitlyAllowed.has(clsId)) {
       if (clsType === 'centre') {
-        if (!directSubCompanyId && !explicitlyAllowedMonthSet.has(m.id)) continue;
+        if (centreSubsCount === 0 && !explicitlyAllowedMonthSet.has(m.id)) continue;
       } else if (allowedCompanies.length === 0) {
         continue;
       }
@@ -382,7 +454,6 @@ function getScopedClassifications(user: UserProfile): GedClassification[] {
       yearId: m.year_id,
       monthNumber: Number(m.month_number),
       label: m.label,
-      directSubCompanyId,
       documentCount: accessibleDocCountByMonth.get(m.id) || 0,
       companies: allowedCompanies,
     });
@@ -392,9 +463,9 @@ function getScopedClassifications(user: UserProfile): GedClassification[] {
   const classificationNameById = new Map<string, string>(classifications.map((c) => [c.id, c.name]));
   const yearsByClassification = new Map<string, YearNode[]>();
   for (const y of years) {
-    const allowedMonths = monthByYear.get(y.id) || [];
-    if (user.scopeMode === 'restricted' && !user.isAdmin && allowedMonths.length === 0) continue;
     const clsId = y.classification_id || 'cls_default';
+    const allowedMonths = monthByYear.get(y.id) || [];
+    if (!clsExplicitlyAllowed.has(clsId) && allowedMonths.length === 0) continue;
     const list = yearsByClassification.get(clsId) || [];
     list.push({
       id: y.id,
@@ -410,14 +481,48 @@ function getScopedClassifications(user: UserProfile): GedClassification[] {
   const result: GedClassification[] = [];
   for (const cls of classifications) {
     const clsYears = yearsByClassification.get(cls.id) || [];
-    if (user.scopeMode === 'restricted' && !user.isAdmin && clsYears.length === 0) continue;
+    if (!clsExplicitlyAllowed.has(cls.id) && clsYears.length === 0) continue;
+    const resolvedSiteId = clsSiteById.get(cls.id) || fallbackSiteId;
     result.push({
       id: cls.id,
+      siteId: resolvedSiteId,
+      siteName: siteNameById.get(resolvedSiteId) || 'Site principal',
       name: cls.name,
       type: cls.classification_type === 'centre' ? 'centre' : 'assurance',
       sortOrder: Number(cls.sort_order || 0),
       createdAt: cls.created_at,
       years: clsYears,
+    });
+  }
+  return result;
+}
+
+function getScopedSites(user: UserProfile, precomputed?: GedClassification[]): GedSite[] {
+  const unrestricted = user.isAdmin || user.scopeMode === 'all';
+  const allowedSiteSet = new Set(user.allowedSiteIds);
+  const sites = db
+    .prepare('SELECT * FROM ged_sites ORDER BY sort_order ASC, created_at ASC, name ASC')
+    .all() as any[];
+  const siteIdSet = new Set<string>(sites.map((s) => s.id));
+  const classifications = precomputed ?? getScopedClassifications(user);
+  const bySite = new Map<string, GedClassification[]>();
+  const fallbackSiteId = sites[0]?.id || 'site_default';
+  for (const cls of classifications) {
+    const targetSiteId = siteIdSet.has(cls.siteId) ? cls.siteId : fallbackSiteId;
+    const list = bySite.get(targetSiteId) || [];
+    list.push(cls);
+    bySite.set(targetSiteId, list);
+  }
+  const result: GedSite[] = [];
+  for (const site of sites) {
+    const siteClassifications = bySite.get(site.id) || [];
+    if (!unrestricted && !allowedSiteSet.has(site.id) && siteClassifications.length === 0) continue;
+    result.push({
+      id: site.id,
+      name: site.name,
+      sortOrder: Number(site.sort_order || 0),
+      createdAt: site.created_at,
+      classifications: siteClassifications,
     });
   }
   return result;
@@ -638,43 +743,16 @@ async function startServer() {
   app.get('/api/dashboard', requireAuth, (req: AuthedRequest, res) => {
     purgeExpiredTrashDocuments();
     const user = req.user!;
-    const allActiveRows = db
-      .prepare(`${DOC_SELECT_JOIN} WHERE d.deleted_at IS NULL ORDER BY d.created_at DESC`)
-      .all() as any[];
-
-    const scopedActive = allActiveRows
-      .filter((r) => canAccessSubCompany(user, r.company_id, r.sub_company_id))
-      .map(mapDocumentRow);
-
-    const allTrashRows = db
-      .prepare(`${DOC_SELECT_JOIN} WHERE d.deleted_at IS NOT NULL`)
-      .all() as any[];
-    const trashCount = allTrashRows.filter((r) => canAccessSubCompany(user, r.company_id, r.sub_company_id)).length;
-
-    const totalSizeBytes = scopedActive.reduce((acc, d) => acc + d.sizeBytes, 0);
-
     const types = getDocumentTypes();
     const byTypeMap = new Map<string, { typeId: string; label: string; color: string; count: number; sizeBytes: number }>();
     for (const t of types) {
       byTypeMap.set(t.id, { typeId: t.id, label: t.label, color: t.color, count: 0, sizeBytes: 0 });
     }
-    for (const doc of scopedActive) {
-      const bucket = byTypeMap.get(doc.documentTypeId);
-      if (bucket) {
-        bucket.count += 1;
-        bucket.sizeBytes += doc.sizeBytes;
-      }
-    }
-
     const formatCounts: Record<DocumentFormat, number> = { pdf: 0, image: 0, text: 0 };
-    for (const doc of scopedActive) {
-      formatCounts[doc.format] = (formatCounts[doc.format] || 0) + 1;
-    }
 
     const classifications = getScopedClassifications(user);
     const subCompanySet = new Set<string>();
     for (const cls of classifications) {
-      if (cls.type === 'centre') continue;
       for (const y of cls.years) {
         for (const m of y.months) {
           for (const c of m.companies) {
@@ -686,27 +764,98 @@ async function startServer() {
       }
     }
 
+    const scopeParams: unknown[] = [];
+    const scopeClause = buildDocumentScopeClause(user, scopeParams);
+    if (scopeClause === 'EMPTY') {
+      res.json({
+        totalDocuments: 0,
+        totalSizeBytes: 0,
+        totalCompanies: classifications.length,
+        totalSubCompanies: subCompanySet.size,
+        trashCount: 0,
+        byType: Array.from(byTypeMap.values()),
+        byFormat: [
+          { format: 'pdf', count: 0 },
+          { format: 'image', count: 0 },
+          { format: 'text', count: 0 },
+        ],
+        recentDocuments: [],
+      });
+      return;
+    }
+
+    const baseJoin = `
+      FROM documents d
+      JOIN sub_companies sc ON sc.id = d.sub_company_id
+      JOIN companies c ON c.id = sc.company_id
+      JOIN months m ON m.id = c.month_id
+      JOIN years y ON y.id = m.year_id
+      JOIN ged_classifications gc ON gc.id = y.classification_id
+    `;
+    const activeWhere = scopeClause ? `WHERE d.deleted_at IS NULL AND ${scopeClause}` : 'WHERE d.deleted_at IS NULL';
+    const trashWhere = scopeClause ? `WHERE d.deleted_at IS NOT NULL AND ${scopeClause}` : 'WHERE d.deleted_at IS NOT NULL';
+
+    const totalsRow = db
+      .prepare(`SELECT COUNT(*) as totalDocuments, COALESCE(SUM(d.size_bytes), 0) as totalSizeBytes ${baseJoin} ${activeWhere}`)
+      .get(...scopeParams) as { totalDocuments: number; totalSizeBytes: number } | undefined;
+
+    const trashRow = db
+      .prepare(`SELECT COUNT(*) as trashCount ${baseJoin} ${trashWhere}`)
+      .get(...scopeParams) as { trashCount: number } | undefined;
+
+    const typeRows = db
+      .prepare(
+        `SELECT d.document_type_id as typeId, COUNT(*) as count, COALESCE(SUM(d.size_bytes), 0) as sizeBytes
+         ${baseJoin} ${activeWhere}
+         GROUP BY d.document_type_id`
+      )
+      .all(...scopeParams) as Array<{ typeId: string; count: number; sizeBytes: number }>;
+
+    for (const tr of typeRows) {
+      const bucket = byTypeMap.get(tr.typeId);
+      if (bucket) {
+        bucket.count = Number(tr.count || 0);
+        bucket.sizeBytes = Number(tr.sizeBytes || 0);
+      }
+    }
+
+    const formatRows = db
+      .prepare(`SELECT d.format as format, COUNT(*) as count ${baseJoin} ${activeWhere} GROUP BY d.format`)
+      .all(...scopeParams) as Array<{ format: DocumentFormat; count: number }>;
+
+    for (const fr of formatRows) {
+      if (fr.format in formatCounts) {
+        formatCounts[fr.format] = Number(fr.count || 0);
+      }
+    }
+
+    const recentRows = db
+      .prepare(`${DOC_SELECT_JOIN} ${activeWhere} ORDER BY d.created_at DESC LIMIT 8`)
+      .all(...scopeParams) as any[];
+
     res.json({
-      totalDocuments: scopedActive.length,
-      totalSizeBytes,
+      totalDocuments: Number(totalsRow?.totalDocuments || 0),
+      totalSizeBytes: Number(totalsRow?.totalSizeBytes || 0),
       totalCompanies: classifications.length,
       totalSubCompanies: subCompanySet.size,
-      trashCount,
+      trashCount: Number(trashRow?.trashCount || 0),
       byType: Array.from(byTypeMap.values()),
       byFormat: [
         { format: 'pdf', count: formatCounts.pdf },
         { format: 'image', count: formatCounts.image },
         { format: 'text', count: formatCounts.text },
       ],
-      recentDocuments: scopedActive.slice(0, 8),
+      recentDocuments: recentRows.map(mapDocumentRow),
     });
   });
 
-  // Strict Folder Tree & Classeurs
+  // Strict Folder Tree, Sites & Classeurs
   app.get('/api/tree', requireAuth, (req: AuthedRequest, res) => {
     purgeExpiredTrashDocuments();
     const classifications = getScopedClassifications(req.user!);
+    const sites = getScopedSites(req.user!, classifications);
     res.json({
+      sites,
       classifications,
       tree: classifications.flatMap((c) => c.years),
     });
@@ -811,15 +960,6 @@ async function startServer() {
       return candidate;
     };
 
-    const docsByMonth = new Map<string, any[]>();
-    for (const docList of docsBySubCompany.values()) {
-      for (const doc of docList) {
-        const mList = docsByMonth.get(doc.month_id) || [];
-        mList.push(doc);
-        docsByMonth.set(doc.month_id, mList);
-      }
-    }
-
     const addDocsToZipFolder = (folderSegments: string[], docs: any[]) => {
       for (const doc of docs) {
         const fullPath = resolveConfinedUploadPath(doc.stored_filename);
@@ -847,15 +987,23 @@ async function startServer() {
 
         for (const month of year.months) {
           const monthSeg = sanitizeFsSegment(month.label, 'Mois');
-          const monthFolderSegments = ensureZipDir([clsSeg, yearSeg, monthSeg]);
+          ensureZipDir([clsSeg, yearSeg, monthSeg]);
 
           if (cls.type === 'centre') {
-            addDocsToZipFolder(monthFolderSegments, docsByMonth.get(month.id) || []);
-          } else {
             for (const company of month.companies) {
               for (const sub of company.subCompanies) {
-                const subSeg = sanitizeFsSegment(sub.name, 'Groupe');
+                const subSeg = sanitizeFsSegment(sub.name, 'Centre');
                 const folderSegments = ensureZipDir([clsSeg, yearSeg, monthSeg, subSeg]);
+                addDocsToZipFolder(folderSegments, docsBySubCompany.get(sub.id) || []);
+              }
+            }
+          } else {
+            for (const company of month.companies) {
+              const compSeg = sanitizeFsSegment(company.name, 'Assurance');
+              ensureZipDir([clsSeg, yearSeg, monthSeg, compSeg]);
+              for (const sub of company.subCompanies) {
+                const subSeg = sanitizeFsSegment(sub.name, 'Groupe');
+                const folderSegments = ensureZipDir([clsSeg, yearSeg, monthSeg, compSeg, subSeg]);
                 addDocsToZipFolder(folderSegments, docsBySubCompany.get(sub.id) || []);
               }
             }
@@ -879,18 +1027,167 @@ async function startServer() {
     zipfile.end();
   });
 
+  app.get('/api/sites', requireAuth, (req: AuthedRequest, res) => {
+    res.json({ sites: getScopedSites(req.user!) });
+  });
+
+  app.post('/api/sites', requireAuth, requirePermission('manageSites'), (req: AuthedRequest, res) => {
+    if (!req.user!.isAdmin && req.user!.scopeMode === 'restricted') {
+      res.status(403).json({ error: 'Les utilisateurs à périmètre restreint ne peuvent pas créer un nouveau site.' });
+      return;
+    }
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    if (name.length < 2 || name.length > 80) {
+      res.status(400).json({ error: 'Le nom du site doit contenir entre 2 et 80 caractères.' });
+      return;
+    }
+    const dup = db.prepare('SELECT id FROM ged_sites WHERE lower(name) = lower(?)').get(name);
+    if (dup) {
+      res.status(409).json({ error: `Le site « ${name} » existe déjà.` });
+      return;
+    }
+    const maxOrder = (db.prepare('SELECT MAX(sort_order) as m FROM ged_sites').get() as any)?.m ?? 0;
+    const id = createId('site');
+    const now = new Date().toISOString();
+    db.prepare('INSERT INTO ged_sites (id, name, sort_order, created_at) VALUES (?, ?, ?, ?)').run(
+      id,
+      name,
+      Number(maxOrder) + 1,
+      now
+    );
+    recordAuditLog({
+      userId: req.user!.id,
+      username: req.user!.username,
+      userFullName: req.user!.fullName,
+      action: 'structure.site_create',
+      actionLabel: 'Création de site',
+      category: 'structure',
+      targetType: 'site',
+      targetId: id,
+      targetLabel: name,
+    });
+    res.status(201).json({
+      site: { id, name, sortOrder: Number(maxOrder) + 1, createdAt: now, classifications: [] },
+    });
+  });
+
+  app.patch('/api/sites/:id', requireAuth, requirePermission('manageSites'), (req: AuthedRequest, res) => {
+    if (!canAccessSite(req.user!, req.params.id)) {
+      res.status(403).json({ error: 'Accès refusé pour modifier ce site.' });
+      return;
+    }
+    const prev = db.prepare('SELECT name FROM ged_sites WHERE id = ?').get(req.params.id) as
+      | { name: string }
+      | undefined;
+    if (!prev) {
+      res.status(404).json({ error: 'Site introuvable.' });
+      return;
+    }
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    if (name.length < 2 || name.length > 80) {
+      res.status(400).json({ error: 'Le nom du site doit contenir entre 2 et 80 caractères.' });
+      return;
+    }
+    const dup = db.prepare('SELECT id FROM ged_sites WHERE lower(name) = lower(?) AND id != ?').get(name, req.params.id);
+    if (dup) {
+      res.status(409).json({ error: `Le site « ${name} » existe déjà.` });
+      return;
+    }
+    db.prepare('UPDATE ged_sites SET name = ? WHERE id = ?').run(name, req.params.id);
+    recordAuditLog({
+      userId: req.user!.id,
+      username: req.user!.username,
+      userFullName: req.user!.fullName,
+      action: 'structure.site_rename',
+      actionLabel: 'Renommage de site',
+      category: 'structure',
+      targetType: 'site',
+      targetId: req.params.id,
+      targetLabel: name,
+      details: `Ancien nom : ${prev.name}`,
+    });
+    res.json({ id: req.params.id, name });
+  });
+
+  app.delete('/api/sites/:id', requireAuth, requirePermission('manageSites'), (req: AuthedRequest, res) => {
+    if (!canAccessSite(req.user!, req.params.id)) {
+      res.status(403).json({ error: 'Accès refusé pour supprimer ce site.' });
+      return;
+    }
+    const totalSites = (db.prepare('SELECT COUNT(*) as c FROM ged_sites').get() as any)?.c ?? 0;
+    if (totalSites <= 1) {
+      res.status(400).json({ error: 'Vous devez conserver au moins un site.' });
+      return;
+    }
+    const existing = db.prepare('SELECT name FROM ged_sites WHERE id = ?').get(req.params.id) as
+      | { name: string }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Site introuvable.' });
+      return;
+    }
+    const siteClassifications = db
+      .prepare('SELECT id FROM ged_classifications WHERE site_id = ?')
+      .all(req.params.id) as Array<{ id: string }>;
+    const remainingClassifications =
+      (
+        db.prepare('SELECT COUNT(*) as c FROM ged_classifications WHERE site_id != ?').get(req.params.id) as any
+      )?.c ?? 0;
+    if (remainingClassifications < 1) {
+      res.status(400).json({
+        error: 'Impossible de supprimer ce site : au moins un classeur doit rester disponible dans un autre site.',
+      });
+      return;
+    }
+    for (const cls of siteClassifications) {
+      deleteDocumentsForSubtree('classification', cls.id);
+    }
+    db.prepare('DELETE FROM ged_sites WHERE id = ?').run(req.params.id);
+    syncUploadDirectoryTree();
+    recordAuditLog({
+      userId: req.user!.id,
+      username: req.user!.username,
+      userFullName: req.user!.fullName,
+      action: 'structure.site_delete',
+      actionLabel: 'Suppression de site',
+      category: 'structure',
+      targetType: 'site',
+      targetId: req.params.id,
+      targetLabel: existing.name,
+    });
+    res.json({ ok: true });
+  });
+
   app.get('/api/classifications', requireAuth, (req: AuthedRequest, res) => {
     res.json({ classifications: getScopedClassifications(req.user!) });
   });
 
-  app.post('/api/classifications', requireAuth, requirePermission('manageStructure'), (req: AuthedRequest, res) => {
+  app.post('/api/classifications', requireAuth, requirePermission('manageClassifications'), (req: AuthedRequest, res) => {
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     const rawType = typeof req.body?.type === 'string' ? req.body.type.trim().toLowerCase() : 'assurance';
     const type: ClassificationType = rawType === 'centre' ? 'centre' : 'assurance';
+    const requestedSiteId = typeof req.body?.siteId === 'string' ? req.body.siteId.trim() : '';
     if (name.length < 2 || name.length > 80) {
       res.status(400).json({ error: 'Le nom du classeur doit contenir entre 2 et 80 caractères.' });
       return;
     }
+
+    const siteRow = requestedSiteId
+      ? (db.prepare('SELECT id, name FROM ged_sites WHERE id = ?').get(requestedSiteId) as
+          | { id: string; name: string }
+          | undefined)
+      : (db.prepare('SELECT id, name FROM ged_sites ORDER BY sort_order ASC, created_at ASC LIMIT 1').get() as
+          | { id: string; name: string }
+          | undefined);
+    if (!siteRow) {
+      res.status(404).json({ error: 'Site introuvable.' });
+      return;
+    }
+    if (!canAccessSite(req.user!, siteRow.id)) {
+      res.status(403).json({ error: 'Accès refusé pour créer un classeur dans ce site.' });
+      return;
+    }
+
     const dup = db.prepare('SELECT id FROM ged_classifications WHERE lower(name) = lower(?)').get(name);
     if (dup) {
       res.status(409).json({ error: `Le classeur « ${name} » existe déjà.` });
@@ -900,8 +1197,8 @@ async function startServer() {
     const id = createId('cls');
     const now = new Date().toISOString();
     db.prepare(
-      'INSERT INTO ged_classifications (id, name, classification_type, sort_order, created_at) VALUES (?, ?, ?, ?, ?)'
-    ).run(id, name, type, Number(maxOrder) + 1, now);
+      'INSERT INTO ged_classifications (id, site_id, name, classification_type, sort_order, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+    ).run(id, siteRow.id, name, type, Number(maxOrder) + 1, now);
     syncUploadDirectoryTree();
     recordAuditLog({
       userId: req.user!.id,
@@ -913,19 +1210,32 @@ async function startServer() {
       targetType: 'classification',
       targetId: id,
       targetLabel: name,
-      details: `Type : ${type === 'centre' ? 'Centre' : 'Assurance'}`,
+      details: `Site : ${siteRow.name} · Type : ${type === 'centre' ? 'Centre' : 'Assurance'}`,
     });
     res.status(201).json({
-      classification: { id, name, type, sortOrder: Number(maxOrder) + 1, createdAt: now, years: [] },
+      classification: {
+        id,
+        siteId: siteRow.id,
+        siteName: siteRow.name,
+        name,
+        type,
+        sortOrder: Number(maxOrder) + 1,
+        createdAt: now,
+        years: [],
+      },
     });
   });
 
-  app.patch('/api/classifications/:id', requireAuth, requirePermission('manageStructure'), (req: AuthedRequest, res) => {
+  app.patch('/api/classifications/:id', requireAuth, requirePermission('manageClassifications'), (req: AuthedRequest, res) => {
     const prev = db
-      .prepare('SELECT name, classification_type FROM ged_classifications WHERE id = ?')
-      .get(req.params.id) as { name: string; classification_type: string } | undefined;
+      .prepare('SELECT name, classification_type, site_id FROM ged_classifications WHERE id = ?')
+      .get(req.params.id) as { name: string; classification_type: string; site_id: string } | undefined;
     if (!prev) {
       res.status(404).json({ error: 'Classeur introuvable.' });
+      return;
+    }
+    if (!canAccessClassification(req.user!, prev.site_id, req.params.id)) {
+      res.status(403).json({ error: 'Accès refusé pour modifier ce classeur.' });
       return;
     }
 
@@ -946,6 +1256,24 @@ async function startServer() {
       nextType = req.body.type;
     }
 
+    let nextSiteId = prev.site_id;
+    let nextSiteName: string | null = null;
+    if (typeof req.body?.siteId === 'string' && req.body.siteId.trim()) {
+      const candidateSite = db
+        .prepare('SELECT id, name FROM ged_sites WHERE id = ?')
+        .get(req.body.siteId.trim()) as { id: string; name: string } | undefined;
+      if (!candidateSite) {
+        res.status(404).json({ error: 'Site introuvable.' });
+        return;
+      }
+      if (!canAccessSite(req.user!, candidateSite.id)) {
+        res.status(403).json({ error: 'Accès refusé pour déplacer ce classeur vers ce site.' });
+        return;
+      }
+      nextSiteId = candidateSite.id;
+      nextSiteName = candidateSite.name;
+    }
+
     if (hasName) {
       const dup = db
         .prepare('SELECT id FROM ged_classifications WHERE lower(name) = lower(?) AND id != ?')
@@ -956,58 +1284,39 @@ async function startServer() {
       }
     }
 
-    db.prepare('UPDATE ged_classifications SET name = ?, classification_type = ? WHERE id = ?').run(
+    db.prepare('UPDATE ged_classifications SET name = ?, classification_type = ?, site_id = ? WHERE id = ?').run(
       nextName,
       nextType,
+      nextSiteId,
       req.params.id
     );
 
-    if (prevType !== nextType) {
-      if (nextType === 'centre') {
-        const clsMonths = db
-          .prepare(
-            `SELECT m.id FROM months m
-             JOIN years y ON y.id = m.year_id
-             WHERE y.classification_id = ?`
-          )
-          .all(req.params.id) as Array<{ id: string }>;
-        for (const m of clsMonths) {
-          ensureCentreMonthLeafSubCompany(m.id);
-        }
-      } else {
-        // Switching from 'centre' -> 'assurance': preserve non-empty leaf containers as 'Général', remove empty ones
-        const leafSubs = db
-          .prepare(
-            `SELECT sc.id, sc.company_id, c.month_id FROM sub_companies sc
-             JOIN companies c ON c.id = sc.company_id
-             JOIN months m ON m.id = c.month_id
-             JOIN years y ON y.id = m.year_id
-             WHERE y.classification_id = ? AND sc.name = ?`
-          )
-          .all(req.params.id, CENTRE_LEAF_GROUP_NAME) as Array<{ id: string; company_id: string; month_id: string }>;
-        for (const leaf of leafSubs) {
-          const docCount = (
-            db.prepare('SELECT COUNT(*) as c FROM documents WHERE sub_company_id = ?').get(leaf.id) as any
-          )?.c ?? 0;
-          if (docCount === 0) {
-            db.prepare('DELETE FROM sub_companies WHERE id = ?').run(leaf.id);
-          } else {
-            let candidate = 'Général';
-            let counter = 2;
-            while (
-              db
-                .prepare(
-                  `SELECT sc.id FROM sub_companies sc
-                   JOIN companies c ON c.id = sc.company_id
-                   WHERE c.month_id = ? AND lower(sc.name) = lower(?) AND sc.id != ?`
-                )
-                .get(leaf.month_id, candidate, leaf.id)
-            ) {
-              candidate = `Général (${counter})`;
-              counter++;
-            }
-            db.prepare('UPDATE sub_companies SET name = ? WHERE id = ?').run(candidate, leaf.id);
+    if (prevType !== nextType && nextType === 'assurance') {
+      const internalCompanies = db
+        .prepare(
+          `SELECT c.id, c.month_id FROM companies c
+           JOIN months m ON m.id = c.month_id
+           JOIN years y ON y.id = m.year_id
+           WHERE y.classification_id = ? AND c.name = ?`
+        )
+        .all(req.params.id, INTERNAL_COMPANY_NAME) as Array<{ id: string; month_id: string }>;
+      for (const comp of internalCompanies) {
+        const subCount =
+          (db.prepare('SELECT COUNT(*) as c FROM sub_companies WHERE company_id = ?').get(comp.id) as any)?.c ?? 0;
+        if (subCount === 0) {
+          db.prepare('DELETE FROM companies WHERE id = ?').run(comp.id);
+        } else {
+          let candidate = 'Assurance générale';
+          let counter = 2;
+          while (
+            db
+              .prepare('SELECT id FROM companies WHERE month_id = ? AND lower(name) = lower(?) AND id != ?')
+              .get(comp.month_id, candidate, comp.id)
+          ) {
+            candidate = `Assurance générale (${counter})`;
+            counter++;
           }
+          db.prepare('UPDATE companies SET name = ? WHERE id = ?').run(candidate, comp.id);
         }
       }
     }
@@ -1018,32 +1327,45 @@ async function startServer() {
     if (prevType !== nextType) {
       detailsParts.push(`Type : ${nextType === 'centre' ? 'Centre' : 'Assurance'}`);
     }
+    if (prev.site_id !== nextSiteId && nextSiteName) {
+      detailsParts.push(`Site : ${nextSiteName}`);
+    }
     recordAuditLog({
       userId: req.user!.id,
       username: req.user!.username,
       userFullName: req.user!.fullName,
-      action: prevType !== nextType && prev.name === nextName ? 'structure.classification_type' : 'structure.classification_rename',
-      actionLabel: prevType !== nextType && prev.name === nextName ? 'Modification du type de classeur' : 'Modification de classeur',
+      action:
+        prevType !== nextType && prev.name === nextName && prev.site_id === nextSiteId
+          ? 'structure.classification_type'
+          : 'structure.classification_rename',
+      actionLabel:
+        prevType !== nextType && prev.name === nextName && prev.site_id === nextSiteId
+          ? 'Modification du type de classeur'
+          : 'Modification de classeur',
       category: 'structure',
       targetType: 'classification',
       targetId: req.params.id,
       targetLabel: nextName,
       details: detailsParts.join(' · '),
     });
-    res.json({ id: req.params.id, name: nextName, type: nextType });
+    res.json({ id: req.params.id, name: nextName, type: nextType, siteId: nextSiteId });
   });
 
-  app.delete('/api/classifications/:id', requireAuth, requirePermission('manageStructure'), (req: AuthedRequest, res) => {
+  app.delete('/api/classifications/:id', requireAuth, requirePermission('manageClassifications'), (req: AuthedRequest, res) => {
     const total = (db.prepare('SELECT COUNT(*) as c FROM ged_classifications').get() as any)?.c ?? 0;
     if (total <= 1) {
       res.status(400).json({ error: 'Vous devez conserver au moins un classeur.' });
       return;
     }
-    const existing = db.prepare('SELECT name FROM ged_classifications WHERE id = ?').get(req.params.id) as
-      | { name: string }
+    const existing = db.prepare('SELECT name, site_id FROM ged_classifications WHERE id = ?').get(req.params.id) as
+      | { name: string; site_id: string }
       | undefined;
     if (!existing) {
       res.status(404).json({ error: 'Classeur introuvable.' });
+      return;
+    }
+    if (!canAccessClassification(req.user!, existing.site_id, req.params.id)) {
+      res.status(403).json({ error: 'Accès refusé pour supprimer ce classeur.' });
       return;
     }
     deleteDocumentsForSubtree('classification', req.params.id);
@@ -1063,8 +1385,8 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  // Structure CRUD (Classeur -> Année -> Mois -> Entreprise -> Groupe)
-  app.post('/api/structure/years', requireAuth, requirePermission('manageStructure'), (req: AuthedRequest, res) => {
+  // Structure CRUD (Assurance: Classeur -> Année -> Mois -> Assurance -> Groupe | Centre: Classeur -> Année -> Mois -> Centre)
+  app.post('/api/structure/years', requireAuth, requirePermission('managePeriods'), (req: AuthedRequest, res) => {
     const label = typeof req.body?.label === 'string' ? req.body.label.trim() : '';
     if (!/^\d{4}$/.test(label)) {
       res.status(400).json({ error: 'Veuillez saisir une année valide sur 4 chiffres (ex. 2027).' });
@@ -1072,30 +1394,33 @@ async function startServer() {
     }
     let classificationId = typeof req.body?.classificationId === 'string' ? req.body.classificationId.trim() : '';
     let classificationName = 'Classeur principal';
-    let classificationType: ClassificationType = 'assurance';
+    let siteId = '';
     if (classificationId) {
       const clsExists = db
-        .prepare('SELECT id, name, classification_type FROM ged_classifications WHERE id = ?')
-        .get(classificationId) as { id: string; name: string; classification_type: string } | undefined;
+        .prepare('SELECT id, name, site_id FROM ged_classifications WHERE id = ?')
+        .get(classificationId) as { id: string; name: string; site_id: string } | undefined;
       if (!clsExists) {
         res.status(404).json({ error: 'Classeur introuvable.' });
         return;
       }
       classificationName = clsExists.name;
-      classificationType = clsExists.classification_type === 'centre' ? 'centre' : 'assurance';
+      siteId = clsExists.site_id;
     } else {
       const firstCls = db
-        .prepare(
-          'SELECT id, name, classification_type FROM ged_classifications ORDER BY sort_order ASC, created_at ASC LIMIT 1'
-        )
-        .get() as { id: string; name: string; classification_type: string } | undefined;
+        .prepare('SELECT id, name, site_id FROM ged_classifications ORDER BY sort_order ASC, created_at ASC LIMIT 1')
+        .get() as { id: string; name: string; site_id: string } | undefined;
       if (!firstCls) {
         res.status(400).json({ error: 'Aucun classeur disponible.' });
         return;
       }
       classificationId = firstCls.id;
       classificationName = firstCls.name;
-      classificationType = firstCls.classification_type === 'centre' ? 'centre' : 'assurance';
+      siteId = firstCls.site_id;
+    }
+
+    if (!canAccessClassification(req.user!, siteId, classificationId)) {
+      res.status(403).json({ error: 'Accès refusé pour créer une année dans ce classeur.' });
+      return;
     }
 
     const existing = db
@@ -1123,9 +1448,6 @@ async function startServer() {
         const monthId = createId('mo');
         insertMonthStmt.run(monthId, id, m.number, m.label, nowIso);
         createdMonths.push({ id: monthId, yearId: id, monthNumber: m.number, label: m.label });
-        if (classificationType === 'centre') {
-          ensureCentreMonthLeafSubCompany(monthId);
-        }
       }
     });
     insertYearWithMonths();
@@ -1146,17 +1468,26 @@ async function startServer() {
     res.status(201).json({ id, classificationId, label, months: createdMonths });
   });
 
-  app.patch('/api/structure/years/:id', requireAuth, requirePermission('manageStructure'), (req: AuthedRequest, res) => {
+  app.patch('/api/structure/years/:id', requireAuth, requirePermission('managePeriods'), (req: AuthedRequest, res) => {
     const label = typeof req.body?.label === 'string' ? req.body.label.trim() : '';
     if (!/^\d{4}$/.test(label)) {
       res.status(400).json({ error: 'Veuillez saisir une année valide sur 4 chiffres.' });
       return;
     }
-    const current = db.prepare('SELECT classification_id, label FROM years WHERE id = ?').get(req.params.id) as
-      | { classification_id: string; label: string }
-      | undefined;
+    const current = db
+      .prepare(
+        `SELECT y.classification_id, y.label, gc.site_id
+         FROM years y
+         JOIN ged_classifications gc ON gc.id = y.classification_id
+         WHERE y.id = ?`
+      )
+      .get(req.params.id) as { classification_id: string; label: string; site_id: string } | undefined;
     if (!current) {
       res.status(404).json({ error: 'Année introuvable.' });
+      return;
+    }
+    if (!canAccessClassification(req.user!, current.site_id, current.classification_id)) {
+      res.status(403).json({ error: 'Accès refusé pour modifier cette année.' });
       return;
     }
     const dup = db
@@ -1183,12 +1514,21 @@ async function startServer() {
     res.json({ id: req.params.id, label });
   });
 
-  app.delete('/api/structure/years/:id', requireAuth, requirePermission('manageStructure'), (req: AuthedRequest, res) => {
-    const existing = db.prepare('SELECT label FROM years WHERE id = ?').get(req.params.id) as
-      | { label: string }
-      | undefined;
+  app.delete('/api/structure/years/:id', requireAuth, requirePermission('managePeriods'), (req: AuthedRequest, res) => {
+    const existing = db
+      .prepare(
+        `SELECT y.label, y.classification_id, gc.site_id
+         FROM years y
+         JOIN ged_classifications gc ON gc.id = y.classification_id
+         WHERE y.id = ?`
+      )
+      .get(req.params.id) as { label: string; classification_id: string; site_id: string } | undefined;
     if (!existing) {
       res.status(404).json({ error: 'Année introuvable.' });
+      return;
+    }
+    if (!canAccessClassification(req.user!, existing.site_id, existing.classification_id)) {
+      res.status(403).json({ error: 'Accès refusé pour supprimer cette année.' });
       return;
     }
     deleteDocumentsForSubtree('year', req.params.id);
@@ -1208,12 +1548,28 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  app.post('/api/structure/months', requireAuth, requirePermission('manageStructure'), (req: AuthedRequest, res) => {
+  app.post('/api/structure/months', requireAuth, requirePermission('managePeriods'), (req: AuthedRequest, res) => {
     const yearId = typeof req.body?.yearId === 'string' ? req.body.yearId : '';
     const monthNumber = Number(req.body?.monthNumber);
     const label = typeof req.body?.label === 'string' ? req.body.label.trim() : '';
     if (!yearId || !Number.isInteger(monthNumber) || monthNumber < 1 || monthNumber > 12 || !label) {
       res.status(400).json({ error: 'Année et mois valides requis.' });
+      return;
+    }
+    const yearRow = db
+      .prepare(
+        `SELECT y.id, y.classification_id, gc.site_id
+         FROM years y
+         JOIN ged_classifications gc ON gc.id = y.classification_id
+         WHERE y.id = ?`
+      )
+      .get(yearId) as { id: string; classification_id: string; site_id: string } | undefined;
+    if (!yearRow) {
+      res.status(404).json({ error: 'Année introuvable.' });
+      return;
+    }
+    if (!canAccessClassification(req.user!, yearRow.site_id, yearRow.classification_id)) {
+      res.status(403).json({ error: 'Accès refusé pour ajouter un mois dans cette année.' });
       return;
     }
     const dup = db.prepare('SELECT id FROM months WHERE year_id = ? AND month_number = ?').get(yearId, monthNumber);
@@ -1229,16 +1585,6 @@ async function startServer() {
       label,
       new Date().toISOString()
     );
-    const parentCls = db
-      .prepare(
-        `SELECT gc.classification_type FROM years y
-         JOIN ged_classifications gc ON gc.id = y.classification_id
-         WHERE y.id = ?`
-      )
-      .get(yearId) as { classification_type: string } | undefined;
-    if (parentCls?.classification_type === 'centre') {
-      ensureCentreMonthLeafSubCompany(id);
-    }
     syncUploadDirectoryTree();
     recordAuditLog({
       userId: req.user!.id,
@@ -1254,17 +1600,30 @@ async function startServer() {
     res.status(201).json({ id, yearId, monthNumber, label });
   });
 
-  app.patch('/api/structure/months/:id', requireAuth, requirePermission('manageStructure'), (req: AuthedRequest, res) => {
+  app.patch('/api/structure/months/:id', requireAuth, requirePermission('managePeriods'), (req: AuthedRequest, res) => {
     const label = typeof req.body?.label === 'string' ? req.body.label.trim() : '';
     if (!label) {
       res.status(400).json({ error: 'Libellé de mois requis.' });
       return;
     }
-    const result = db.prepare('UPDATE months SET label = ? WHERE id = ?').run(label, req.params.id);
-    if (result.changes === 0) {
+    const existing = db
+      .prepare(
+        `SELECT m.id, y.classification_id, gc.site_id
+         FROM months m
+         JOIN years y ON y.id = m.year_id
+         JOIN ged_classifications gc ON gc.id = y.classification_id
+         WHERE m.id = ?`
+      )
+      .get(req.params.id) as { id: string; classification_id: string; site_id: string } | undefined;
+    if (!existing) {
       res.status(404).json({ error: 'Mois introuvable.' });
       return;
     }
+    if (!canAccessClassification(req.user!, existing.site_id, existing.classification_id)) {
+      res.status(403).json({ error: 'Accès refusé pour modifier ce mois.' });
+      return;
+    }
+    db.prepare('UPDATE months SET label = ? WHERE id = ?').run(label, req.params.id);
     syncUploadDirectoryTree();
     recordAuditLog({
       userId: req.user!.id,
@@ -1280,12 +1639,22 @@ async function startServer() {
     res.json({ id: req.params.id, label });
   });
 
-  app.delete('/api/structure/months/:id', requireAuth, requirePermission('manageStructure'), (req: AuthedRequest, res) => {
-    const existing = db.prepare('SELECT label FROM months WHERE id = ?').get(req.params.id) as
-      | { label: string }
-      | undefined;
+  app.delete('/api/structure/months/:id', requireAuth, requirePermission('managePeriods'), (req: AuthedRequest, res) => {
+    const existing = db
+      .prepare(
+        `SELECT m.label, y.classification_id, gc.site_id
+         FROM months m
+         JOIN years y ON y.id = m.year_id
+         JOIN ged_classifications gc ON gc.id = y.classification_id
+         WHERE m.id = ?`
+      )
+      .get(req.params.id) as { label: string; classification_id: string; site_id: string } | undefined;
     if (!existing) {
       res.status(404).json({ error: 'Mois introuvable.' });
+      return;
+    }
+    if (!canAccessClassification(req.user!, existing.site_id, existing.classification_id)) {
+      res.status(403).json({ error: 'Accès refusé pour supprimer ce mois.' });
       return;
     }
     deleteDocumentsForSubtree('month', req.params.id);
@@ -1305,18 +1674,43 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  app.post('/api/structure/companies', requireAuth, requirePermission('manageStructure'), (req: AuthedRequest, res) => {
+  app.post('/api/structure/companies', requireAuth, requirePermission('manageEntities'), (req: AuthedRequest, res) => {
     const monthId = typeof req.body?.monthId === 'string' ? req.body.monthId : '';
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     if (!monthId || name.length < 2) {
-      res.status(400).json({ error: 'Le nom de l’entreprise doit contenir au moins 2 caractères.' });
+      res.status(400).json({ error: 'Le nom de l’assurance doit contenir au moins 2 caractères.' });
+      return;
+    }
+    if (name === INTERNAL_COMPANY_NAME || name === CENTRE_LEAF_GROUP_NAME) {
+      res.status(400).json({ error: 'Ce nom d’assurance est réservé.' });
+      return;
+    }
+    const monthInfo = db
+      .prepare(
+        `SELECT m.id, gc.id as classification_id, gc.site_id, gc.classification_type
+         FROM months m
+         JOIN years y ON y.id = m.year_id
+         JOIN ged_classifications gc ON gc.id = y.classification_id
+         WHERE m.id = ?`
+      )
+      .get(monthId) as { id: string; classification_id: string; site_id: string; classification_type: string } | undefined;
+    if (!monthInfo) {
+      res.status(404).json({ error: 'Mois introuvable.' });
+      return;
+    }
+    if (!canAccessClassification(req.user!, monthInfo.site_id, monthInfo.classification_id)) {
+      res.status(403).json({ error: 'Accès refusé pour créer une assurance dans ce classeur.' });
+      return;
+    }
+    if (monthInfo.classification_type === 'centre') {
+      res.status(400).json({ error: 'Une assurance ne peut être créée que dans un classeur de type Assurance.' });
       return;
     }
     const dup = db
       .prepare('SELECT id FROM companies WHERE month_id = ? AND lower(name) = lower(?)')
       .get(monthId, name);
     if (dup) {
-      res.status(409).json({ error: `L’entreprise « ${name} » existe déjà dans ce mois.` });
+      res.status(409).json({ error: `L’assurance « ${name} » existe déjà dans ce mois.` });
       return;
     }
     const id = createId('co');
@@ -1332,7 +1726,7 @@ async function startServer() {
       username: req.user!.username,
       userFullName: req.user!.fullName,
       action: 'structure.company_create',
-      actionLabel: 'Création d’entreprise',
+      actionLabel: 'Création d’assurance',
       category: 'structure',
       targetType: 'company',
       targetId: id,
@@ -1341,24 +1735,55 @@ async function startServer() {
     res.status(201).json({ id, monthId, name });
   });
 
-  app.patch('/api/structure/companies/:id', requireAuth, requirePermission('manageStructure'), (req: AuthedRequest, res) => {
+  app.patch('/api/structure/companies/:id', requireAuth, requirePermission('manageEntities'), (req: AuthedRequest, res) => {
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     if (name.length < 2) {
-      res.status(400).json({ error: 'Le nom de l’entreprise doit contenir au moins 2 caractères.' });
+      res.status(400).json({ error: 'Le nom de l’assurance doit contenir au moins 2 caractères.' });
       return;
     }
-    const result = db.prepare('UPDATE companies SET name = ? WHERE id = ?').run(name, req.params.id);
-    if (result.changes === 0) {
-      res.status(404).json({ error: 'Entreprise introuvable.' });
+    if (name === INTERNAL_COMPANY_NAME || name === CENTRE_LEAF_GROUP_NAME) {
+      res.status(400).json({ error: 'Ce nom d’assurance est réservé.' });
       return;
     }
+    const current = db
+      .prepare(
+        `SELECT c.id, c.month_id, gc.id as classification_id, gc.site_id
+         FROM companies c
+         JOIN months m ON m.id = c.month_id
+         JOIN years y ON y.id = m.year_id
+         JOIN ged_classifications gc ON gc.id = y.classification_id
+         WHERE c.id = ?`
+      )
+      .get(req.params.id) as { id: string; month_id: string; classification_id: string; site_id: string } | undefined;
+    if (!current) {
+      res.status(404).json({ error: 'Assurance introuvable.' });
+      return;
+    }
+    if (
+      !canAccessHierarchy(req.user!, {
+        siteId: current.site_id,
+        classificationId: current.classification_id,
+        companyId: current.id,
+      })
+    ) {
+      res.status(403).json({ error: 'Accès refusé pour modifier cette assurance.' });
+      return;
+    }
+    const dup = db
+      .prepare('SELECT id FROM companies WHERE month_id = ? AND lower(name) = lower(?) AND id != ?')
+      .get(current.month_id, name, req.params.id);
+    if (dup) {
+      res.status(409).json({ error: `L’assurance « ${name} » existe déjà dans ce mois.` });
+      return;
+    }
+    db.prepare('UPDATE companies SET name = ? WHERE id = ?').run(name, req.params.id);
     syncUploadDirectoryTree();
     recordAuditLog({
       userId: req.user!.id,
       username: req.user!.username,
       userFullName: req.user!.fullName,
       action: 'structure.company_rename',
-      actionLabel: 'Renommage d’entreprise',
+      actionLabel: 'Renommage d’assurance',
       category: 'structure',
       targetType: 'company',
       targetId: req.params.id,
@@ -1367,12 +1792,29 @@ async function startServer() {
     res.json({ id: req.params.id, name });
   });
 
-  app.delete('/api/structure/companies/:id', requireAuth, requirePermission('manageStructure'), (req: AuthedRequest, res) => {
-    const existing = db.prepare('SELECT name FROM companies WHERE id = ?').get(req.params.id) as
-      | { name: string }
-      | undefined;
+  app.delete('/api/structure/companies/:id', requireAuth, requirePermission('manageEntities'), (req: AuthedRequest, res) => {
+    const existing = db
+      .prepare(
+        `SELECT c.id, c.name, gc.id as classification_id, gc.site_id
+         FROM companies c
+         JOIN months m ON m.id = c.month_id
+         JOIN years y ON y.id = m.year_id
+         JOIN ged_classifications gc ON gc.id = y.classification_id
+         WHERE c.id = ?`
+      )
+      .get(req.params.id) as { id: string; name: string; classification_id: string; site_id: string } | undefined;
     if (!existing) {
-      res.status(404).json({ error: 'Entreprise introuvable.' });
+      res.status(404).json({ error: 'Assurance introuvable.' });
+      return;
+    }
+    if (
+      !canAccessHierarchy(req.user!, {
+        siteId: existing.site_id,
+        classificationId: existing.classification_id,
+        companyId: existing.id,
+      })
+    ) {
+      res.status(403).json({ error: 'Accès refusé pour supprimer cette assurance.' });
       return;
     }
     deleteDocumentsForSubtree('company', req.params.id);
@@ -1383,7 +1825,7 @@ async function startServer() {
       username: req.user!.username,
       userFullName: req.user!.fullName,
       action: 'structure.company_delete',
-      actionLabel: 'Suppression d’entreprise',
+      actionLabel: 'Suppression d’assurance',
       category: 'structure',
       targetType: 'company',
       targetId: req.params.id,
@@ -1392,25 +1834,45 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  app.post('/api/structure/sub-companies', requireAuth, requirePermission('manageStructure'), (req: AuthedRequest, res) => {
+  app.post('/api/structure/sub-companies', requireAuth, requirePermission('manageEntities'), (req: AuthedRequest, res) => {
     let companyId = typeof req.body?.companyId === 'string' ? req.body.companyId : '';
     const monthId = typeof req.body?.monthId === 'string' ? req.body.monthId : '';
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     if ((!companyId && !monthId) || name.length < 2) {
-      res.status(400).json({ error: 'Le nom du groupe doit contenir au moins 2 caractères.' });
+      res.status(400).json({ error: 'Le nom doit contenir au moins 2 caractères.' });
       return;
     }
     if (name === CENTRE_LEAF_GROUP_NAME || name === INTERNAL_COMPANY_NAME) {
-      res.status(400).json({ error: 'Ce nom de groupe est réservé.' });
+      res.status(400).json({ error: 'Ce nom est réservé.' });
       return;
     }
 
+    let isCentre = false;
     if (monthId) {
-      const monthRow = db.prepare('SELECT id FROM months WHERE id = ?').get(monthId);
+      const monthRow = db
+        .prepare(
+          `SELECT m.id, gc.id as classification_id, gc.site_id, gc.classification_type
+           FROM months m
+           JOIN years y ON y.id = m.year_id
+           JOIN ged_classifications gc ON gc.id = y.classification_id
+           WHERE m.id = ?`
+        )
+        .get(monthId) as { id: string; classification_id: string; site_id: string; classification_type: string } | undefined;
       if (!monthRow) {
         res.status(404).json({ error: 'Mois introuvable.' });
         return;
       }
+      if (!canAccessClassification(req.user!, monthRow.site_id, monthRow.classification_id)) {
+        res.status(403).json({ error: 'Accès refusé pour créer un centre dans ce classeur.' });
+        return;
+      }
+      if (monthRow.classification_type !== 'centre') {
+        res.status(400).json({
+          error: 'Dans un classeur de type Assurance, veuillez créer un groupe dans une assurance.',
+        });
+        return;
+      }
+      isCentre = true;
       const dupInMonth = db
         .prepare(
           `SELECT sc.id FROM sub_companies sc
@@ -1419,7 +1881,7 @@ async function startServer() {
         )
         .get(monthId, name);
       if (dupInMonth) {
-        res.status(409).json({ error: `Le groupe « ${name} » existe déjà dans ce mois.` });
+        res.status(409).json({ error: `Le centre « ${name} » existe déjà dans ce mois.` });
         return;
       }
       let container = db
@@ -1437,11 +1899,40 @@ async function startServer() {
       }
       companyId = container.id;
     } else {
+      const compInfo = db
+        .prepare(
+          `SELECT c.id, gc.id as classification_id, gc.site_id, gc.classification_type
+           FROM companies c
+           JOIN months m ON m.id = c.month_id
+           JOIN years y ON y.id = m.year_id
+           JOIN ged_classifications gc ON gc.id = y.classification_id
+           WHERE c.id = ?`
+        )
+        .get(companyId) as { id: string; classification_id: string; site_id: string; classification_type: string } | undefined;
+      if (!compInfo) {
+        res.status(404).json({ error: 'Assurance introuvable.' });
+        return;
+      }
+      if (
+        !canAccessHierarchy(req.user!, {
+          siteId: compInfo.site_id,
+          classificationId: compInfo.classification_id,
+          companyId: compInfo.id,
+        })
+      ) {
+        res.status(403).json({ error: 'Accès refusé pour créer un dossier dans cette entité.' });
+        return;
+      }
+      isCentre = compInfo.classification_type === 'centre';
       const dup = db
         .prepare('SELECT id FROM sub_companies WHERE company_id = ? AND lower(name) = lower(?)')
         .get(companyId, name);
       if (dup) {
-        res.status(409).json({ error: `Le groupe « ${name} » existe déjà dans ce dossier.` });
+        res.status(409).json({
+          error: isCentre
+            ? `Le centre « ${name} » existe déjà dans ce mois.`
+            : `Le groupe « ${name} » existe déjà dans cette assurance.`,
+        });
         return;
       }
     }
@@ -1459,7 +1950,7 @@ async function startServer() {
       username: req.user!.username,
       userFullName: req.user!.fullName,
       action: 'structure.sub_company_create',
-      actionLabel: 'Création de groupe',
+      actionLabel: isCentre ? 'Création de centre' : 'Création de groupe',
       category: 'structure',
       targetType: 'sub_company',
       targetId: id,
@@ -1468,24 +1959,72 @@ async function startServer() {
     res.status(201).json({ id, companyId, name });
   });
 
-  app.patch('/api/structure/sub-companies/:id', requireAuth, requirePermission('manageStructure'), (req: AuthedRequest, res) => {
+  app.patch('/api/structure/sub-companies/:id', requireAuth, requirePermission('manageEntities'), (req: AuthedRequest, res) => {
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     if (name.length < 2) {
-      res.status(400).json({ error: 'Le nom du groupe doit contenir au moins 2 caractères.' });
+      res.status(400).json({ error: 'Le nom doit contenir au moins 2 caractères.' });
       return;
     }
-    const result = db.prepare('UPDATE sub_companies SET name = ? WHERE id = ?').run(name, req.params.id);
-    if (result.changes === 0) {
-      res.status(404).json({ error: 'Groupe introuvable.' });
+    if (name === CENTRE_LEAF_GROUP_NAME || name === INTERNAL_COMPANY_NAME) {
+      res.status(400).json({ error: 'Ce nom est réservé.' });
       return;
     }
+    const existing = db
+      .prepare(
+        `SELECT sc.id, sc.company_id, c.month_id, gc.id as classification_id, gc.site_id, gc.classification_type
+         FROM sub_companies sc
+         JOIN companies c ON c.id = sc.company_id
+         JOIN months m ON m.id = c.month_id
+         JOIN years y ON y.id = m.year_id
+         JOIN ged_classifications gc ON gc.id = y.classification_id
+         WHERE sc.id = ?`
+      )
+      .get(req.params.id) as
+      | { id: string; company_id: string; month_id: string; classification_id: string; site_id: string; classification_type: string }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Dossier introuvable.' });
+      return;
+    }
+    if (
+      !canAccessHierarchy(req.user!, {
+        siteId: existing.site_id,
+        classificationId: existing.classification_id,
+        companyId: existing.company_id,
+        subCompanyId: existing.id,
+      })
+    ) {
+      res.status(403).json({ error: 'Accès refusé pour modifier ce dossier.' });
+      return;
+    }
+    const isCentre = existing.classification_type === 'centre';
+    const dup = isCentre
+      ? db
+          .prepare(
+            `SELECT sc.id FROM sub_companies sc
+             JOIN companies c ON c.id = sc.company_id
+             WHERE c.month_id = ? AND lower(sc.name) = lower(?) AND sc.id != ?`
+          )
+          .get(existing.month_id, name, req.params.id)
+      : db
+          .prepare('SELECT id FROM sub_companies WHERE company_id = ? AND lower(name) = lower(?) AND id != ?')
+          .get(existing.company_id, name, req.params.id);
+    if (dup) {
+      res.status(409).json({
+        error: isCentre
+          ? `Le centre « ${name} » existe déjà dans ce mois.`
+          : `Le groupe « ${name} » existe déjà dans cette assurance.`,
+      });
+      return;
+    }
+    db.prepare('UPDATE sub_companies SET name = ? WHERE id = ?').run(name, req.params.id);
     syncUploadDirectoryTree();
     recordAuditLog({
       userId: req.user!.id,
       username: req.user!.username,
       userFullName: req.user!.fullName,
       action: 'structure.sub_company_rename',
-      actionLabel: 'Renommage de groupe',
+      actionLabel: isCentre ? 'Renommage de centre' : 'Renommage de groupe',
       category: 'structure',
       targetType: 'sub_company',
       targetId: req.params.id,
@@ -1494,14 +2033,36 @@ async function startServer() {
     res.json({ id: req.params.id, name });
   });
 
-  app.delete('/api/structure/sub-companies/:id', requireAuth, requirePermission('manageStructure'), (req: AuthedRequest, res) => {
-    const existing = db.prepare('SELECT name FROM sub_companies WHERE id = ?').get(req.params.id) as
-      | { name: string }
+  app.delete('/api/structure/sub-companies/:id', requireAuth, requirePermission('manageEntities'), (req: AuthedRequest, res) => {
+    const existing = db
+      .prepare(
+        `SELECT sc.id, sc.company_id, sc.name, gc.id as classification_id, gc.site_id, gc.classification_type
+         FROM sub_companies sc
+         JOIN companies c ON c.id = sc.company_id
+         JOIN months m ON m.id = c.month_id
+         JOIN years y ON y.id = m.year_id
+         JOIN ged_classifications gc ON gc.id = y.classification_id
+         WHERE sc.id = ?`
+      )
+      .get(req.params.id) as
+      | { id: string; company_id: string; name: string; classification_id: string; site_id: string; classification_type: string }
       | undefined;
     if (!existing) {
-      res.status(404).json({ error: 'Groupe introuvable.' });
+      res.status(404).json({ error: 'Dossier introuvable.' });
       return;
     }
+    if (
+      !canAccessHierarchy(req.user!, {
+        siteId: existing.site_id,
+        classificationId: existing.classification_id,
+        companyId: existing.company_id,
+        subCompanyId: existing.id,
+      })
+    ) {
+      res.status(403).json({ error: 'Accès refusé pour supprimer ce dossier.' });
+      return;
+    }
+    const isCentre = existing.classification_type === 'centre';
     deleteDocumentsForSubtree('sub_company', req.params.id);
     db.prepare('DELETE FROM sub_companies WHERE id = ?').run(req.params.id);
     syncUploadDirectoryTree();
@@ -1510,7 +2071,7 @@ async function startServer() {
       username: req.user!.username,
       userFullName: req.user!.fullName,
       action: 'structure.sub_company_delete',
-      actionLabel: 'Suppression de groupe',
+      actionLabel: isCentre ? 'Suppression de centre' : 'Suppression de groupe',
       category: 'structure',
       targetType: 'sub_company',
       targetId: req.params.id,
@@ -1584,30 +2145,22 @@ async function startServer() {
     if (typeof q === 'string' && q.trim()) {
       const like = `%${q.trim().toLowerCase()}%`;
       conditions.push(
-        `(lower(d.title) LIKE ? OR lower(d.original_filename) LIKE ? OR lower(d.notes) LIKE ? OR lower(d.tags_json) LIKE ? OR (gc.classification_type = 'assurance' AND sc.name != ? AND lower(sc.name) LIKE ?) OR lower(dt.label) LIKE ?)`
+        `(lower(d.title) LIKE ? OR lower(d.original_filename) LIKE ? OR lower(d.notes) LIKE ? OR lower(d.tags_json) LIKE ? OR (gc.classification_type = 'assurance' AND c.name != ? AND lower(c.name) LIKE ?) OR (sc.name != ? AND lower(sc.name) LIKE ?) OR lower(dt.label) LIKE ?)`
       );
-      params.push(like, like, like, like, CENTRE_LEAF_GROUP_NAME, like, like);
+      params.push(like, like, like, like, INTERNAL_COMPANY_NAME, like, CENTRE_LEAF_GROUP_NAME, like, like);
     }
 
     // Strict RBAC scope filtering directly in SQL so COUNT/LIMIT/OFFSET remain exact at 10-year scale
-    if (!user.isAdmin && user.scopeMode === 'restricted') {
-      const scopeParts: string[] = [];
-      if (user.allowedCompanyIds.length > 0) {
-        scopeParts.push(`c.id IN (${user.allowedCompanyIds.map(() => '?').join(',')})`);
-        params.push(...user.allowedCompanyIds);
-      }
-      if (user.allowedSubCompanyIds.length > 0) {
-        scopeParts.push(`sc.id IN (${user.allowedSubCompanyIds.map(() => '?').join(',')})`);
-        params.push(...user.allowedSubCompanyIds);
-      }
-      if (scopeParts.length === 0) {
-        res.json({
-          documents: [],
-          pagination: { page: 1, pageSize: 25, total: 0, totalPages: 1 },
-        });
-        return;
-      }
-      conditions.push(`(${scopeParts.join(' OR ')})`);
+    const scopeClause = buildDocumentScopeClause(user, params);
+    if (scopeClause === 'EMPTY') {
+      res.json({
+        documents: [],
+        pagination: { page: 1, pageSize: 25, total: 0, totalPages: 1 },
+      });
+      return;
+    }
+    if (scopeClause) {
+      conditions.push(scopeClause);
     }
 
     const whereClause = `WHERE ${conditions.join(' AND ')}`;
@@ -1694,9 +2247,16 @@ async function startServer() {
         res.status(404).json({ error: 'Groupe cible introuvable.' });
         return;
       }
-      if (!canAccessSubCompany(req.user!, hierarchy.companyId, hierarchy.subCompanyId)) {
+      if (
+        !canAccessHierarchy(req.user!, {
+          siteId: hierarchy.siteId,
+          classificationId: hierarchy.classificationId,
+          companyId: hierarchy.companyId,
+          subCompanyId: hierarchy.subCompanyId,
+        })
+      ) {
         cleanupFiles();
-        res.status(403).json({ error: 'Accès refusé pour ce groupe.' });
+        res.status(403).json({ error: 'Accès refusé pour ce dossier.' });
         return;
       }
 
@@ -1832,7 +2392,7 @@ async function startServer() {
           targetType: 'document',
           targetId: created.id,
           targetLabel: created.title,
-          details: `${created.company_name} / ${created.sub_company_name} (${created.document_type_label})`,
+          details: `${formatDocumentAuditLocation(created)} (${created.document_type_label})`,
         });
       }
 
@@ -1847,7 +2407,14 @@ async function startServer() {
       res.status(404).json({ error: 'Document introuvable.' });
       return;
     }
-    if (!canAccessSubCompany(req.user!, existing.company_id, existing.sub_company_id)) {
+    if (
+      !canAccessHierarchy(req.user!, {
+        siteId: existing.site_id,
+        classificationId: existing.classification_id,
+        companyId: existing.company_id,
+        subCompanyId: existing.sub_company_id,
+      })
+    ) {
       res.status(403).json({ error: 'Accès refusé pour ce document.' });
       return;
     }
@@ -1892,7 +2459,7 @@ async function startServer() {
       targetType: 'document',
       targetId: req.params.id,
       targetLabel: title,
-      details: `${updated.company_name} / ${updated.sub_company_name}`,
+      details: formatDocumentAuditLocation(updated),
     });
     res.json({ document: mapDocumentRow(updated) });
   });
@@ -1916,7 +2483,14 @@ async function startServer() {
       res.status(404).json({ error: 'Document introuvable.' });
       return;
     }
-    if (!canAccessSubCompany(user, row.company_id, row.sub_company_id)) {
+    if (
+      !canAccessHierarchy(user, {
+        siteId: row.site_id,
+        classificationId: row.classification_id,
+        companyId: row.company_id,
+        subCompanyId: row.sub_company_id,
+      })
+    ) {
       res.status(403).json({ error: 'Accès refusé pour ce document.' });
       return;
     }
@@ -1938,7 +2512,7 @@ async function startServer() {
         targetType: 'document',
         targetId: row.id,
         targetLabel: row.title,
-        details: `${row.company_name} / ${row.sub_company_name}`,
+        details: formatDocumentAuditLocation(row),
       });
     }
 
@@ -1974,8 +2548,15 @@ async function startServer() {
       res.status(404).json({ error: 'Groupe de destination introuvable.' });
       return;
     }
-    if (!canAccessSubCompany(user, targetHierarchy.companyId, targetHierarchy.subCompanyId)) {
-      res.status(403).json({ error: 'Accès refusé pour le groupe de destination.' });
+    if (
+      !canAccessHierarchy(user, {
+        siteId: targetHierarchy.siteId,
+        classificationId: targetHierarchy.classificationId,
+        companyId: targetHierarchy.companyId,
+        subCompanyId: targetHierarchy.subCompanyId,
+      })
+    ) {
+      res.status(403).json({ error: 'Accès refusé pour le dossier de destination.' });
       return;
     }
 
@@ -1990,7 +2571,14 @@ async function startServer() {
     }
 
     for (const row of sourceRows) {
-      if (!canAccessSubCompany(user, row.company_id, row.sub_company_id)) {
+      if (
+        !canAccessHierarchy(user, {
+          siteId: row.site_id,
+          classificationId: row.classification_id,
+          companyId: row.company_id,
+          subCompanyId: row.sub_company_id,
+        })
+      ) {
         res.status(403).json({ error: `Accès refusé pour le document « ${row.title} ».` });
         return;
       }
@@ -2022,8 +2610,8 @@ async function startServer() {
       const insertStmt = db.prepare(
         `INSERT INTO documents (
           id, sub_company_id, title, original_filename, stored_filename, format, mime_type,
-          size_bytes, document_type_id, tags_json, notes, author_id, author_name, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          size_bytes, document_type_id, tags_json, metadata_json, notes, author_id, author_name, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
       for (const row of sourceRows) {
         const srcPath = resolveConfinedUploadPath(row.stored_filename);
@@ -2048,6 +2636,7 @@ async function startServer() {
           row.size_bytes,
           row.document_type_id,
           row.tags_json,
+          row.metadata_json || '{}',
           row.notes,
           user.id,
           user.fullName,
@@ -2094,7 +2683,16 @@ async function startServer() {
     let count = 0;
 
     for (const row of rows) {
-      if (!canAccessSubCompany(user, row.company_id, row.sub_company_id)) continue;
+      if (
+        !canAccessHierarchy(user, {
+          siteId: row.site_id,
+          classificationId: row.classification_id,
+          companyId: row.company_id,
+          subCompanyId: row.sub_company_id,
+        })
+      ) {
+        continue;
+      }
       stmt.run(now, user.fullName, row.id);
       recordAuditLog({
         userId: user.id,
@@ -2106,7 +2704,7 @@ async function startServer() {
         targetType: 'document',
         targetId: row.id,
         targetLabel: row.title,
-        details: `${row.company_name} / ${row.sub_company_name}`,
+        details: formatDocumentAuditLocation(row),
       });
       count++;
     }
@@ -2121,25 +2719,17 @@ async function startServer() {
     const conditions: string[] = ['d.deleted_at IS NOT NULL'];
     const params: any[] = [];
 
-    if (!user.isAdmin && user.scopeMode === 'restricted') {
-      const scopeParts: string[] = [];
-      if (user.allowedCompanyIds.length > 0) {
-        scopeParts.push(`c.id IN (${user.allowedCompanyIds.map(() => '?').join(',')})`);
-        params.push(...user.allowedCompanyIds);
-      }
-      if (user.allowedSubCompanyIds.length > 0) {
-        scopeParts.push(`sc.id IN (${user.allowedSubCompanyIds.map(() => '?').join(',')})`);
-        params.push(...user.allowedSubCompanyIds);
-      }
-      if (scopeParts.length === 0) {
-        res.json({
-          documents: [],
-          pagination: { page: 1, pageSize: 25, total: 0, totalPages: 1 },
-          retentionDays: TRASH_RETENTION_DAYS,
-        });
-        return;
-      }
-      conditions.push(`(${scopeParts.join(' OR ')})`);
+    const scopeClause = buildDocumentScopeClause(user, params);
+    if (scopeClause === 'EMPTY') {
+      res.json({
+        documents: [],
+        pagination: { page: 1, pageSize: 25, total: 0, totalPages: 1 },
+        retentionDays: TRASH_RETENTION_DAYS,
+      });
+      return;
+    }
+    if (scopeClause) {
+      conditions.push(scopeClause);
     }
 
     const whereClause = `WHERE ${conditions.join(' AND ')}`;
@@ -2149,6 +2739,9 @@ async function startServer() {
          FROM documents d
          JOIN sub_companies sc ON sc.id = d.sub_company_id
          JOIN companies c ON c.id = sc.company_id
+         JOIN months m ON m.id = c.month_id
+         JOIN years y ON y.id = m.year_id
+         JOIN ged_classifications gc ON gc.id = y.classification_id
          ${whereClause}`
       )
       .get(...params) as { total: number };
@@ -2191,7 +2784,16 @@ async function startServer() {
     const stmt = db.prepare('UPDATE documents SET deleted_at = NULL, deleted_by_name = NULL WHERE id = ?');
     let count = 0;
     for (const row of rows) {
-      if (!canAccessSubCompany(user, row.company_id, row.sub_company_id)) continue;
+      if (
+        !canAccessHierarchy(user, {
+          siteId: row.site_id,
+          classificationId: row.classification_id,
+          companyId: row.company_id,
+          subCompanyId: row.sub_company_id,
+        })
+      ) {
+        continue;
+      }
       stmt.run(row.id);
       recordAuditLog({
         userId: user.id,
@@ -2228,7 +2830,16 @@ async function startServer() {
     const delStmt = db.prepare('DELETE FROM documents WHERE id = ?');
     let count = 0;
     for (const row of rows) {
-      if (!canAccessSubCompany(user, row.company_id, row.sub_company_id)) continue;
+      if (
+        !canAccessHierarchy(user, {
+          siteId: row.site_id,
+          classificationId: row.classification_id,
+          companyId: row.company_id,
+          subCompanyId: row.sub_company_id,
+        })
+      ) {
+        continue;
+      }
       deleteUploadFileSafely(row.stored_filename);
       delStmt.run(row.id);
       recordAuditLog({
@@ -2251,7 +2862,15 @@ async function startServer() {
   // Document Sharing (temporary expirable links)
   app.get('/api/documents/:id/shares', requireAuth, requirePermission('share'), (req: AuthedRequest, res) => {
     const row = db.prepare(`${DOC_SELECT_JOIN} WHERE d.id = ?`).get(req.params.id) as any;
-    if (!row || !canAccessSubCompany(req.user!, row.company_id, row.sub_company_id)) {
+    if (
+      !row ||
+      !canAccessHierarchy(req.user!, {
+        siteId: row.site_id,
+        classificationId: row.classification_id,
+        companyId: row.company_id,
+        subCompanyId: row.sub_company_id,
+      })
+    ) {
       res.status(404).json({ error: 'Document introuvable.' });
       return;
     }
@@ -2277,7 +2896,15 @@ async function startServer() {
 
   app.post('/api/documents/:id/shares', requireAuth, requirePermission('share'), (req: AuthedRequest, res) => {
     const row = db.prepare(`${DOC_SELECT_JOIN} WHERE d.id = ? AND d.deleted_at IS NULL`).get(req.params.id) as any;
-    if (!row || !canAccessSubCompany(req.user!, row.company_id, row.sub_company_id)) {
+    if (
+      !row ||
+      !canAccessHierarchy(req.user!, {
+        siteId: row.site_id,
+        classificationId: row.classification_id,
+        companyId: row.company_id,
+        subCompanyId: row.sub_company_id,
+      })
+    ) {
       res.status(404).json({ error: 'Document introuvable.' });
       return;
     }
@@ -2326,11 +2953,15 @@ async function startServer() {
   app.delete('/api/shares/:shareId', requireAuth, requirePermission('share'), (req: AuthedRequest, res) => {
     const shareRow = db
       .prepare(
-        `SELECT sl.id, d.id as doc_id, d.title as doc_title, c.id as company_id, sc.id as sub_company_id
+        `SELECT sl.id, d.id as doc_id, d.title as doc_title, c.id as company_id, sc.id as sub_company_id,
+                gc.id as classification_id, gc.site_id as site_id
          FROM share_links sl
          JOIN documents d ON d.id = sl.document_id
          JOIN sub_companies sc ON sc.id = d.sub_company_id
          JOIN companies c ON c.id = sc.company_id
+         JOIN months m ON m.id = c.month_id
+         JOIN years y ON y.id = m.year_id
+         JOIN ged_classifications gc ON gc.id = y.classification_id
          WHERE sl.id = ?`
       )
       .get(req.params.shareId) as any;
@@ -2338,7 +2969,14 @@ async function startServer() {
       res.status(404).json({ error: 'Lien de partage introuvable.' });
       return;
     }
-    if (!canAccessSubCompany(req.user!, shareRow.company_id, shareRow.sub_company_id)) {
+    if (
+      !canAccessHierarchy(req.user!, {
+        siteId: shareRow.site_id,
+        classificationId: shareRow.classification_id,
+        companyId: shareRow.company_id,
+        subCompanyId: shareRow.sub_company_id,
+      })
+    ) {
       res.status(403).json({ error: 'Accès refusé pour révoquer ce lien.' });
       return;
     }
@@ -2439,6 +3077,12 @@ async function startServer() {
     const isAdmin = Boolean(req.body?.isAdmin);
     const isActive = req.body?.isActive !== false;
     const scopeMode = !isAdmin && req.body?.scopeMode === 'restricted' ? 'restricted' : 'all';
+    const allowedSiteIds = Array.isArray(req.body?.allowedSiteIds)
+      ? req.body.allowedSiteIds.filter((v: unknown): v is string => typeof v === 'string')
+      : [];
+    const allowedClassificationIds = Array.isArray(req.body?.allowedClassificationIds)
+      ? req.body.allowedClassificationIds.filter((v: unknown): v is string => typeof v === 'string')
+      : [];
     const allowedCompanyIds = Array.isArray(req.body?.allowedCompanyIds)
       ? req.body.allowedCompanyIds.filter((v: unknown): v is string => typeof v === 'string')
       : [];
@@ -2465,19 +3109,9 @@ async function startServer() {
       return;
     }
 
-    const rawPerms = req.body?.permissions || {};
     const permissions: UserPermissions = isAdmin
       ? { ...ALL_PERMISSIONS }
-      : {
-          read: Boolean(rawPerms.read),
-          uploadScan: Boolean(rawPerms.uploadScan),
-          download: Boolean(rawPerms.download),
-          share: Boolean(rawPerms.share),
-          print: Boolean(rawPerms.print),
-          moveCopy: Boolean(rawPerms.moveCopy),
-          trashManage: Boolean(rawPerms.trashManage),
-          manageStructure: Boolean(rawPerms.manageStructure),
-        };
+      : normalizeUserPermissions(req.body?.permissions || {});
 
     const id = createId('usr');
     const now = new Date().toISOString();
@@ -2485,8 +3119,9 @@ async function startServer() {
     db.prepare(
       `INSERT INTO users (
         id, username, full_name, role_label, password_hash, is_admin, is_active,
-        permissions_json, scope_mode, allowed_company_ids_json, allowed_sub_company_ids_json, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        permissions_json, scope_mode, allowed_site_ids_json, allowed_classification_ids_json,
+        allowed_company_ids_json, allowed_sub_company_ids_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       id,
       username,
@@ -2497,6 +3132,8 @@ async function startServer() {
       isActive ? 1 : 0,
       JSON.stringify(permissions),
       scopeMode,
+      JSON.stringify(allowedSiteIds),
+      JSON.stringify(allowedClassificationIds),
       JSON.stringify(allowedCompanyIds),
       JSON.stringify(allowedSubCompanyIds),
       now
@@ -2566,6 +3203,12 @@ async function startServer() {
         ? req.body.roleLabel.trim()
         : existing.role_label;
     const scopeMode = !isAdmin && req.body?.scopeMode === 'restricted' ? 'restricted' : 'all';
+    const allowedSiteIds = Array.isArray(req.body?.allowedSiteIds)
+      ? req.body.allowedSiteIds.filter((v: unknown): v is string => typeof v === 'string')
+      : safeJsonArray(existing.allowed_site_ids_json);
+    const allowedClassificationIds = Array.isArray(req.body?.allowedClassificationIds)
+      ? req.body.allowedClassificationIds.filter((v: unknown): v is string => typeof v === 'string')
+      : safeJsonArray(existing.allowed_classification_ids_json);
     const allowedCompanyIds = Array.isArray(req.body?.allowedCompanyIds)
       ? req.body.allowedCompanyIds.filter((v: unknown): v is string => typeof v === 'string')
       : safeJsonArray(existing.allowed_company_ids_json);
@@ -2573,19 +3216,9 @@ async function startServer() {
       ? req.body.allowedSubCompanyIds.filter((v: unknown): v is string => typeof v === 'string')
       : safeJsonArray(existing.allowed_sub_company_ids_json);
 
-    const rawPerms = req.body?.permissions || parseUserRow(existing).permissions;
     const permissions: UserPermissions = isAdmin
       ? { ...ALL_PERMISSIONS }
-      : {
-          read: Boolean(rawPerms.read),
-          uploadScan: Boolean(rawPerms.uploadScan),
-          download: Boolean(rawPerms.download),
-          share: Boolean(rawPerms.share),
-          print: Boolean(rawPerms.print),
-          moveCopy: Boolean(rawPerms.moveCopy),
-          trashManage: Boolean(rawPerms.trashManage),
-          manageStructure: Boolean(rawPerms.manageStructure),
-        };
+      : normalizeUserPermissions(req.body?.permissions || parseUserRow(existing).permissions);
 
     const newPassword = typeof req.body?.password === 'string' ? req.body.password : '';
     if (newPassword.length > 0 && newPassword.length < 4) {
@@ -2597,7 +3230,8 @@ async function startServer() {
     db.prepare(
       `UPDATE users SET
         username = ?, full_name = ?, role_label = ?, password_hash = ?, is_admin = ?, is_active = ?,
-        permissions_json = ?, scope_mode = ?, allowed_company_ids_json = ?, allowed_sub_company_ids_json = ?
+        permissions_json = ?, scope_mode = ?, allowed_site_ids_json = ?, allowed_classification_ids_json = ?,
+        allowed_company_ids_json = ?, allowed_sub_company_ids_json = ?
        WHERE id = ?`
     ).run(
       nextUsername,
@@ -2608,6 +3242,8 @@ async function startServer() {
       isActive ? 1 : 0,
       JSON.stringify(permissions),
       scopeMode,
+      JSON.stringify(allowedSiteIds),
+      JSON.stringify(allowedClassificationIds),
       JSON.stringify(allowedCompanyIds),
       JSON.stringify(allowedSubCompanyIds),
       req.params.id

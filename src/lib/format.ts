@@ -50,12 +50,12 @@ export function formatLabel(format: DocumentFormat): string {
 }
 
 export function formatBreadcrumbPath(
-  doc: Pick<DocumentRecord, 'yearLabel' | 'monthLabel' | 'subCompanyName' | 'classificationType'>
+  doc: Pick<DocumentRecord, 'yearLabel' | 'monthLabel' | 'companyName' | 'subCompanyName' | 'classificationType'>
 ): string {
   if (doc.classificationType === 'centre') {
-    return `${doc.yearLabel} / ${doc.monthLabel}`;
+    return `${doc.yearLabel} / ${doc.monthLabel} / ${doc.subCompanyName}`;
   }
-  return `${doc.yearLabel} / ${doc.monthLabel} / ${doc.subCompanyName}`;
+  return `${doc.yearLabel} / ${doc.monthLabel} / ${doc.companyName} / ${doc.subCompanyName}`;
 }
 
 export const TRASH_RETENTION_DAYS = 30;

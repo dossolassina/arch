@@ -21,6 +21,7 @@ import type {
   DocumentRecord,
   DocumentTypeItem,
   GedClassification,
+  GedSite,
   ToastItem,
   UserProfile,
   YearNode,
@@ -128,6 +129,7 @@ function ArchApp() {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [booting, setBooting] = useState(true);
 
+  const [sites, setSites] = useState<GedSite[]>([]);
   const [classifications, setClassifications] = useState<GedClassification[]>([]);
   const [tree, setTree] = useState<YearNode[]>([]);
   const [stats, setStats] = useState<DashboardStats | null>(null);
@@ -166,7 +168,10 @@ function ArchApp() {
     classificationName: string;
   } | null>(null);
   const [quickYearInput, setQuickYearInput] = useState(String(new Date().getFullYear() + 1));
+  const [quickSiteOpen, setQuickSiteOpen] = useState(false);
+  const [quickSiteInput, setQuickSiteInput] = useState('');
   const [quickClassificationOpen, setQuickClassificationOpen] = useState(false);
+  const [quickClassificationSiteId, setQuickClassificationSiteId] = useState('');
   const [quickClassificationInput, setQuickClassificationInput] = useState('');
   const [quickClassificationType, setQuickClassificationType] = useState<ClassificationType>('assurance');
   const [pendingTrashDocs, setPendingTrashDocs] = useState<DocumentRecord[] | null>(null);
@@ -205,6 +210,7 @@ function ArchApp() {
     setLoadingDash(true);
     try {
       const [treeRes, dashRes] = await Promise.all([api.getTree(), api.getDashboard()]);
+      setSites(treeRes.sites || []);
       setClassifications(treeRes.classifications || []);
       setTree(treeRes.tree);
       setStats(dashRes);
@@ -263,6 +269,7 @@ function ArchApp() {
     setUser(null);
     setClipboard(null);
     setPreviewDoc(null);
+    setSites([]);
     setClassifications([]);
     setTree([]);
     setStats(null);
@@ -330,6 +337,34 @@ function ArchApp() {
     }
   };
 
+  const handleCreateQuickSite = async () => {
+    const trimmed = quickSiteInput.trim();
+    if (trimmed.length < 2) {
+      addToast('error', 'Veuillez saisir au moins 2 caractères.');
+      return;
+    }
+    try {
+      const res = await api.createSite(trimmed);
+      setQuickSiteOpen(false);
+      setQuickSiteInput('');
+      addToast('success', `Site « ${res.site.name} » créé.`);
+      await refreshWorkspace();
+      setActiveView({ kind: 'explorer', level: 'site', id: res.site.id });
+    } catch (err: any) {
+      addToast('error', err?.message || 'Création impossible.');
+    }
+  };
+
+  const openQuickCreateClassification = useCallback(
+    (siteId?: string) => {
+      setQuickClassificationInput('');
+      setQuickClassificationType('assurance');
+      setQuickClassificationSiteId(siteId || sites[0]?.id || '');
+      setQuickClassificationOpen(true);
+    },
+    [sites]
+  );
+
   const handleCreateQuickClassification = async () => {
     const trimmed = quickClassificationInput.trim();
     if (trimmed.length < 2) {
@@ -337,7 +372,8 @@ function ArchApp() {
       return;
     }
     try {
-      const res = await api.createClassification(trimmed, quickClassificationType);
+      const targetSiteId = quickClassificationSiteId || sites[0]?.id || undefined;
+      const res = await api.createClassification(trimmed, quickClassificationType, targetSiteId);
       setQuickClassificationOpen(false);
       setQuickClassificationInput('');
       setQuickClassificationType('assurance');
@@ -391,22 +427,23 @@ function ArchApp() {
       <SidebarTree
         brand={brand}
         user={user}
+        sites={sites}
         classifications={classifications}
         trashCount={stats?.trashCount ?? 0}
         activeView={activeView}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
         onNavigate={(v) => setActiveView(v)}
+        onQuickCreateSite={() => {
+          setQuickSiteInput('');
+          setQuickSiteOpen(true);
+        }}
         onQuickCreateYear={(classificationId, classificationName) => {
           const targetCls = classifications.find((c) => c.id === classificationId);
           setQuickYearInput(getSuggestedNextYear(targetCls?.years || []));
           setQuickYearTarget({ classificationId, classificationName });
         }}
-        onQuickCreateClassification={() => {
-          setQuickClassificationInput('');
-          setQuickClassificationType('assurance');
-          setQuickClassificationOpen(true);
-        }}
+        onQuickCreateClassification={(siteId) => openQuickCreateClassification(siteId)}
         canExportZip={canExportZip}
         exportingZip={exportingZip}
         onExportZip={handleExportZip}
@@ -540,7 +577,6 @@ function ArchApp() {
               refreshTick={refreshTick}
               brand={brand}
               onOpenSubCompany={(subId) => setActiveView({ kind: 'explorer', level: 'sub_company', id: subId })}
-              onOpenMonth={(monthId) => setActiveView({ kind: 'explorer', level: 'month', id: monthId })}
               onPreviewDocument={(doc) => setPreviewDoc(doc)}
               onOpenTrash={() => setActiveView({ kind: 'trash' })}
               onOpenExplorerRoot={() => setActiveView({ kind: 'explorer', level: 'root' })}
@@ -549,6 +585,7 @@ function ArchApp() {
 
           {activeView.kind === 'explorer' && (
             <ExplorerView
+              sites={sites}
               classifications={classifications}
               tree={tree}
               level={activeView.level}
@@ -558,6 +595,7 @@ function ArchApp() {
               clipboard={clipboard}
               refreshTick={refreshTick}
               onNavigateLevel={(lvl, id) => setActiveView({ kind: 'explorer', level: lvl, id })}
+              onQuickCreateClassification={(siteId) => openQuickCreateClassification(siteId)}
               onRefreshAll={refreshWorkspace}
               onOpenUpload={(subCompanyId, pathLabel, droppedFiles) =>
                 setUploadTarget({ subCompanyId, pathLabel, droppedFiles })
@@ -583,7 +621,6 @@ function ArchApp() {
               onGlobalQueryChange={setGlobalQuery}
               onPreviewDocument={(doc) => setPreviewDoc(doc)}
               onOpenSubCompany={(subId) => setActiveView({ kind: 'explorer', level: 'sub_company', id: subId })}
-              onOpenMonth={(monthId) => setActiveView({ kind: 'explorer', level: 'month', id: monthId })}
               onToast={addToast}
             />
           )}
@@ -601,7 +638,7 @@ function ArchApp() {
           {activeView.kind === 'admin_users' && user.isAdmin && (
             <AdminUsersView
               currentUser={user}
-              tree={tree}
+              sites={sites}
               onCurrentUserUpdated={(updated) => setUser(updated)}
               onToast={addToast}
             />
@@ -611,6 +648,7 @@ function ArchApp() {
             <AdminBrandView
               brand={brand}
               documentTypes={documentTypes}
+              sites={sites}
               classifications={classifications}
               tree={tree}
               onBrandUpdated={(next) => {
@@ -797,6 +835,45 @@ function ArchApp() {
         </div>
       )}
 
+      {quickSiteOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-zinc-950/65"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-sm rounded-lg bg-white dark:bg-[#161920] border border-zinc-300 dark:border-zinc-700 p-6 space-y-4 shadow-xl">
+            <h3 className="font-display text-base font-bold text-zinc-950 dark:text-zinc-50">Nouveau site</h3>
+            <input
+              type="text"
+              autoFocus
+              value={quickSiteInput}
+              onChange={(e) => setQuickSiteInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') handleCreateQuickSite();
+              }}
+              placeholder="ex. Siège, Agence Nord, Site Principal"
+              className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setQuickSiteOpen(false)}
+                className="px-4 py-2 rounded-md text-sm font-semibold border border-zinc-400 dark:border-zinc-600 text-zinc-900 dark:text-zinc-100 cursor-pointer"
+              >
+                Annuler
+              </button>
+              <button
+                type="button"
+                onClick={handleCreateQuickSite}
+                className="px-4 py-2 rounded-md text-sm font-semibold text-white bg-brand cursor-pointer"
+              >
+                Créer
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {quickClassificationOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-zinc-950/65"
@@ -808,17 +885,38 @@ function ArchApp() {
               Nouveau classeur
             </h3>
             <div className="space-y-3">
-              <input
-                type="text"
-                autoFocus
-                value={quickClassificationInput}
-                onChange={(e) => setQuickClassificationInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') handleCreateQuickClassification();
-                }}
-                placeholder="ex. Archives RH, Direction Juridique"
-                className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
-              />
+              {sites.length > 0 && (
+                <div className="space-y-1">
+                  <label className="block text-xs font-semibold text-zinc-800 dark:text-zinc-200">Site</label>
+                  <select
+                    value={quickClassificationSiteId || sites[0]?.id || ''}
+                    onChange={(e) => setQuickClassificationSiteId(e.target.value)}
+                    className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
+                  >
+                    {sites.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              <div className="space-y-1">
+                <label className="block text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+                  Nom du classeur
+                </label>
+                <input
+                  type="text"
+                  autoFocus
+                  value={quickClassificationInput}
+                  onChange={(e) => setQuickClassificationInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') handleCreateQuickClassification();
+                  }}
+                  placeholder="ex. Archives RH, Direction Juridique"
+                  className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
+                />
+              </div>
               <ClassificationTypeCheckboxes
                 value={quickClassificationType}
                 onChange={setQuickClassificationType}

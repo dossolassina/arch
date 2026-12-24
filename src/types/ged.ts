@@ -6,6 +6,10 @@ export interface UserPermissions {
   print: boolean;
   moveCopy: boolean;
   trashManage: boolean;
+  manageSites: boolean;
+  manageClassifications: boolean;
+  managePeriods: boolean;
+  manageEntities: boolean;
   manageStructure: boolean;
 }
 
@@ -20,6 +24,8 @@ export interface UserProfile {
   isActive: boolean;
   permissions: UserPermissions;
   scopeMode: ScopeMode;
+  allowedSiteIds: string[];
+  allowedClassificationIds: string[];
   allowedCompanyIds: string[];
   allowedSubCompanyIds: string[];
   createdAt: string;
@@ -66,7 +72,6 @@ export interface MonthNode {
   yearId: string;
   monthNumber: number;
   label: string;
-  directSubCompanyId?: string;
   documentCount?: number;
   companies: CompanyNode[];
 }
@@ -82,11 +87,21 @@ export interface YearNode {
 
 export interface GedClassification {
   id: string;
+  siteId: string;
+  siteName?: string;
   name: string;
   type: ClassificationType;
   sortOrder: number;
   createdAt: string;
   years: YearNode[];
+}
+
+export interface GedSite {
+  id: string;
+  name: string;
+  sortOrder: number;
+  createdAt: string;
+  classifications: GedClassification[];
 }
 
 export type DocumentFormat = 'pdf' | 'image' | 'text';

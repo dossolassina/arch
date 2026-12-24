@@ -1,28 +1,61 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
-import { Edit2, Shield, Trash2, UserPlus, X } from 'lucide-react';
-import type { UserPermissions, UserProfile, YearNode } from '../types/ged.ts';
+import { useEffect, useState, type FormEvent } from 'react';
+import { ChevronDown, ChevronRight, Edit2, Layers, MapPin, Shield, Trash2, UserPlus, X } from 'lucide-react';
+import type { GedSite, UserPermissions, UserProfile } from '../types/ged.ts';
 import { api } from '../lib/api.ts';
 import { formatDateFr } from '../lib/format.ts';
 
 interface AdminUsersViewProps {
   currentUser: UserProfile;
-  tree: YearNode[];
+  sites: GedSite[];
   onCurrentUserUpdated?: (user: UserProfile) => void;
   onToast: (type: 'success' | 'error' | 'info', message: string) => void;
 }
 
-const PERMISSION_META: Array<{ key: keyof UserPermissions; label: string; desc: string }> = [
-  { key: 'read', label: 'Lecture & Prévisualisation', desc: 'Consulter les dossiers et ouvrir la visionneuse' },
-  { key: 'uploadScan', label: 'Téléversement & Scan', desc: 'Ajouter, numériser et éditer les métadonnées' },
-  { key: 'download', label: 'Téléchargement', desc: 'Sauvegarder les fichiers sur l’appareil' },
-  { key: 'share', label: 'Partage par lien', desc: 'Générer et révoquer des liens de partage' },
-  { key: 'print', label: 'Impression', desc: 'Imprimer directement les documents' },
-  { key: 'moveCopy', label: 'Copier / Couper / Déplacer', desc: 'Transférer des fichiers entre groupes' },
-  { key: 'trashManage', label: 'Corbeille & Suppression', desc: 'Supprimer, restaurer ou purger définitivement' },
-  { key: 'manageStructure', label: 'Gestion de la structure', desc: 'Créer, renommer ou supprimer Années / Mois / Entités' },
+type EditablePermissionKey = Exclude<keyof UserPermissions, 'manageStructure'>;
+
+const DOCUMENT_PERMISSION_META: Array<{ key: EditablePermissionKey; short: string; label: string; desc: string }> = [
+  { key: 'read', short: 'Lecture', label: 'Lecture & Prévisualisation', desc: 'Consulter les dossiers et ouvrir la visionneuse' },
+  { key: 'uploadScan', short: 'Ajout/Scan', label: 'Téléversement & Scan', desc: 'Ajouter, numériser et éditer les métadonnées' },
+  { key: 'download', short: 'Téléch.', label: 'Téléchargement', desc: 'Sauvegarder les fichiers sur l’appareil' },
+  { key: 'share', short: 'Partage', label: 'Partage par lien', desc: 'Générer et révoquer des liens de partage' },
+  { key: 'print', short: 'Impression', label: 'Impression', desc: 'Imprimer directement les documents' },
+  { key: 'moveCopy', short: 'Copie/Dépl.', label: 'Copier / Couper / Déplacer', desc: 'Transférer des fichiers entre groupes et centres' },
+  { key: 'trashManage', short: 'Corbeille', label: 'Corbeille & Suppression', desc: 'Supprimer, restaurer ou purger définitivement' },
 ];
 
-const DEFAULT_READER_PERMS: UserPermissions = {
+const STRUCTURE_PERMISSION_META: Array<{ key: EditablePermissionKey; short: string; label: string; desc: string }> = [
+  { key: 'manageSites', short: 'Sites', label: 'Gestion des sites', desc: 'Créer, renommer ou supprimer des sites' },
+  {
+    key: 'manageClassifications',
+    short: 'Classeurs',
+    label: 'Gestion des classeurs',
+    desc: 'Créer, renommer, changer le type (Assurance / Centre) ou supprimer',
+  },
+  {
+    key: 'managePeriods',
+    short: 'Années/Mois',
+    label: 'Gestion des années & mois',
+    desc: 'Créer, renommer ou supprimer les années et mois',
+  },
+  {
+    key: 'manageEntities',
+    short: 'Ass./Grp./Ctr.',
+    label: 'Gestion des assurances, groupes & centres',
+    desc: 'Créer, renommer ou supprimer les assurances, groupes et centres',
+  },
+];
+
+const ALL_PERMISSION_META = [...DOCUMENT_PERMISSION_META, ...STRUCTURE_PERMISSION_META];
+
+function withDerivedStructure(perms: Omit<UserPermissions, 'manageStructure'>): UserPermissions {
+  return {
+    ...perms,
+    manageStructure:
+      perms.manageSites || perms.manageClassifications || perms.managePeriods || perms.manageEntities,
+  };
+}
+
+const DEFAULT_READER_PERMS: UserPermissions = withDerivedStructure({
   read: true,
   uploadScan: false,
   download: true,
@@ -30,10 +63,13 @@ const DEFAULT_READER_PERMS: UserPermissions = {
   print: true,
   moveCopy: false,
   trashManage: false,
-  manageStructure: false,
-};
+  manageSites: false,
+  manageClassifications: false,
+  managePeriods: false,
+  manageEntities: false,
+});
 
-const ALL_TRUE_PERMS: UserPermissions = {
+const ALL_TRUE_PERMS: UserPermissions = withDerivedStructure({
   read: true,
   uploadScan: true,
   download: true,
@@ -41,10 +77,13 @@ const ALL_TRUE_PERMS: UserPermissions = {
   print: true,
   moveCopy: true,
   trashManage: true,
-  manageStructure: true,
-};
+  manageSites: true,
+  manageClassifications: true,
+  managePeriods: true,
+  manageEntities: true,
+});
 
-export function AdminUsersView({ currentUser, tree, onCurrentUserUpdated, onToast }: AdminUsersViewProps) {
+export function AdminUsersView({ currentUser, sites, onCurrentUserUpdated, onToast }: AdminUsersViewProps) {
   const [users, setUsers] = useState<UserProfile[]>([]);
   const [loading, setLoading] = useState(true);
   const [modalOpen, setModalOpen] = useState(false);
@@ -60,8 +99,11 @@ export function AdminUsersView({ currentUser, tree, onCurrentUserUpdated, onToas
   const [isActive, setIsActive] = useState(true);
   const [permissions, setPermissions] = useState<UserPermissions>({ ...DEFAULT_READER_PERMS });
   const [scopeMode, setScopeMode] = useState<'all' | 'restricted'>('all');
+  const [allowedSiteIds, setAllowedSiteIds] = useState<string[]>([]);
+  const [allowedClassificationIds, setAllowedClassificationIds] = useState<string[]>([]);
   const [allowedCompanyIds, setAllowedCompanyIds] = useState<string[]>([]);
   const [allowedSubCompanyIds, setAllowedSubCompanyIds] = useState<string[]>([]);
+  const [expandedScopeNodes, setExpandedScopeNodes] = useState<Record<string, boolean>>({});
   const [saving, setSaving] = useState(false);
 
   const loadUsers = () => {
@@ -77,44 +119,13 @@ export function AdminUsersView({ currentUser, tree, onCurrentUserUpdated, onToas
     loadUsers();
   }, []);
 
-  // Flatten months & groups from tree for RBAC scope assignment
-  const scopeGroups = useMemo(() => {
-    const list: Array<{
-      key: string;
-      isCentre: boolean;
-      directSubId?: string;
-      label: string;
-      subCompanies: Array<{ id: string; name: string }>;
-    }> = [];
-    for (const y of tree) {
-      const clsPrefix = y.classificationName ? `${y.classificationName} · ` : '';
-      const isCentre = y.classificationType === 'centre';
-      for (const m of y.months) {
-        if (isCentre) {
-          if (m.directSubCompanyId) {
-            list.push({
-              key: m.id,
-              isCentre: true,
-              directSubId: m.directSubCompanyId,
-              label: `${clsPrefix}${m.label} ${y.label}`,
-              subCompanies: [],
-            });
-          }
-          continue;
-        }
-        const monthSubs = m.companies.flatMap((c) => c.subCompanies.map((sc) => ({ id: sc.id, name: sc.name })));
-        if (monthSubs.length > 0) {
-          list.push({
-            key: m.id,
-            isCentre: false,
-            label: `${clsPrefix}${m.label} ${y.label}`,
-            subCompanies: monthSubs,
-          });
-        }
-      }
+  const initExpandedNodes = () => {
+    const next: Record<string, boolean> = {};
+    for (const s of sites) {
+      next[s.id] = true;
     }
-    return list;
-  }, [tree]);
+    setExpandedScopeNodes(next);
+  };
 
   const openCreateModal = () => {
     setEditingUser(null);
@@ -126,8 +137,11 @@ export function AdminUsersView({ currentUser, tree, onCurrentUserUpdated, onToas
     setIsActive(true);
     setPermissions({ ...DEFAULT_READER_PERMS });
     setScopeMode('all');
+    setAllowedSiteIds([]);
+    setAllowedClassificationIds([]);
     setAllowedCompanyIds([]);
     setAllowedSubCompanyIds([]);
+    initExpandedNodes();
     setModalOpen(true);
   };
 
@@ -139,11 +153,26 @@ export function AdminUsersView({ currentUser, tree, onCurrentUserUpdated, onToas
     setPassword('');
     setIsAdmin(u.isAdmin);
     setIsActive(u.isActive);
-    setPermissions({ ...u.permissions });
+    setPermissions(withDerivedStructure({ ...u.permissions }));
     setScopeMode(u.scopeMode);
-    setAllowedCompanyIds([...u.allowedCompanyIds]);
-    setAllowedSubCompanyIds([...u.allowedSubCompanyIds]);
+    setAllowedSiteIds([...(u.allowedSiteIds || [])]);
+    setAllowedClassificationIds([...(u.allowedClassificationIds || [])]);
+    setAllowedCompanyIds([...(u.allowedCompanyIds || [])]);
+    setAllowedSubCompanyIds([...(u.allowedSubCompanyIds || [])]);
+    initExpandedNodes();
     setModalOpen(true);
+  };
+
+  const togglePermission = (key: EditablePermissionKey, checked: boolean) => {
+    setPermissions((prev) => withDerivedStructure({ ...prev, [key]: checked }));
+  };
+
+  const toggleScopeExpand = (id: string) => {
+    setExpandedScopeNodes((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const toggleIdInList = (setter: (fn: (prev: string[]) => string[]) => void, id: string) => {
+    setter((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]));
   };
 
   const toggleMonthGroupsScope = (subIds: string[]) => {
@@ -158,14 +187,13 @@ export function AdminUsersView({ currentUser, tree, onCurrentUserUpdated, onToas
     });
   };
 
-  const toggleSubCompanyScope = (subId: string) => {
-    setAllowedSubCompanyIds((prev) => (prev.includes(subId) ? prev.filter((id) => id !== subId) : [...prev, subId]));
-  };
-
   const handleSave = async (e: FormEvent) => {
     e.preventDefault();
     setSaving(true);
     try {
+      const normalizedPerms = isAdmin ? ALL_TRUE_PERMS : withDerivedStructure(permissions);
+      const restricted = !isAdmin && scopeMode === 'restricted';
+
       if (editingUser) {
         const res = await api.updateUser(editingUser.id, {
           username: username.trim(),
@@ -174,10 +202,12 @@ export function AdminUsersView({ currentUser, tree, onCurrentUserUpdated, onToas
           password: password || undefined,
           isAdmin,
           isActive,
-          permissions: isAdmin ? ALL_TRUE_PERMS : permissions,
-          scopeMode: isAdmin ? 'all' : scopeMode,
-          allowedCompanyIds: isAdmin || scopeMode === 'all' ? [] : allowedCompanyIds,
-          allowedSubCompanyIds: isAdmin || scopeMode === 'all' ? [] : allowedSubCompanyIds,
+          permissions: normalizedPerms,
+          scopeMode: restricted ? 'restricted' : 'all',
+          allowedSiteIds: restricted ? allowedSiteIds : [],
+          allowedClassificationIds: restricted ? allowedClassificationIds : [],
+          allowedCompanyIds: restricted ? allowedCompanyIds : [],
+          allowedSubCompanyIds: restricted ? allowedSubCompanyIds : [],
         });
         if (editingUser.id === currentUser.id && onCurrentUserUpdated) {
           onCurrentUserUpdated(res.user);
@@ -191,10 +221,12 @@ export function AdminUsersView({ currentUser, tree, onCurrentUserUpdated, onToas
           password,
           isAdmin,
           isActive,
-          permissions: isAdmin ? ALL_TRUE_PERMS : permissions,
-          scopeMode: isAdmin ? 'all' : scopeMode,
-          allowedCompanyIds: isAdmin || scopeMode === 'all' ? [] : allowedCompanyIds,
-          allowedSubCompanyIds: isAdmin || scopeMode === 'all' ? [] : allowedSubCompanyIds,
+          permissions: normalizedPerms,
+          scopeMode: restricted ? 'restricted' : 'all',
+          allowedSiteIds: restricted ? allowedSiteIds : [],
+          allowedClassificationIds: restricted ? allowedClassificationIds : [],
+          allowedCompanyIds: restricted ? allowedCompanyIds : [],
+          allowedSubCompanyIds: restricted ? allowedSubCompanyIds : [],
         });
         onToast('success', `Utilisateur « ${username} » créé.`);
       }
@@ -221,8 +253,18 @@ export function AdminUsersView({ currentUser, tree, onCurrentUserUpdated, onToas
 
   const summarizePerms = (u: UserProfile) => {
     if (u.isAdmin) return 'Accès administrateur complet';
-    const enabled = PERMISSION_META.filter((m) => u.permissions[m.key]).map((m) => m.label.split(' ')[0]);
+    const enabled = ALL_PERMISSION_META.filter((m) => u.permissions[m.key]).map((m) => m.short);
     return enabled.length ? enabled.join(' · ') : 'Aucun droit actif';
+  };
+
+  const summarizeScope = (u: UserProfile) => {
+    if (u.isAdmin || u.scopeMode === 'all') return 'Toute l’arborescence';
+    const parts: string[] = [];
+    if (u.allowedSiteIds?.length) parts.push(`${u.allowedSiteIds.length} site${u.allowedSiteIds.length > 1 ? 's' : ''}`);
+    if (u.allowedClassificationIds?.length) parts.push(`${u.allowedClassificationIds.length} clas.`);
+    if (u.allowedCompanyIds?.length) parts.push(`${u.allowedCompanyIds.length} ass.`);
+    if (u.allowedSubCompanyIds?.length) parts.push(`${u.allowedSubCompanyIds.length} grp./ctr.`);
+    return parts.length ? `Restreint (${parts.join(' · ')})` : 'Restreint (aucun accès)';
   };
 
   return (
@@ -268,17 +310,17 @@ export function AdminUsersView({ currentUser, tree, onCurrentUserUpdated, onToas
                       <p className="font-semibold text-zinc-950 dark:text-zinc-50">{u.fullName}</p>
                       <p className="text-xs font-mono-tabular font-medium text-zinc-600 dark:text-zinc-400">@{u.username}</p>
                     </td>
-                    <td className="py-3.5 px-4 max-w-[300px]">
+                    <td className="py-3.5 px-4 max-w-[340px]">
                       <p className="text-[13px] font-bold text-zinc-900 dark:text-zinc-100 flex items-center gap-1.5">
                         {u.isAdmin && <Shield className="w-3.5 h-3.5 text-brand" />}
                         <span>{u.roleLabel}</span>
                       </p>
-                      <p className="text-xs font-medium text-zinc-700 dark:text-zinc-300 truncate mt-0.5">{summarizePerms(u)}</p>
+                      <p className="text-xs font-medium text-zinc-700 dark:text-zinc-300 truncate mt-0.5" title={summarizePerms(u)}>
+                        {summarizePerms(u)}
+                      </p>
                     </td>
                     <td className="py-3.5 px-4 text-[13px] font-medium text-zinc-800 dark:text-zinc-200 whitespace-nowrap">
-                      {u.isAdmin || u.scopeMode === 'all'
-                        ? 'Toutes les entités'
-                        : `Restreint (${u.allowedCompanyIds.length} ent. · ${u.allowedSubCompanyIds.length} grp.)`}
+                      {summarizeScope(u)}
                     </td>
                     <td className="py-3.5 px-4 text-xs font-bold whitespace-nowrap">
                       <span className={u.isActive ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-700 dark:text-red-400'}>
@@ -416,25 +458,30 @@ export function AdminUsersView({ currentUser, tree, onCurrentUserUpdated, onToas
               {/* Granular permissions matrix */}
               {!isAdmin && (
                 <>
-                  <div className="space-y-3">
+                  <div className="space-y-4">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <h3 className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
                         Permissions granulaires
                       </h3>
-                      <div className="flex items-center gap-2 text-xs font-semibold">
+                      <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
                         <button
                           type="button"
                           onClick={() =>
-                            setPermissions({
-                              read: true,
-                              uploadScan: false,
-                              download: false,
-                              share: false,
-                              print: false,
-                              moveCopy: false,
-                              trashManage: false,
-                              manageStructure: false,
-                            })
+                            setPermissions(
+                              withDerivedStructure({
+                                read: true,
+                                uploadScan: false,
+                                download: false,
+                                share: false,
+                                print: false,
+                                moveCopy: false,
+                                trashManage: false,
+                                manageSites: false,
+                                manageClassifications: false,
+                                managePeriods: false,
+                                manageEntities: false,
+                              })
+                            )
                           }
                           className="text-brand hover:underline cursor-pointer"
                         >
@@ -444,20 +491,49 @@ export function AdminUsersView({ currentUser, tree, onCurrentUserUpdated, onToas
                         <button
                           type="button"
                           onClick={() =>
-                            setPermissions({
-                              read: true,
-                              uploadScan: true,
-                              download: true,
-                              share: true,
-                              print: true,
-                              moveCopy: true,
-                              trashManage: false,
-                              manageStructure: false,
-                            })
+                            setPermissions(
+                              withDerivedStructure({
+                                read: true,
+                                uploadScan: true,
+                                download: true,
+                                share: true,
+                                print: true,
+                                moveCopy: true,
+                                trashManage: false,
+                                manageSites: false,
+                                manageClassifications: false,
+                                managePeriods: false,
+                                manageEntities: false,
+                              })
+                            )
                           }
                           className="text-brand hover:underline cursor-pointer"
                         >
                           Opérateur
+                        </button>
+                        <span className="text-zinc-400 dark:text-zinc-600">·</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPermissions(
+                              withDerivedStructure({
+                                read: true,
+                                uploadScan: true,
+                                download: true,
+                                share: true,
+                                print: true,
+                                moveCopy: true,
+                                trashManage: true,
+                                manageSites: false,
+                                manageClassifications: false,
+                                managePeriods: true,
+                                manageEntities: true,
+                              })
+                            )
+                          }
+                          className="text-brand hover:underline cursor-pointer"
+                        >
+                          Gestionnaire
                         </button>
                         <span className="text-zinc-400 dark:text-zinc-600">·</span>
                         <button
@@ -470,35 +546,65 @@ export function AdminUsersView({ currentUser, tree, onCurrentUserUpdated, onToas
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      {PERMISSION_META.map((item) => (
-                        <label
-                          key={item.key}
-                          className="flex items-start gap-2.5 p-3 rounded-md border border-zinc-300 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800/50 cursor-pointer"
-                        >
-                          <input
-                            type="checkbox"
-                            checked={permissions[item.key]}
-                            onChange={(e) =>
-                              setPermissions((prev) => ({ ...prev, [item.key]: e.target.checked }))
-                            }
-                            className="mt-0.5 rounded border-zinc-400"
-                          />
-                          <div>
-                            <p className="text-xs font-bold text-zinc-950 dark:text-zinc-50">{item.label}</p>
-                            <p className="text-[11px] font-medium text-zinc-700 dark:text-zinc-300">{item.desc}</p>
-                          </div>
-                        </label>
-                      ))}
+                    {/* Documents actions */}
+                    <div className="space-y-2">
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-zinc-600 dark:text-zinc-400">
+                        Documents
+                      </p>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        {DOCUMENT_PERMISSION_META.map((item) => (
+                          <label
+                            key={item.key}
+                            className="flex items-start gap-2.5 p-3 rounded-md border border-zinc-300 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800/50 cursor-pointer"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={permissions[item.key]}
+                              onChange={(e) => togglePermission(item.key, e.target.checked)}
+                              className="mt-0.5 rounded border-zinc-400"
+                            />
+                            <div>
+                              <p className="text-xs font-bold text-zinc-950 dark:text-zinc-50">{item.label}</p>
+                              <p className="text-[11px] font-medium text-zinc-700 dark:text-zinc-300">{item.desc}</p>
+                            </div>
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Arborescence structure actions */}
+                    <div className="space-y-2">
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-zinc-600 dark:text-zinc-400">
+                        Arborescence (Sites, Classeurs, Périodes & Entités)
+                      </p>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        {STRUCTURE_PERMISSION_META.map((item) => (
+                          <label
+                            key={item.key}
+                            className="flex items-start gap-2.5 p-3 rounded-md border border-zinc-300 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800/50 cursor-pointer"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={permissions[item.key]}
+                              onChange={(e) => togglePermission(item.key, e.target.checked)}
+                              className="mt-0.5 rounded border-zinc-400"
+                            />
+                            <div>
+                              <p className="text-xs font-bold text-zinc-950 dark:text-zinc-50">{item.label}</p>
+                              <p className="text-[11px] font-medium text-zinc-700 dark:text-zinc-300">{item.desc}</p>
+                            </div>
+                          </label>
+                        ))}
+                      </div>
                     </div>
                   </div>
 
-                  {/* Scope restrictions by Period / Group */}
+                  {/* Hierarchical scope restrictions: Site -> Classeur -> Période -> Assurance -> Groupe / Centre */}
                   <div className="space-y-3 pt-2 border-t border-zinc-300 dark:border-zinc-700">
                     <h3 className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
-                      Périmètre d’accès aux dossiers & groupes
+                      Périmètre d’accès dans l’arborescence
                     </h3>
-                    <div className="flex items-center gap-4 text-sm font-medium">
+                    <div className="flex flex-wrap items-center gap-4 text-sm font-medium">
                       <label className="inline-flex items-center gap-2 cursor-pointer">
                         <input
                           type="radio"
@@ -506,7 +612,7 @@ export function AdminUsersView({ currentUser, tree, onCurrentUserUpdated, onToas
                           checked={scopeMode === 'all'}
                           onChange={() => setScopeMode('all')}
                         />
-                        <span className="text-zinc-900 dark:text-zinc-100">Accès global (tous les dossiers)</span>
+                        <span className="text-zinc-900 dark:text-zinc-100">Accès global (toute l’arborescence)</span>
                       </label>
                       <label className="inline-flex items-center gap-2 cursor-pointer">
                         <input
@@ -520,58 +626,190 @@ export function AdminUsersView({ currentUser, tree, onCurrentUserUpdated, onToas
                     </div>
 
                     {scopeMode === 'restricted' && (
-                      <div className="max-h-48 overflow-y-auto p-3 rounded-md border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 space-y-3">
-                        {scopeGroups.length === 0 ? (
+                      <div className="max-h-64 overflow-y-auto p-3 rounded-md border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 space-y-2.5">
+                        {sites.length === 0 ? (
                           <p className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
-                            Aucun dossier disponible dans l’arborescence.
+                            Aucun site disponible dans l’arborescence.
                           </p>
                         ) : (
-                          scopeGroups.map((group) => {
-                            if (group.isCentre && group.directSubId) {
-                              return (
-                                <label
-                                  key={group.key}
-                                  className="flex items-center gap-2 text-xs font-bold text-zinc-950 dark:text-zinc-50 cursor-pointer"
-                                >
-                                  <input
-                                    type="checkbox"
-                                    checked={allowedSubCompanyIds.includes(group.directSubId)}
-                                    onChange={() => toggleSubCompanyScope(group.directSubId!)}
-                                  />
-                                  <span>{group.label}</span>
-                                </label>
-                              );
-                            }
-
-                            const subIds = group.subCompanies.map((sc) => sc.id);
-                            const allMonthChecked =
-                              subIds.length > 0 && subIds.every((id) => allowedSubCompanyIds.includes(id));
+                          sites.map((site) => {
+                            const siteChecked = allowedSiteIds.includes(site.id);
+                            const siteOpen = Boolean(expandedScopeNodes[site.id]);
 
                             return (
-                              <div key={group.key} className="space-y-1.5">
-                                <label className="flex items-center gap-2 text-xs font-bold text-zinc-950 dark:text-zinc-50 cursor-pointer">
-                                  <input
-                                    type="checkbox"
-                                    checked={allMonthChecked}
-                                    onChange={() => toggleMonthGroupsScope(subIds)}
-                                  />
-                                  <span>{group.label}</span>
-                                </label>
-                                <div className="ml-6 flex flex-wrap gap-3">
-                                  {group.subCompanies.map((sc) => (
-                                    <label
-                                      key={sc.id}
-                                      className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-800 dark:text-zinc-200 cursor-pointer"
-                                    >
-                                      <input
-                                        type="checkbox"
-                                        checked={allowedSubCompanyIds.includes(sc.id)}
-                                        onChange={() => toggleSubCompanyScope(sc.id)}
-                                      />
-                                      <span>{sc.name}</span>
-                                    </label>
-                                  ))}
+                              <div
+                                key={site.id}
+                                className="rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#161920] p-2.5 space-y-2"
+                              >
+                                <div className="flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleScopeExpand(site.id)}
+                                    className="p-0.5 text-zinc-600 dark:text-zinc-400 hover:text-zinc-950 dark:hover:text-white cursor-pointer"
+                                    aria-label={`Déplier ${site.name}`}
+                                  >
+                                    {siteOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+                                  </button>
+                                  <label className="flex items-center gap-2 text-xs font-bold text-zinc-950 dark:text-zinc-50 cursor-pointer flex-1 min-w-0">
+                                    <input
+                                      type="checkbox"
+                                      checked={siteChecked}
+                                      onChange={() => toggleIdInList(setAllowedSiteIds, site.id)}
+                                    />
+                                    <MapPin className="w-3.5 h-3.5 text-brand shrink-0" />
+                                    <span className="truncate">{site.name}</span>
+                                    <span className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                                      ({site.classifications.length} classeur{site.classifications.length > 1 ? 's' : ''})
+                                    </span>
+                                  </label>
                                 </div>
+
+                                {siteOpen && site.classifications.length > 0 && (
+                                  <div className="ml-5 pl-2.5 border-l border-zinc-200 dark:border-zinc-800 space-y-2">
+                                    {site.classifications.map((cls) => {
+                                      const clsChecked = siteChecked || allowedClassificationIds.includes(cls.id);
+                                      const clsOpen = Boolean(expandedScopeNodes[cls.id]);
+                                      const isCentre = cls.type === 'centre';
+                                      const nonEmptyMonths = cls.years.flatMap((y) =>
+                                        y.months
+                                          .map((m) => ({
+                                            key: m.id,
+                                            label: `${m.label} ${y.label}`,
+                                            companies: m.companies,
+                                            centres: m.companies.flatMap((c) => c.subCompanies),
+                                          }))
+                                          .filter((item) => (isCentre ? item.centres.length > 0 : item.companies.length > 0))
+                                      );
+
+                                      return (
+                                        <div key={cls.id} className="space-y-1.5">
+                                          <div className="flex items-center gap-1.5">
+                                            {nonEmptyMonths.length > 0 ? (
+                                              <button
+                                                type="button"
+                                                onClick={() => toggleScopeExpand(cls.id)}
+                                                className="p-0.5 text-zinc-600 dark:text-zinc-400 hover:text-zinc-950 dark:hover:text-white cursor-pointer"
+                                                aria-label={`Déplier ${cls.name}`}
+                                              >
+                                                {clsOpen ? (
+                                                  <ChevronDown className="w-3.5 h-3.5" />
+                                                ) : (
+                                                  <ChevronRight className="w-3.5 h-3.5" />
+                                                )}
+                                              </button>
+                                            ) : (
+                                              <span className="w-4.5 shrink-0" />
+                                            )}
+                                            <label className="flex items-center gap-2 text-xs font-semibold text-zinc-900 dark:text-zinc-100 cursor-pointer flex-1 min-w-0">
+                                              <input
+                                                type="checkbox"
+                                                checked={clsChecked}
+                                                disabled={siteChecked}
+                                                onChange={() => toggleIdInList(setAllowedClassificationIds, cls.id)}
+                                              />
+                                              <Layers className="w-3.5 h-3.5 text-brand shrink-0" />
+                                              <span className="truncate">{cls.name}</span>
+                                              <span className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                                                · {isCentre ? 'Centre' : 'Assurance'}
+                                              </span>
+                                            </label>
+                                          </div>
+
+                                          {clsOpen && nonEmptyMonths.length > 0 && (
+                                            <div className="ml-6 pl-2.5 border-l border-zinc-200 dark:border-zinc-800 space-y-2">
+                                              {nonEmptyMonths.map((period) => {
+                                                if (isCentre) {
+                                                  const subIds = period.centres.map((sc) => sc.id);
+                                                  const allMonthChecked =
+                                                    clsChecked ||
+                                                    (subIds.length > 0 && subIds.every((id) => allowedSubCompanyIds.includes(id)));
+                                                  return (
+                                                    <div key={period.key} className="space-y-1">
+                                                      <label className="flex items-center gap-2 text-xs font-semibold text-zinc-800 dark:text-zinc-200 cursor-pointer">
+                                                        <input
+                                                          type="checkbox"
+                                                          checked={allMonthChecked}
+                                                          disabled={clsChecked}
+                                                          onChange={() => toggleMonthGroupsScope(subIds)}
+                                                        />
+                                                        <span>{period.label}</span>
+                                                      </label>
+                                                      <div className="ml-5 flex flex-wrap gap-3">
+                                                        {period.centres.map((sc) => (
+                                                          <label
+                                                            key={sc.id}
+                                                            className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-300 cursor-pointer"
+                                                          >
+                                                            <input
+                                                              type="checkbox"
+                                                              checked={clsChecked || allowedSubCompanyIds.includes(sc.id)}
+                                                              disabled={clsChecked}
+                                                              onChange={() => toggleIdInList(setAllowedSubCompanyIds, sc.id)}
+                                                            />
+                                                            <span>{sc.name}</span>
+                                                          </label>
+                                                        ))}
+                                                      </div>
+                                                    </div>
+                                                  );
+                                                }
+
+                                                return (
+                                                  <div key={period.key} className="space-y-1.5">
+                                                    <p className="text-[11px] font-bold text-zinc-600 dark:text-zinc-400">
+                                                      {period.label}
+                                                    </p>
+                                                    <div className="ml-2 space-y-1.5">
+                                                      {period.companies.map((company) => {
+                                                        const companyChecked =
+                                                          clsChecked || allowedCompanyIds.includes(company.id);
+                                                        return (
+                                                          <div key={company.id} className="space-y-1">
+                                                            <label className="flex items-center gap-2 text-xs font-semibold text-zinc-900 dark:text-zinc-100 cursor-pointer">
+                                                              <input
+                                                                type="checkbox"
+                                                                checked={companyChecked}
+                                                                disabled={clsChecked}
+                                                                onChange={() => toggleIdInList(setAllowedCompanyIds, company.id)}
+                                                              />
+                                                              <span>{company.name}</span>
+                                                            </label>
+                                                            {company.subCompanies.length > 0 && (
+                                                              <div className="ml-5 flex flex-wrap gap-3">
+                                                                {company.subCompanies.map((sc) => (
+                                                                  <label
+                                                                    key={sc.id}
+                                                                    className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-300 cursor-pointer"
+                                                                  >
+                                                                    <input
+                                                                      type="checkbox"
+                                                                      checked={
+                                                                        companyChecked || allowedSubCompanyIds.includes(sc.id)
+                                                                      }
+                                                                      disabled={companyChecked}
+                                                                      onChange={() =>
+                                                                        toggleIdInList(setAllowedSubCompanyIds, sc.id)
+                                                                      }
+                                                                    />
+                                                                    <span>{sc.name}</span>
+                                                                  </label>
+                                                                ))}
+                                                              </div>
+                                                            )}
+                                                          </div>
+                                                        );
+                                                      })}
+                                                    </div>
+                                                  </div>
+                                                );
+                                              })}
+                                            </div>
+                                          )}
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                )}
                               </div>
                             );
                           })

@@ -21,7 +21,6 @@ interface DashboardViewProps {
   refreshTick: number;
   brand: BrandSettings;
   onOpenSubCompany: (subCompanyId: string) => void;
-  onOpenMonth: (monthId: string) => void;
   onPreviewDocument: (doc: DocumentRecord) => void;
   onOpenTrash: () => void;
   onOpenExplorerRoot: () => void;
@@ -34,7 +33,6 @@ export function DashboardView({
   refreshTick,
   brand,
   onOpenSubCompany,
-  onOpenMonth,
   onPreviewDocument,
   onOpenTrash,
   onOpenExplorerRoot,
@@ -86,7 +84,6 @@ export function DashboardView({
   if (!stats) return null;
 
   const quickSubCompanies: Array<{
-    kind: 'sub_company' | 'month';
     id: string;
     path: string;
     name: string;
@@ -96,23 +93,14 @@ export function DashboardView({
     const clsPrefix = y.classificationName ? `${y.classificationName} / ` : '';
     const isCentre = y.classificationType === 'centre';
     for (const m of y.months) {
-      if (isCentre) {
-        quickSubCompanies.push({
-          kind: 'month',
-          id: m.id,
-          name: `${m.label} ${y.label}`,
-          path: y.classificationName || 'Centre',
-          count: m.documentCount ?? 0,
-        });
-        continue;
-      }
       for (const c of m.companies) {
         for (const sc of c.subCompanies) {
           quickSubCompanies.push({
-            kind: 'sub_company',
             id: sc.id,
             name: sc.name,
-            path: `${clsPrefix}${y.label} / ${m.label}`,
+            path: isCentre
+              ? `${clsPrefix}${y.label} / ${m.label}`
+              : `${clsPrefix}${y.label} / ${m.label} / ${c.name}`,
             count: sc.documentCount,
           });
         }
@@ -289,7 +277,7 @@ export function DashboardView({
           <div className="flex items-center justify-between pb-3 border-b border-zinc-200 dark:border-zinc-800">
             <h2 className="font-display text-base font-bold text-zinc-950 dark:text-zinc-50 flex items-center gap-2">
               <Layers className="w-4 h-4 text-brand shrink-0" />
-              <span>Accès rapide groupes</span>
+              <span>Accès rapide groupes & centres</span>
             </h2>
             <span className="text-xs font-mono-tabular font-semibold text-zinc-600 dark:text-zinc-400">
               {quickSubCompanies.length} {quickSubCompanies.length > 1 ? 'totaux' : 'total'}
@@ -298,15 +286,15 @@ export function DashboardView({
 
           {quickSubCompanies.length === 0 ? (
             <div className="py-12 text-center text-sm font-medium text-zinc-600 dark:text-zinc-400">
-              Aucun groupe disponible.
+              Aucun groupe ou centre disponible.
             </div>
           ) : (
             <div className="divide-y divide-zinc-200 dark:divide-zinc-800 flex-1 overflow-y-auto max-h-[340px]">
               {quickSubCompanies.slice(0, 6).map((sc) => (
                 <button
-                  key={`${sc.kind}_${sc.id}`}
+                  key={sc.id}
                   type="button"
-                  onClick={() => (sc.kind === 'month' ? onOpenMonth(sc.id) : onOpenSubCompany(sc.id))}
+                  onClick={() => onOpenSubCompany(sc.id)}
                   className="w-full py-3 flex items-center justify-between gap-3 text-left hover:bg-zinc-50 dark:hover:bg-zinc-800/50 px-2 -mx-2 rounded-md transition-colors cursor-pointer group"
                 >
                   <div className="min-w-0">
@@ -399,11 +387,7 @@ export function DashboardView({
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            if (doc.classificationType === 'centre') {
-                              onOpenMonth(doc.monthId);
-                            } else {
-                              onOpenSubCompany(doc.subCompanyId);
-                            }
+                            onOpenSubCompany(doc.subCompanyId);
                           }}
                           className="text-[13px] font-medium text-zinc-800 dark:text-zinc-200 hover:text-brand hover:underline truncate block max-w-full cursor-pointer"
                         >

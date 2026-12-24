@@ -18,6 +18,7 @@ import {
   FolderInput,
   FolderPlus,
   Grid2x2,
+  Layers,
   List,
   MoreHorizontal,
   Printer,
@@ -37,6 +38,7 @@ import {
   type DocumentRecord,
   type DocumentTypeItem,
   type GedClassification,
+  type GedSite,
   type MonthNode,
   type PaginationMeta,
   type SubCompanyNode,
@@ -95,15 +97,17 @@ function DocumentThumbnail({ doc }: { doc: DocumentRecord }) {
 }
 
 interface ExplorerViewProps {
+  sites: GedSite[];
   classifications: GedClassification[];
   tree: YearNode[];
-  level: 'root' | 'year' | 'month' | 'company' | 'sub_company';
+  level: 'site' | 'root' | 'year' | 'month' | 'company' | 'sub_company';
   nodeId?: string;
   user: UserProfile;
   documentTypes: DocumentTypeItem[];
   clipboard: ClipboardState | null;
   refreshTick: number;
-  onNavigateLevel: (level: 'root' | 'year' | 'month' | 'company' | 'sub_company', id?: string) => void;
+  onNavigateLevel: (level: 'site' | 'root' | 'year' | 'month' | 'company' | 'sub_company', id?: string) => void;
+  onQuickCreateClassification?: (siteId?: string, siteName?: string) => void;
   onRefreshAll: () => void;
   onOpenUpload: (subCompanyId: string, pathLabel: string, droppedFiles?: File[]) => void;
   onOpenScanner: (subCompanyId: string, pathLabel: string) => void;
@@ -120,6 +124,7 @@ interface ExplorerViewProps {
 type SortKey = 'title' | 'type' | 'createdAt';
 
 export function ExplorerView({
+  sites,
   classifications,
   tree,
   level,
@@ -129,6 +134,7 @@ export function ExplorerView({
   clipboard,
   refreshTick,
   onNavigateLevel,
+  onQuickCreateClassification,
   onRefreshAll,
   onOpenUpload,
   onOpenScanner,
@@ -166,7 +172,7 @@ export function ExplorerView({
   // Folder create/rename inline modal state
   const [folderDialog, setFolderDialog] = useState<{
     kind: 'create' | 'rename';
-    targetType: 'year' | 'month' | 'company' | 'sub_company';
+    targetType: 'classification' | 'year' | 'month' | 'company' | 'sub_company';
     parentId?: string;
     itemId?: string;
     initialValue: string;
@@ -178,13 +184,12 @@ export function ExplorerView({
 
   // Confirm folder delete state
   const [confirmDeleteFolder, setConfirmDeleteFolder] = useState<{
-    targetType: 'year' | 'month' | 'company' | 'sub_company';
+    targetType: 'classification' | 'year' | 'month' | 'company' | 'sub_company';
     id: string;
     name: string;
   } | null>(null);
   const [savingClsType, setSavingClsType] = useState(false);
 
-  const canManageStructure = user.isAdmin || user.permissions.manageStructure;
   const canUploadScan = user.isAdmin || user.permissions.uploadScan;
   const canDownload = user.isAdmin || user.permissions.download;
   const canShare = user.isAdmin || user.permissions.share;
@@ -192,15 +197,18 @@ export function ExplorerView({
   const canMoveCopy = user.isAdmin || user.permissions.moveCopy;
   const canTrash = user.isAdmin || user.permissions.trashManage;
 
-  // Resolve current node & full breadcrumb from classifications
+  // Resolve current node & full breadcrumb from sites & classifications
   const resolved = useMemo(() => {
+    let site: GedSite | undefined;
     let classification: GedClassification | undefined;
     let year: YearNode | undefined;
     let month: MonthNode | undefined;
     let company: CompanyNode | undefined;
     let subCompany: SubCompanyNode | undefined;
 
-    if (level === 'root') {
+    if (level === 'site') {
+      site = (nodeId ? sites.find((s) => s.id === nodeId) : undefined) || sites[0];
+    } else if (level === 'root') {
       classification = (nodeId ? classifications.find((c) => c.id === nodeId) : undefined) || classifications[0];
     } else if (level === 'year') {
       year = tree.find((y) => y.id === nodeId);
@@ -251,20 +259,40 @@ export function ExplorerView({
       }
     }
 
-    return { classification, year, month, company, subCompany };
-  }, [classifications, tree, level, nodeId]);
+    if (!site && classification) {
+      site = sites.find((s) => s.id === classification!.siteId) || sites[0];
+    }
+
+    return { site, classification, year, month, company, subCompany };
+  }, [sites, classifications, tree, level, nodeId]);
 
   const isCentre = resolved.classification?.type === 'centre';
-  const isDocumentLeaf =
-    (level === 'sub_company' && Boolean(resolved.subCompany)) ||
-    (level === 'month' && isCentre && Boolean(resolved.month));
-  const leafSubCompanyId =
-    level === 'sub_company'
-      ? resolved.subCompany?.id
-      : isCentre
-        ? resolved.month?.directSubCompanyId
-        : undefined;
-  const monthGroups = useMemo(
+  const isDocumentLeaf = level === 'sub_company' && Boolean(resolved.subCompany);
+  const leafSubCompanyId = resolved.subCompany?.id;
+  const hasSiteScope =
+    user.isAdmin ||
+    user.scopeMode === 'all' ||
+    Boolean(resolved.site && (user.allowedSiteIds || []).includes(resolved.site.id));
+  const hasClassificationScope =
+    hasSiteScope ||
+    Boolean(resolved.classification && (user.allowedClassificationIds || []).includes(resolved.classification.id));
+  const hasCompanyScope =
+    hasClassificationScope ||
+    Boolean(resolved.company && (user.allowedCompanyIds || []).includes(resolved.company.id));
+
+  const canManageClassifications = user.isAdmin || (user.permissions.manageClassifications && (level === 'site' ? hasSiteScope : hasClassificationScope));
+  const canManagePeriods = user.isAdmin || (user.permissions.managePeriods && hasClassificationScope);
+  const canManageEntities =
+    user.isAdmin || (user.permissions.manageEntities && (level === 'company' ? hasCompanyScope : hasClassificationScope));
+  const canAddAtCurrentLevel =
+    level === 'site'
+      ? canManageClassifications
+      : level === 'root' || level === 'year'
+        ? canManagePeriods
+        : level === 'month' || level === 'company'
+          ? canManageEntities
+          : false;
+  const monthCentres = useMemo(
     () => (resolved.month ? resolved.month.companies.flatMap((c) => c.subCompanies) : []),
     [resolved.month]
   );
@@ -273,7 +301,8 @@ export function ExplorerView({
     resolved.classification?.name,
     resolved.year?.label,
     resolved.month?.label,
-    !isCentre ? resolved.subCompany?.name : undefined,
+    !isCentre ? resolved.company?.name : undefined,
+    resolved.subCompany?.name,
   ]
     .filter(Boolean)
     .join(' / ');
@@ -304,22 +333,12 @@ export function ExplorerView({
   useEffect(() => {
     setSelectedIds([]);
     setContextMenu(null);
-    if (!isDocumentLeaf) {
+    if (!isDocumentLeaf || !nodeId) {
       setDocuments([]);
       setPagination({ page: 1, pageSize, total: 0, totalPages: 1 });
       return;
     }
-    const queryParams =
-      level === 'sub_company' && nodeId
-        ? { subCompanyId: nodeId }
-        : level === 'month' && isCentre && resolved.month
-          ? { monthId: resolved.month.id }
-          : null;
-    if (!queryParams) {
-      setDocuments([]);
-      setPagination({ page: 1, pageSize, total: 0, totalPages: 1 });
-      return;
-    }
+    const queryParams = { subCompanyId: nodeId };
 
     let active = true;
     setLoadingDocs(true);
@@ -423,6 +442,10 @@ export function ExplorerView({
 
   // Structure create/rename handlers
   const openCreateChildDialog = () => {
+    if (level === 'site' && resolved.site) {
+      onQuickCreateClassification?.(resolved.site.id, resolved.site.name);
+      return;
+    }
     if (level === 'root') {
       const nextYear = getSuggestedNextYear(resolved.classification?.years || []);
       setFolderInput(nextYear);
@@ -438,12 +461,29 @@ export function ExplorerView({
         initialValue: '',
         monthNumber: nextFree,
       });
-    } else if ((level === 'month' || level === 'company') && resolved.month && !isCentre) {
+    } else if (level === 'month' && resolved.month) {
+      setFolderInput('');
+      if (isCentre) {
+        setFolderDialog({
+          kind: 'create',
+          targetType: 'sub_company',
+          parentId: resolved.month.id,
+          initialValue: '',
+        });
+      } else {
+        setFolderDialog({
+          kind: 'create',
+          targetType: 'company',
+          parentId: resolved.month.id,
+          initialValue: '',
+        });
+      }
+    } else if (level === 'company' && resolved.company && !isCentre) {
       setFolderInput('');
       setFolderDialog({
         kind: 'create',
         targetType: 'sub_company',
-        parentId: resolved.month.id,
+        parentId: resolved.company.id,
         initialValue: '',
       });
     }
@@ -463,13 +503,20 @@ export function ExplorerView({
           onToast('success', `Mois ${found?.label} ajouté.`);
         } else if (folderDialog.targetType === 'company' && folderDialog.parentId) {
           await api.createCompany(folderDialog.parentId, folderInput.trim());
-          onToast('success', `Entreprise « ${folderInput.trim()} » créée.`);
+          onToast('success', `Assurance « ${folderInput.trim()} » créée.`);
         } else if (folderDialog.targetType === 'sub_company' && folderDialog.parentId) {
-          await api.createSubCompanyForMonth(folderDialog.parentId, folderInput.trim());
-          onToast('success', `Groupe « ${folderInput.trim()} » créé.`);
+          if (isCentre) {
+            await api.createSubCompanyForMonth(folderDialog.parentId, folderInput.trim());
+            onToast('success', `Centre « ${folderInput.trim()} » créé.`);
+          } else {
+            await api.createSubCompany(folderDialog.parentId, folderInput.trim());
+            onToast('success', `Groupe « ${folderInput.trim()} » créé.`);
+          }
         }
       } else if (folderDialog.kind === 'rename' && folderDialog.itemId) {
-        if (folderDialog.targetType === 'year') await api.renameYear(folderDialog.itemId, folderInput.trim());
+        if (folderDialog.targetType === 'classification')
+          await api.renameClassification(folderDialog.itemId, folderInput.trim());
+        else if (folderDialog.targetType === 'year') await api.renameYear(folderDialog.itemId, folderInput.trim());
         else if (folderDialog.targetType === 'month') await api.renameMonth(folderDialog.itemId, folderInput.trim());
         else if (folderDialog.targetType === 'company')
           await api.renameCompany(folderDialog.itemId, folderInput.trim());
@@ -489,7 +536,9 @@ export function ExplorerView({
   const handleDeleteFolder = async () => {
     if (!confirmDeleteFolder) return;
     try {
-      if (confirmDeleteFolder.targetType === 'year') await api.deleteYear(confirmDeleteFolder.id);
+      if (confirmDeleteFolder.targetType === 'classification')
+        await api.deleteClassification(confirmDeleteFolder.id);
+      else if (confirmDeleteFolder.targetType === 'year') await api.deleteYear(confirmDeleteFolder.id);
       else if (confirmDeleteFolder.targetType === 'month') await api.deleteMonth(confirmDeleteFolder.id);
       else if (confirmDeleteFolder.targetType === 'company') await api.deleteCompany(confirmDeleteFolder.id);
       else if (confirmDeleteFolder.targetType === 'sub_company') await api.deleteSubCompany(confirmDeleteFolder.id);
@@ -502,13 +551,19 @@ export function ExplorerView({
   };
 
   const addButtonLabel =
-    level === 'root'
-      ? 'Nouvelle année'
-      : level === 'year'
-        ? 'Ajouter un mois'
-        : (level === 'month' || level === 'company') && !isCentre
-          ? 'Nouveau groupe'
-          : null;
+    level === 'site'
+      ? 'Nouveau classeur'
+      : level === 'root'
+        ? 'Nouvelle année'
+        : level === 'year'
+          ? 'Ajouter un mois'
+          : level === 'month'
+            ? isCentre
+              ? 'Nouveau centre'
+              : 'Nouvelle assurance'
+            : level === 'company' && !isCentre
+              ? 'Nouveau groupe'
+              : null;
 
   return (
     <div
@@ -540,17 +595,36 @@ export function ExplorerView({
 
       {/* Breadcrumb bar */}
       <nav aria-label="Fil d’Ariane" className="flex flex-wrap items-center gap-1.5 text-sm">
-        <button
-          type="button"
-          onClick={() => onNavigateLevel('root', resolved.classification?.id)}
-          className={`hover:text-brand transition-colors cursor-pointer ${
-            level === 'root'
-              ? 'font-bold text-zinc-950 dark:text-zinc-50'
-              : 'font-medium text-zinc-700 dark:text-zinc-300'
-          }`}
-        >
-          {resolved.classification?.name || 'Classeur principal'}
-        </button>
+        {resolved.site && (
+          <button
+            type="button"
+            onClick={() => onNavigateLevel('site', resolved.site!.id)}
+            className={`hover:text-brand transition-colors cursor-pointer ${
+              level === 'site'
+                ? 'font-bold text-zinc-950 dark:text-zinc-50'
+                : 'font-medium text-zinc-700 dark:text-zinc-300'
+            }`}
+          >
+            {resolved.site.name}
+          </button>
+        )}
+
+        {level !== 'site' && resolved.classification && (
+          <>
+            {resolved.site && <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />}
+            <button
+              type="button"
+              onClick={() => onNavigateLevel('root', resolved.classification?.id)}
+              className={`hover:text-brand transition-colors cursor-pointer ${
+                level === 'root'
+                  ? 'font-bold text-zinc-950 dark:text-zinc-50'
+                  : 'font-medium text-zinc-700 dark:text-zinc-300'
+              }`}
+            >
+              {resolved.classification.name}
+            </button>
+          </>
+        )}
 
         {resolved.year && (
           <>
@@ -586,7 +660,24 @@ export function ExplorerView({
           </>
         )}
 
-        {!isCentre && resolved.subCompany && (
+        {!isCentre && resolved.company && (
+          <>
+            <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
+            <button
+              type="button"
+              onClick={() => onNavigateLevel('company', resolved.company!.id)}
+              className={`hover:text-brand transition-colors cursor-pointer ${
+                level === 'company'
+                  ? 'font-bold text-zinc-950 dark:text-zinc-50'
+                  : 'font-medium text-zinc-700 dark:text-zinc-300'
+              }`}
+            >
+              {resolved.company.name}
+            </button>
+          </>
+        )}
+
+        {resolved.subCompany && (
           <>
             <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
             <span className="font-bold text-zinc-950 dark:text-zinc-50">{resolved.subCompany.name}</span>
@@ -598,25 +689,26 @@ export function ExplorerView({
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div className="flex flex-wrap items-center gap-3">
           <h1 className="font-display text-2xl font-bold tracking-tight text-zinc-950 dark:text-zinc-50">
+            {level === 'site' && (resolved.site?.name || 'Site principal')}
             {level === 'root' && (resolved.classification?.name || 'Classeur principal')}
             {level === 'year' && `Exercice ${resolved.year?.label || ''}`}
-            {(level === 'month' || level === 'company') &&
-              `${resolved.month?.label || ''} ${resolved.year?.label || ''}`}
-            {level === 'sub_company' && (resolved.subCompany?.name || 'Groupe')}
+            {level === 'month' && `${resolved.month?.label || ''} ${resolved.year?.label || ''}`}
+            {level === 'company' && (resolved.company?.name || 'Assurance')}
+            {level === 'sub_company' && (resolved.subCompany?.name || (isCentre ? 'Centre' : 'Groupe'))}
           </h1>
 
           {level === 'root' && resolved.classification && (
             <ClassificationTypeCheckboxes
               compact
               value={resolved.classification.type || 'assurance'}
-              disabled={!canManageStructure || savingClsType}
+              disabled={!canManageClassifications || savingClsType}
               onChange={handleClassificationTypeChange}
             />
           )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {addButtonLabel && canManageStructure && (
+          {addButtonLabel && canAddAtCurrentLevel && (
             <button
               type="button"
               onClick={openCreateChildDialog}
@@ -678,7 +770,31 @@ export function ExplorerView({
         </div>
       </div>
 
-      {/* NON-LEAF FOLDER GRIDS (Year / Month / Groupe cards) */}
+      {/* NON-LEAF FOLDER GRIDS (Site -> Classeur / Year / Month / Groupe cards) */}
+      {level === 'site' && resolved.site && (
+        <FolderGrid
+          items={resolved.site.classifications.map((cls) => ({
+            id: cls.id,
+            title: cls.name,
+            subtitle: `${cls.years.length} année${cls.years.length > 1 ? 's' : ''} · ${
+              cls.type === 'centre' ? 'Centre' : 'Assurance'
+            }`,
+            icon: 'classification',
+          }))}
+          emptyTitle={`Aucun classeur dans ${resolved.site.name}`}
+          emptySubtitle="Créez un premier classeur dans ce site."
+          canManage={canManageClassifications}
+          onOpen={(id) => onNavigateLevel('root', id)}
+          onRename={(id, current) => {
+            setFolderInput(current);
+            setFolderDialog({ kind: 'rename', targetType: 'classification', itemId: id, initialValue: current });
+          }}
+          onDelete={(id, name) => setConfirmDeleteFolder({ targetType: 'classification', id, name })}
+          onCreate={openCreateChildDialog}
+          createLabel="Créer un classeur"
+        />
+      )}
+
       {level === 'root' && (
         <FolderGrid
           items={(resolved.classification?.years || []).map((y) => ({
@@ -689,7 +805,7 @@ export function ExplorerView({
           }))}
           emptyTitle="Aucune année configurée"
           emptySubtitle="Créez une première année d’archivage pour structurer vos dossiers."
-          canManage={canManageStructure}
+          canManage={canManagePeriods}
           onOpen={(id) => onNavigateLevel('year', id)}
           onRename={(id, current) => {
             setFolderInput(current);
@@ -705,29 +821,29 @@ export function ExplorerView({
         <FolderGrid
           items={resolved.year.months.map((m) => {
             if (isCentre) {
-              const docCount = m.documentCount ?? 0;
+              const centreCount = m.companies.reduce((sum, c) => sum + c.subCompanies.length, 0);
               return {
                 id: m.id,
                 title: m.label,
-                subtitle: `${docCount} document${docCount > 1 ? 's' : ''}`,
+                subtitle: `${centreCount} centre${centreCount > 1 ? 's' : ''}`,
                 icon: 'month' as const,
               };
             }
-            const groupCount = m.companies.reduce((sum, c) => sum + c.subCompanies.length, 0);
+            const assuranceCount = m.companies.length;
             return {
               id: m.id,
               title: m.label,
-              subtitle: `${groupCount} groupe${groupCount > 1 ? 's' : ''}`,
+              subtitle: `${assuranceCount} assurance${assuranceCount > 1 ? 's' : ''}`,
               icon: 'month' as const,
             };
           })}
           emptyTitle={`Aucun mois dans ${resolved.year.label}`}
           emptySubtitle={
             isCentre
-              ? 'Ajoutez un mois pour y archiver vos documents.'
-              : 'Ajoutez un mois pour y classer vos groupes.'
+              ? 'Ajoutez un mois pour y classer vos centres.'
+              : 'Ajoutez un mois pour y classer vos assurances.'
           }
-          canManage={canManageStructure}
+          canManage={canManagePeriods}
           onOpen={(id) => onNavigateLevel('month', id)}
           onRename={(id, current) => {
             setFolderInput(current);
@@ -739,17 +855,61 @@ export function ExplorerView({
         />
       )}
 
-      {(level === 'month' || level === 'company') && resolved.month && !isCentre && (
+      {level === 'month' && resolved.month && isCentre && (
         <FolderGrid
-          items={monthGroups.map((sc) => ({
+          items={monthCentres.map((sc) => ({
             id: sc.id,
             title: sc.name,
             subtitle: `${sc.documentCount} document${sc.documentCount > 1 ? 's' : ''}`,
             icon: 'sub_company',
           }))}
-          emptyTitle={`Aucun groupe en ${resolved.month.label}`}
+          emptyTitle={`Aucun centre en ${resolved.month.label}`}
+          emptySubtitle="Créez un centre pour pouvoir téléverser ou numériser des documents."
+          canManage={canManageEntities}
+          onOpen={(id) => onNavigateLevel('sub_company', id)}
+          onRename={(id, current) => {
+            setFolderInput(current);
+            setFolderDialog({ kind: 'rename', targetType: 'sub_company', itemId: id, initialValue: current });
+          }}
+          onDelete={(id, name) => setConfirmDeleteFolder({ targetType: 'sub_company', id, name })}
+          onCreate={openCreateChildDialog}
+          createLabel="Créer un centre"
+        />
+      )}
+
+      {level === 'month' && resolved.month && !isCentre && (
+        <FolderGrid
+          items={resolved.month.companies.map((c) => ({
+            id: c.id,
+            title: c.name,
+            subtitle: `${c.subCompanies.length} groupe${c.subCompanies.length > 1 ? 's' : ''}`,
+            icon: 'company',
+          }))}
+          emptyTitle={`Aucune assurance en ${resolved.month.label}`}
+          emptySubtitle="Créez une assurance pour y classer vos groupes."
+          canManage={canManageEntities}
+          onOpen={(id) => onNavigateLevel('company', id)}
+          onRename={(id, current) => {
+            setFolderInput(current);
+            setFolderDialog({ kind: 'rename', targetType: 'company', itemId: id, initialValue: current });
+          }}
+          onDelete={(id, name) => setConfirmDeleteFolder({ targetType: 'company', id, name })}
+          onCreate={openCreateChildDialog}
+          createLabel="Créer une assurance"
+        />
+      )}
+
+      {level === 'company' && resolved.company && !isCentre && (
+        <FolderGrid
+          items={resolved.company.subCompanies.map((sc) => ({
+            id: sc.id,
+            title: sc.name,
+            subtitle: `${sc.documentCount} document${sc.documentCount > 1 ? 's' : ''}`,
+            icon: 'sub_company',
+          }))}
+          emptyTitle={`Aucun groupe dans ${resolved.company.name}`}
           emptySubtitle="Créez un groupe pour pouvoir téléverser ou numériser des documents."
-          canManage={canManageStructure}
+          canManage={canManageEntities}
           onOpen={(id) => onNavigateLevel('sub_company', id)}
           onRename={(id, current) => {
             setFolderInput(current);
@@ -911,7 +1071,7 @@ export function ExplorerView({
                 <h2 className="font-display text-base font-bold text-zinc-950 dark:text-zinc-50">
                   {!typeFilter && !formatFilter
                     ? isCentre
-                      ? 'Ce mois ne contient aucun document'
+                      ? 'Ce centre ne contient aucun document'
                       : 'Ce groupe ne contient aucun document'
                     : 'Aucun document ne correspond aux filtres actifs'}
                 </h2>
@@ -1330,8 +1490,10 @@ export function ExplorerView({
                   : folderDialog.targetType === 'month'
                     ? 'Ajouter un mois'
                     : folderDialog.targetType === 'company'
-                      ? 'Nouvelle entreprise'
-                      : 'Nouveau groupe'
+                      ? 'Nouvelle assurance'
+                      : isCentre
+                        ? 'Nouveau centre'
+                        : 'Nouveau groupe'
                 : 'Renommer le dossier'}
             </h3>
 
@@ -1360,8 +1522,10 @@ export function ExplorerView({
                   folderDialog.targetType === 'year'
                     ? `ex. ${folderDialog.initialValue || getSuggestedNextYear(resolved.classification?.years || [])}`
                     : folderDialog.targetType === 'company'
-                      ? 'ex. Groupe Beta'
-                      : 'ex. Agence Lyon'
+                      ? 'ex. AXA, Sanlam'
+                      : isCentre
+                        ? 'ex. Centre Plateau'
+                        : 'ex. Agence Lyon'
                 }
                 className="w-full px-3 py-2.5 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm font-medium text-zinc-950 dark:text-zinc-50"
               />
@@ -1468,7 +1632,12 @@ function FolderGrid({
   onCreate,
   createLabel,
 }: {
-  items: Array<{ id: string; title: string; subtitle: string; icon: 'year' | 'month' | 'company' | 'sub_company' }>;
+  items: Array<{
+    id: string;
+    title: string;
+    subtitle: string;
+    icon: 'classification' | 'year' | 'month' | 'company' | 'sub_company';
+  }>;
   emptyTitle: string;
   emptySubtitle: string;
   canManage: boolean;
@@ -1507,6 +1676,7 @@ function FolderGrid({
         >
           <div className="flex items-start gap-3 min-w-0">
             <div className="p-2.5 rounded-md bg-zinc-100 dark:bg-zinc-800 text-brand shrink-0">
+              {item.icon === 'classification' && <Layers className="w-5 h-5" />}
               {item.icon === 'year' && <Calendar className="w-5 h-5" />}
               {item.icon === 'month' && <Folder className="w-5 h-5" />}
               {item.icon === 'company' && <Building2 className="w-5 h-5" />}

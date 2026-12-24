@@ -17,24 +17,16 @@ export function MoveCopyModal({ mode, count, tree, onClose, onConfirm }: MoveCop
       const clsPrefix = y.classificationName ? `${y.classificationName} / ` : '';
       const isCentre = y.classificationType === 'centre';
       for (const m of y.months) {
-        if (isCentre) {
-          if (m.directSubCompanyId) {
-            list.push({
-              id: m.directSubCompanyId,
-              path: `${clsPrefix}${y.label}`,
-              sub: m.label,
-              label: `${clsPrefix}${y.label} / ${m.label}`,
-            });
-          }
-          continue;
-        }
         for (const c of m.companies) {
           for (const sc of c.subCompanies) {
+            const path = isCentre
+              ? `${clsPrefix}${y.label} / ${m.label}`
+              : `${clsPrefix}${y.label} / ${m.label} / ${c.name}`;
             list.push({
               id: sc.id,
-              path: `${clsPrefix}${y.label} / ${m.label}`,
+              path,
               sub: sc.name,
-              label: `${clsPrefix}${y.label} / ${m.label} / ${sc.name}`,
+              label: `${path} / ${sc.name}`,
             });
           }
         }
@@ -73,7 +65,7 @@ export function MoveCopyModal({ mode, count, tree, onClose, onConfirm }: MoveCop
               {mode === 'copy' ? 'Copier' : 'Déplacer'} {count} document{count > 1 ? 's' : ''}
             </h2>
             <p className="text-xs text-zinc-600 dark:text-zinc-400 mt-0.5">
-              Choisissez la destination (groupe ou mois autorisé)
+              Choisissez la destination (groupe ou centre autorisé)
             </p>
           </div>
           <button
@@ -90,7 +82,7 @@ export function MoveCopyModal({ mode, count, tree, onClose, onConfirm }: MoveCop
             type="text"
             value={filterText}
             onChange={(e) => setFilterText(e.target.value)}
-            placeholder="Filtrer par classeur, année, mois ou groupe..."
+            placeholder="Filtrer par classeur, année, mois, assurance, groupe ou centre..."
             className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-slate-900 dark:text-slate-100"
           />
 

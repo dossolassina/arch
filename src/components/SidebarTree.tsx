@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Building2,
   Calendar,
   ChevronDown,
   ChevronRight,
@@ -10,6 +11,7 @@ import {
   Layers,
   LayoutDashboard,
   Loader2,
+  MapPin,
   Palette,
   Plus,
   Search,
@@ -18,7 +20,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import type { BrandSettings, GedClassification, MonthNode, UserProfile, YearNode } from '../types/ged.ts';
+import type { BrandSettings, GedClassification, GedSite, MonthNode, UserProfile, YearNode } from '../types/ged.ts';
 import { BrandMark } from './BrandMark.tsx';
 
 export type ActiveNavView =
@@ -28,7 +30,7 @@ export type ActiveNavView =
   | { kind: 'admin_users' }
   | { kind: 'admin_brand' }
   | { kind: 'admin_audit' }
-  | { kind: 'explorer'; level: 'root' | 'year' | 'month' | 'company' | 'sub_company'; id?: string };
+  | { kind: 'explorer'; level: 'site' | 'root' | 'year' | 'month' | 'company' | 'sub_company'; id?: string };
 
 function normalizeSearchText(value: string): string {
   return value
@@ -62,14 +64,16 @@ function getRecentMonthsForYear(year: YearNode): MonthNode[] {
 interface SidebarTreeProps {
   brand: BrandSettings;
   user: UserProfile;
+  sites: GedSite[];
   classifications: GedClassification[];
   trashCount: number;
   activeView: ActiveNavView;
   mobileOpen: boolean;
   onCloseMobile: () => void;
   onNavigate: (view: ActiveNavView) => void;
+  onQuickCreateSite: () => void;
   onQuickCreateYear: (classificationId: string, classificationName: string) => void;
-  onQuickCreateClassification: () => void;
+  onQuickCreateClassification: (siteId?: string, siteName?: string) => void;
   canExportZip: boolean;
   exportingZip: boolean;
   onExportZip: () => void;
@@ -78,12 +82,14 @@ interface SidebarTreeProps {
 export function SidebarTree({
   brand,
   user,
+  sites,
   classifications,
   trashCount,
   activeView,
   mobileOpen,
   onCloseMobile,
   onNavigate,
+  onQuickCreateSite,
   onQuickCreateYear,
   onQuickCreateClassification,
   canExportZip,
@@ -98,28 +104,33 @@ export function SidebarTree({
   const treeSearchInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    if (classifications.length === 0) return;
+    if (sites.length === 0) return;
     setExpanded((prev) => {
       if (Object.keys(prev).length > 0) return prev;
       const next: Record<string, boolean> = {};
-      const firstCls = classifications[0];
-      if (firstCls) {
-        next[firstCls.id] = true;
-        const firstYear = firstCls.years[0];
-        if (firstYear) {
-          next[firstYear.id] = true;
-          if (firstCls.type !== 'centre') {
+      const firstSite = sites[0];
+      if (firstSite) {
+        next[firstSite.id] = true;
+        const firstCls = firstSite.classifications[0];
+        if (firstCls) {
+          next[firstCls.id] = true;
+          const firstYear = firstCls.years[0];
+          if (firstYear) {
+            next[firstYear.id] = true;
             const recentMonths = getRecentMonthsForYear(firstYear);
             const defaultMonth = recentMonths[recentMonths.length - 1];
             if (defaultMonth) {
               next[defaultMonth.id] = true;
+              if (firstCls.type !== 'centre' && defaultMonth.companies[0]) {
+                next[defaultMonth.companies[0].id] = true;
+              }
             }
           }
         }
       }
       return next;
     });
-  }, [classifications]);
+  }, [sites]);
 
   // Dismiss bottom-left admin settings popover on outside click or Escape
   useEffect(() => {
@@ -167,47 +178,74 @@ export function SidebarTree({
   const normalizedTreeQuery = useMemo(() => normalizeSearchText(treeSearchQuery.trim()), [treeSearchQuery]);
   const isFilteringTree = normalizedTreeQuery.length > 0;
 
-  const filteredClassifications = useMemo<GedClassification[]>(() => {
-    if (!isFilteringTree) return classifications;
+  const filteredSites = useMemo<GedSite[]>(() => {
+    if (!isFilteringTree) return sites;
     const matches = (value: string) => normalizeSearchText(value).includes(normalizedTreeQuery);
 
-    const next: GedClassification[] = [];
-    for (const cls of classifications) {
-      if (matches(cls.name)) {
-        next.push(cls);
+    const filterClassifications = (list: GedClassification[]): GedClassification[] => {
+      const next: GedClassification[] = [];
+      for (const cls of list) {
+        if (matches(cls.name)) {
+          next.push(cls);
+          continue;
+        }
+        const matchedYears = cls.years
+          .map((year) => {
+            if (matches(year.label)) return year;
+            const matchedMonths = year.months
+              .map((month) => {
+                if (matches(month.label)) return month;
+                const matchedCompanies = month.companies
+                  .map((company) => {
+                    if (cls.type !== 'centre' && matches(company.name)) {
+                      return company;
+                    }
+                    const matchedSubs = company.subCompanies.filter((sc) => matches(sc.name));
+                    if (matchedSubs.length === 0) return null;
+                    return { ...company, subCompanies: matchedSubs };
+                  })
+                  .filter((c): c is NonNullable<typeof c> => c !== null);
+                if (matchedCompanies.length === 0) return null;
+                return { ...month, companies: matchedCompanies };
+              })
+              .filter((m): m is NonNullable<typeof m> => m !== null);
+            if (matchedMonths.length === 0) return null;
+            return { ...year, months: matchedMonths };
+          })
+          .filter((y): y is NonNullable<typeof y> => y !== null);
+
+        if (matchedYears.length > 0) {
+          next.push({ ...cls, years: matchedYears });
+        }
+      }
+      return next;
+    };
+
+    const nextSites: GedSite[] = [];
+    for (const site of sites) {
+      if (matches(site.name)) {
+        nextSites.push(site);
         continue;
       }
-      const matchedYears = cls.years
-        .map((year) => {
-          if (matches(year.label)) return year;
-          const matchedMonths = year.months
-            .map((month) => {
-              if (matches(month.label)) return month;
-              if (cls.type === 'centre') return null;
-              const matchedCompanies = month.companies
-                .map((company) => {
-                  const matchedSubs = company.subCompanies.filter((sc) => matches(sc.name));
-                  if (matchedSubs.length === 0) return null;
-                  return { ...company, subCompanies: matchedSubs };
-                })
-                .filter((c): c is NonNullable<typeof c> => c !== null);
-              if (matchedCompanies.length === 0) return null;
-              return { ...month, companies: matchedCompanies };
-            })
-            .filter((m): m is NonNullable<typeof m> => m !== null);
-          if (matchedMonths.length === 0) return null;
-          return { ...year, months: matchedMonths };
-        })
-        .filter((y): y is NonNullable<typeof y> => y !== null);
-
-      if (matchedYears.length > 0) {
-        next.push({ ...cls, years: matchedYears });
+      const matchedClassifications = filterClassifications(site.classifications);
+      if (matchedClassifications.length > 0) {
+        nextSites.push({ ...site, classifications: matchedClassifications });
       }
     }
-    return next;
-  }, [classifications, isFilteringTree, normalizedTreeQuery]);
+    return nextSites;
+  }, [sites, isFilteringTree, normalizedTreeQuery]);
 
-  const canManageStructure = user.isAdmin || user.permissions.manageStructure;
+  const canCreateSite = user.isAdmin || (user.permissions.manageSites && user.scopeMode === 'all');
+  const canCreateClassificationInSite = (siteId: string) =>
+    user.isAdmin ||
+    (user.permissions.manageClassifications &&
+      (user.scopeMode === 'all' || (user.allowedSiteIds || []).includes(siteId)));
+  const canCreateYearInClassification = (siteId: string, clsId: string) =>
+    user.isAdmin ||
+    (user.permissions.managePeriods &&
+      (user.scopeMode === 'all' ||
+        (user.allowedSiteIds || []).includes(siteId) ||
+        (user.allowedClassificationIds || []).includes(clsId)));
   const adminActive =
     activeView.kind === 'admin_users' ||
     activeView.kind === 'admin_brand' ||
@@ -279,8 +317,8 @@ export function SidebarTree({
                     return !open;
                   });
                 }}
-                title="Rechercher dans les classeurs"
-                aria-label="Rechercher dans les classeurs"
+                title="Rechercher dans les sites et classeurs"
+                aria-label="Rechercher dans les sites et classeurs"
                 aria-expanded={treeSearchOpen}
                 className={`p-1 rounded transition-colors cursor-pointer shrink-0 ${
                   treeSearchOpen || isFilteringTree
@@ -311,12 +349,12 @@ export function SidebarTree({
                   )}
                 </button>
               )}
-              {canManageStructure && (
+              {canCreateSite && (
                 <button
                   type="button"
-                  onClick={onQuickCreateClassification}
-                  title="Nouveau classeur"
-                  aria-label="Nouveau classeur"
+                  onClick={onQuickCreateSite}
+                  title="Nouveau site"
+                  aria-label="Nouveau site"
                   className="p-1 rounded hover:bg-zinc-200 dark:hover:bg-zinc-800 text-zinc-700 dark:text-zinc-300 cursor-pointer shrink-0"
                 >
                   <Plus className="w-3.5 h-3.5" />
@@ -339,8 +377,8 @@ export function SidebarTree({
                       setTreeSearchOpen(false);
                     }
                   }}
-                  placeholder="Filtrer les classeurs..."
-                  aria-label="Filtrer les classeurs"
+                  placeholder="Filtrer les sites et classeurs..."
+                  aria-label="Filtrer les sites et classeurs"
                   className="w-full pl-2.5 pr-7 py-1.5 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-xs font-medium text-zinc-950 dark:text-zinc-50 placeholder:text-zinc-500 dark:placeholder:text-zinc-400 focus:outline-none focus:border-zinc-900 dark:focus:border-zinc-300"
                 />
                 <button
@@ -363,65 +401,57 @@ export function SidebarTree({
           )}
         </div>
 
-        {classifications.length === 0 ? (
+        {sites.length === 0 ? (
           <div className="px-2.5 py-4 text-xs font-medium text-zinc-600 dark:text-zinc-400">
             Aucun dossier accessible dans votre périmètre.
           </div>
-        ) : filteredClassifications.length === 0 ? (
+        ) : filteredSites.length === 0 ? (
           <div className="px-2.5 py-4 text-xs font-medium text-zinc-600 dark:text-zinc-400">
-            Aucun résultat dans les classeurs.
+            Aucun résultat dans les sites et classeurs.
           </div>
         ) : (
-          <div className="space-y-2 text-sm">
-            {filteredClassifications.map((cls) => {
-              const clsOpen = isFilteringTree || Boolean(expanded[cls.id]);
-              const clsActive =
-                activeView.kind === 'explorer' &&
-                activeView.level === 'root' &&
-                (activeView.id === cls.id || (!activeView.id && cls.id === classifications[0]?.id));
-              const visibleYears = isFilteringTree
-                ? cls.years
-                : [...cls.years]
-                    .sort((a, b) => b.label.localeCompare(a.label, undefined, { numeric: true }))
-                    .slice(0, 2);
+          <div className="space-y-2.5 text-sm">
+            {filteredSites.map((site) => {
+              const siteOpen = isFilteringTree || Boolean(expanded[site.id]);
+              const siteActive = isSelected('explorer', 'site', site.id);
 
               return (
-                <div key={cls.id} className="space-y-0.5">
+                <div key={site.id} className="space-y-1">
                   <div
                     className={`flex items-center gap-1 px-1.5 py-1.5 rounded-md transition-colors ${
-                      clsActive
+                      siteActive
                         ? 'bg-brand-soft text-brand font-bold'
                         : 'text-zinc-950 dark:text-zinc-50 font-bold hover:bg-zinc-200/70 dark:hover:bg-zinc-800'
                     }`}
                   >
                     <button
                       type="button"
-                      onClick={() => toggleExpand(cls.id)}
-                      aria-label={`Déplier ${cls.name}`}
+                      onClick={() => toggleExpand(site.id)}
+                      aria-label={`Déplier ${site.name}`}
                       className="p-0.5 text-zinc-600 dark:text-zinc-400 hover:text-zinc-950 dark:hover:text-white cursor-pointer"
                     >
-                      {clsOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+                      {siteOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
                     </button>
                     <button
                       type="button"
                       onClick={() => {
-                        setExpanded((p) => ({ ...p, [cls.id]: true }));
-                        handleSelect({ kind: 'explorer', level: 'root', id: cls.id });
+                        setExpanded((p) => ({ ...p, [site.id]: true }));
+                        handleSelect({ kind: 'explorer', level: 'site', id: site.id });
                       }}
                       className="flex-1 flex items-center gap-2 min-w-0 text-left cursor-pointer"
                     >
-                      <Layers className="w-3.5 h-3.5 shrink-0 text-brand" />
-                      <span className="truncate text-[15px]">{cls.name}</span>
+                      <MapPin className="w-3.5 h-3.5 shrink-0 text-brand" />
+                      <span className="truncate text-[14px] tracking-tight">{site.name}</span>
                     </button>
-                    {canManageStructure && (
+                    {canCreateClassificationInSite(site.id) && (
                       <button
                         type="button"
                         onClick={() => {
-                          setExpanded((p) => ({ ...p, [cls.id]: true }));
-                          onQuickCreateYear(cls.id, cls.name);
+                          setExpanded((p) => ({ ...p, [site.id]: true }));
+                          onQuickCreateClassification(site.id, site.name);
                         }}
-                        title={`Nouvelle année dans ${cls.name}`}
-                        aria-label={`Nouvelle année dans ${cls.name}`}
+                        title={`Nouveau classeur dans ${site.name}`}
+                        aria-label={`Nouveau classeur dans ${site.name}`}
                         className="p-1 rounded text-zinc-600 dark:text-zinc-400 hover:bg-zinc-200 dark:hover:bg-zinc-700 hover:text-zinc-950 dark:hover:text-white cursor-pointer shrink-0"
                       >
                         <Plus className="w-3 h-3" />
@@ -429,12 +459,79 @@ export function SidebarTree({
                     )}
                   </div>
 
-                  {clsOpen && (
-                    <div className="ml-3 pl-2 border-l border-zinc-300 dark:border-zinc-700 space-y-0.5">
-                      {visibleYears.length === 0 ? (
+                  {siteOpen && (
+                    <div className="ml-2.5 pl-2 border-l border-zinc-300 dark:border-zinc-700 space-y-1.5">
+                      {site.classifications.length === 0 ? (
                         <div className="px-2 py-1.5 text-xs font-medium text-zinc-600 dark:text-zinc-400">
-                          Aucune année
+                          Aucun classeur
                         </div>
+                      ) : (
+                        site.classifications.map((cls) => {
+                          const clsOpen = isFilteringTree || Boolean(expanded[cls.id]);
+                          const clsActive =
+                            activeView.kind === 'explorer' &&
+                            activeView.level === 'root' &&
+                            (activeView.id === cls.id || (!activeView.id && cls.id === classifications[0]?.id));
+                          const visibleYears = isFilteringTree
+                            ? cls.years
+                            : [...cls.years]
+                                .sort((a, b) => b.label.localeCompare(a.label, undefined, { numeric: true }))
+                                .slice(0, 2);
+
+                          return (
+                            <div key={cls.id} className="space-y-0.5">
+                              <div
+                                className={`flex items-center gap-1 px-1.5 py-1.5 rounded-md transition-colors ${
+                                  clsActive
+                                    ? 'bg-brand-soft text-brand font-bold'
+                                    : 'text-zinc-950 dark:text-zinc-50 font-bold hover:bg-zinc-200/70 dark:hover:bg-zinc-800'
+                                }`}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => toggleExpand(cls.id)}
+                                  aria-label={`Déplier ${cls.name}`}
+                                  className="p-0.5 text-zinc-600 dark:text-zinc-400 hover:text-zinc-950 dark:hover:text-white cursor-pointer"
+                                >
+                                  {clsOpen ? (
+                                    <ChevronDown className="w-3.5 h-3.5" />
+                                  ) : (
+                                    <ChevronRight className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setExpanded((p) => ({ ...p, [cls.id]: true }));
+                                    handleSelect({ kind: 'explorer', level: 'root', id: cls.id });
+                                  }}
+                                  className="flex-1 flex items-center gap-2 min-w-0 text-left cursor-pointer"
+                                >
+                                  <Layers className="w-3.5 h-3.5 shrink-0 text-brand" />
+                                  <span className="truncate text-[14px]">{cls.name}</span>
+                                </button>
+                                {canCreateYearInClassification(site.id, cls.id) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setExpanded((p) => ({ ...p, [cls.id]: true }));
+                                      onQuickCreateYear(cls.id, cls.name);
+                                    }}
+                                    title={`Nouvelle année dans ${cls.name}`}
+                                    aria-label={`Nouvelle année dans ${cls.name}`}
+                                    className="p-1 rounded text-zinc-600 dark:text-zinc-400 hover:bg-zinc-200 dark:hover:bg-zinc-700 hover:text-zinc-950 dark:hover:text-white cursor-pointer shrink-0"
+                                  >
+                                    <Plus className="w-3 h-3" />
+                                  </button>
+                                )}
+                              </div>
+
+                              {clsOpen && (
+                                <div className="ml-3 pl-2 border-l border-zinc-300 dark:border-zinc-700 space-y-0.5">
+                                  {visibleYears.length === 0 ? (
+                                    <div className="px-2 py-1.5 text-xs font-medium text-zinc-600 dark:text-zinc-400">
+                                      Aucune année
+                                    </div>
                       ) : (
                         visibleYears.map((year) => {
                           const yearOpen = isFilteringTree || Boolean(expanded[year.id]);
@@ -477,37 +574,12 @@ export function SidebarTree({
                                 <div className="ml-3.5 pl-2 border-l border-zinc-300 dark:border-zinc-700 mt-0.5 space-y-0.5">
                                   {(isFilteringTree ? year.months : getRecentMonthsForYear(year)).map((month) => {
                                     const monthActive = isSelected('explorer', 'month', month.id);
-                                    if (cls.type === 'centre') {
-                                      return (
-                                        <button
-                                          key={month.id}
-                                          type="button"
-                                          onClick={() =>
-                                            handleSelect({ kind: 'explorer', level: 'month', id: month.id })
-                                          }
-                                          className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-left transition-colors cursor-pointer ${
-                                            monthActive
-                                              ? 'bg-brand-soft text-brand font-bold'
-                                              : 'text-zinc-800 dark:text-zinc-200 font-medium hover:bg-zinc-200/70 dark:hover:bg-zinc-800 hover:text-zinc-950 dark:hover:text-white'
-                                          }`}
-                                        >
-                                          <span className="flex items-center gap-2 min-w-0">
-                                            {monthActive ? (
-                                              <FolderOpen className="w-3.5 h-3.5 shrink-0" />
-                                            ) : (
-                                              <Folder className="w-3.5 h-3.5 shrink-0" />
-                                            )}
-                                            <span className="truncate">{month.label}</span>
-                                          </span>
-                                          <span className="text-xs font-mono-tabular font-semibold text-zinc-600 dark:text-zinc-400 shrink-0">
-                                            {month.documentCount ?? 0}
-                                          </span>
-                                        </button>
-                                      );
-                                    }
-
                                     const monthOpen = isFilteringTree || Boolean(expanded[month.id]);
-                                    const monthGroups = month.companies.flatMap((c) => c.subCompanies);
+                                    const monthCentres =
+                                      cls.type === 'centre'
+                                        ? month.companies.flatMap((c) => c.subCompanies)
+                                        : [];
+
                                     return (
                                       <div key={month.id}>
                                         <div
@@ -546,9 +618,9 @@ export function SidebarTree({
                                           </button>
                                         </div>
 
-                                        {monthOpen && monthGroups.length > 0 && (
+                                        {monthOpen && cls.type === 'centre' && monthCentres.length > 0 && (
                                           <div className="ml-3.5 pl-2 border-l border-zinc-300 dark:border-zinc-700 mt-0.5 space-y-0.5">
-                                            {monthGroups.map((sc) => {
+                                            {monthCentres.map((sc) => {
                                               const scActive = isSelected('explorer', 'sub_company', sc.id);
                                               return (
                                                 <button
@@ -576,10 +648,95 @@ export function SidebarTree({
                                             })}
                                           </div>
                                         )}
+
+                                        {monthOpen && cls.type !== 'centre' && month.companies.length > 0 && (
+                                          <div className="ml-3.5 pl-2 border-l border-zinc-300 dark:border-zinc-700 mt-0.5 space-y-0.5">
+                                            {month.companies.map((company) => {
+                                              const companyActive = isSelected('explorer', 'company', company.id);
+                                              const companyOpen = isFilteringTree || Boolean(expanded[company.id]);
+                                              return (
+                                                <div key={company.id}>
+                                                  <div
+                                                    className={`flex items-center gap-1 px-1.5 py-1.5 rounded-md transition-colors ${
+                                                      companyActive
+                                                        ? 'bg-brand-soft text-brand font-bold'
+                                                        : 'text-zinc-800 dark:text-zinc-200 font-medium hover:bg-zinc-200/70 dark:hover:bg-zinc-800'
+                                                    }`}
+                                                  >
+                                                    <button
+                                                      type="button"
+                                                      onClick={() => toggleExpand(company.id)}
+                                                      aria-label={`Déplier ${company.name}`}
+                                                      className="p-0.5 text-zinc-600 dark:text-zinc-400 hover:text-zinc-950 dark:hover:text-white cursor-pointer"
+                                                    >
+                                                      {companyOpen ? (
+                                                        <ChevronDown className="w-3.5 h-3.5" />
+                                                      ) : (
+                                                        <ChevronRight className="w-3.5 h-3.5" />
+                                                      )}
+                                                    </button>
+                                                    <button
+                                                      type="button"
+                                                      onClick={() => {
+                                                        setExpanded((p) => ({ ...p, [company.id]: true }));
+                                                        handleSelect({
+                                                          kind: 'explorer',
+                                                          level: 'company',
+                                                          id: company.id,
+                                                        });
+                                                      }}
+                                                      className="flex-1 flex items-center gap-1.5 min-w-0 text-left cursor-pointer"
+                                                    >
+                                                      <Building2 className="w-3.5 h-3.5 shrink-0" />
+                                                      <span className="truncate text-[13px]">{company.name}</span>
+                                                    </button>
+                                                  </div>
+
+                                                  {companyOpen && company.subCompanies.length > 0 && (
+                                                    <div className="ml-3.5 pl-2 border-l border-zinc-300 dark:border-zinc-700 mt-0.5 space-y-0.5">
+                                                      {company.subCompanies.map((sc) => {
+                                                        const scActive = isSelected('explorer', 'sub_company', sc.id);
+                                                        return (
+                                                          <button
+                                                            key={sc.id}
+                                                            type="button"
+                                                            onClick={() =>
+                                                              handleSelect({
+                                                                kind: 'explorer',
+                                                                level: 'sub_company',
+                                                                id: sc.id,
+                                                              })
+                                                            }
+                                                            className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-left transition-colors cursor-pointer ${
+                                                              scActive
+                                                                ? 'bg-brand-soft text-brand font-bold'
+                                                                : 'text-zinc-800 dark:text-zinc-300 font-medium hover:bg-zinc-200/70 dark:hover:bg-zinc-800 hover:text-zinc-950 dark:hover:text-white'
+                                                            }`}
+                                                          >
+                                                            <span className="truncate text-[13px]">{sc.name}</span>
+                                                            <span className="text-xs font-mono-tabular font-semibold text-zinc-600 dark:text-zinc-400 shrink-0">
+                                                              {sc.documentCount}
+                                                            </span>
+                                                          </button>
+                                                        );
+                                                      })}
+                                                    </div>
+                                                  )}
+                                                </div>
+                                              );
+                                            })}
+                                          </div>
+                                        )}
                                       </div>
                                     );
                                   })}
                                 </div>
+                              )}
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
                               )}
                             </div>
                           );

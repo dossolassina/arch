@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
+  Building2,
   Edit2,
   FolderPlus,
   Layers,
+  MapPin,
   Moon,
   Plus,
   RotateCcw,
@@ -18,6 +20,7 @@ import {
   type ClassificationType,
   type DocumentTypeItem,
   type GedClassification,
+  type GedSite,
   type YearNode,
 } from '../types/ged.ts';
 import { api } from '../lib/api.ts';
@@ -27,6 +30,7 @@ import { ClassificationTypeCheckboxes } from './ClassificationTypeCheckboxes.tsx
 interface AdminBrandViewProps {
   brand: BrandSettings;
   documentTypes: DocumentTypeItem[];
+  sites: GedSite[];
   classifications: GedClassification[];
   tree: YearNode[];
   onBrandUpdated: (brand: BrandSettings) => void;
@@ -46,6 +50,7 @@ const COLOR_PRESETS = [
 export function AdminBrandView({
   brand,
   documentTypes,
+  sites,
   classifications,
   onBrandUpdated,
   onDocumentTypesUpdated,
@@ -70,11 +75,20 @@ export function AdminBrandView({
   const [editingTypeLabel, setEditingTypeLabel] = useState('');
   const [editingTypeColor, setEditingTypeColor] = useState('#16428B');
 
+  // Sites CRUD state
+  const [newSiteName, setNewSiteName] = useState('');
+  const [creatingSite, setCreatingSite] = useState(false);
+  const [editingSiteId, setEditingSiteId] = useState<string | null>(null);
+  const [editingSiteName, setEditingSiteName] = useState('');
+  const [confirmDeleteSite, setConfirmDeleteSite] = useState<GedSite | null>(null);
+
   // Classeurs CRUD state
+  const [newClassificationSiteId, setNewClassificationSiteId] = useState<string>('');
   const [newClassificationName, setNewClassificationName] = useState('');
   const [newClassificationType, setNewClassificationType] = useState<ClassificationType>('assurance');
   const [creatingClassification, setCreatingClassification] = useState(false);
   const [updatingClsTypeId, setUpdatingClsTypeId] = useState<string | null>(null);
+  const [updatingClsSiteId, setUpdatingClsSiteId] = useState<string | null>(null);
   const [editingClassificationId, setEditingClassificationId] = useState<string | null>(null);
   const [editingClassificationName, setEditingClassificationName] = useState('');
   const [confirmDeleteClassification, setConfirmDeleteClassification] = useState<GedClassification | null>(null);
@@ -88,17 +102,31 @@ export function AdminBrandView({
   const [resetCountdown, setResetCountdown] = useState(30);
   const resetExecutingRef = useRef(false);
 
-  // Groups management directly inside Personnalisation
+  // Assurances, Groups & Centres management directly inside Personnalisation
   const [selectedClassificationId, setSelectedClassificationId] = useState<string>('');
   const [selectedYearId, setSelectedYearId] = useState<string>('');
   const [selectedMonthId, setSelectedMonthId] = useState<string>('');
-  const [newGroupName, setNewGroupName] = useState('');
-  const [creatingGroup, setCreatingGroup] = useState(false);
+  const [newPrimaryName, setNewPrimaryName] = useState('');
+  const [creatingPrimary, setCreatingPrimary] = useState(false);
+  const [editingCompanyId, setEditingCompanyId] = useState<string | null>(null);
+  const [editingCompanyName, setEditingCompanyName] = useState('');
+  const [newGroupByCompany, setNewGroupByCompany] = useState<Record<string, string>>({});
+  const [creatingGroupForCompanyId, setCreatingGroupForCompanyId] = useState<string | null>(null);
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
   const [editingGroupName, setEditingGroupName] = useState('');
   const [addingPeriod, setAddingPeriod] = useState(false);
   const [newYearLabel, setNewYearLabel] = useState(String(new Date().getFullYear()));
   const [newMonthNum, setNewMonthNum] = useState(new Date().getMonth() + 1);
+
+  useEffect(() => {
+    if (sites.length === 0) {
+      setNewClassificationSiteId('');
+      return;
+    }
+    if (!sites.some((s) => s.id === newClassificationSiteId)) {
+      setNewClassificationSiteId(sites[0].id);
+    }
+  }, [sites, newClassificationSiteId]);
 
   // Keep selectedClassificationId, selectedYearId & selectedMonthId synchronized
   useEffect(() => {
@@ -226,6 +254,53 @@ export function AdminBrandView({
     }
   };
 
+  // Sites CRUD handlers
+  const handleAddSite = async (e: FormEvent) => {
+    e.preventDefault();
+    const trimmed = newSiteName.trim();
+    if (trimmed.length < 2) {
+      onToast('error', 'Le nom du site doit contenir au moins 2 caractères.');
+      return;
+    }
+    setCreatingSite(true);
+    try {
+      const res = await api.createSite(trimmed);
+      setNewSiteName('');
+      setNewClassificationSiteId(res.site.id);
+      onToast('success', `Site « ${res.site.name} » créé.`);
+      onStructureUpdated();
+    } catch (err: any) {
+      onToast('error', err?.message || 'Impossible de créer ce site.');
+    } finally {
+      setCreatingSite(false);
+    }
+  };
+
+  const handleRenameSite = async (id: string) => {
+    const trimmed = editingSiteName.trim();
+    if (trimmed.length < 2) return;
+    try {
+      await api.renameSite(id, trimmed);
+      setEditingSiteId(null);
+      onToast('success', 'Site renommé.');
+      onStructureUpdated();
+    } catch (err: any) {
+      onToast('error', err?.message || 'Renommage impossible.');
+    }
+  };
+
+  const handleDeleteSite = async () => {
+    if (!confirmDeleteSite) return;
+    try {
+      await api.deleteSite(confirmDeleteSite.id);
+      onToast('info', `Site « ${confirmDeleteSite.name} » supprimé.`);
+      setConfirmDeleteSite(null);
+      onStructureUpdated();
+    } catch (err: any) {
+      onToast('error', err?.message || 'Suppression impossible.');
+    }
+  };
+
   // Classeurs CRUD handlers
   const handleAddClassification = async (e: FormEvent) => {
     e.preventDefault();
@@ -236,7 +311,8 @@ export function AdminBrandView({
     }
     setCreatingClassification(true);
     try {
-      const res = await api.createClassification(trimmed, newClassificationType);
+      const targetSiteId = newClassificationSiteId || sites[0]?.id || undefined;
+      const res = await api.createClassification(trimmed, newClassificationType, targetSiteId);
       setNewClassificationName('');
       setNewClassificationType('assurance');
       setSelectedClassificationId(res.classification.id);
@@ -263,6 +339,21 @@ export function AdminBrandView({
       onToast('error', err?.message || 'Modification impossible.');
     } finally {
       setUpdatingClsTypeId(null);
+    }
+  };
+
+  const handleChangeClassificationSite = async (cls: GedClassification, nextSiteId: string) => {
+    if (!nextSiteId || cls.siteId === nextSiteId || updatingClsSiteId === cls.id) return;
+    setUpdatingClsSiteId(cls.id);
+    try {
+      await api.updateClassification(cls.id, { siteId: nextSiteId });
+      const targetSite = sites.find((s) => s.id === nextSiteId);
+      onToast('success', `Classeur « ${cls.name} » déplacé dans « ${targetSite?.name || 'le site'} ».`);
+      onStructureUpdated();
+    } catch (err: any) {
+      onToast('error', err?.message || 'Modification impossible.');
+    } finally {
+      setUpdatingClsSiteId(null);
     }
   };
 
@@ -438,33 +529,88 @@ export function AdminBrandView({
   };
 
   const activeClsIsCentre = activeClassification?.type === 'centre';
-  const activeMonthGroups = useMemo(
+  const activeMonthCentres = useMemo(
     () => (activeMonth ? activeMonth.companies.flatMap((c) => c.subCompanies) : []),
     [activeMonth]
   );
 
-  const handleAddGroup = async (e: FormEvent) => {
+  const handleAddPrimary = async (e: FormEvent) => {
     e.preventDefault();
     if (!selectedMonthId) {
       onToast('error', 'Veuillez d’abord sélectionner ou créer une année et un mois.');
       return;
     }
-    if (activeClsIsCentre) return;
-    const trimmed = newGroupName.trim();
+    const trimmed = newPrimaryName.trim();
+    if (trimmed.length < 2) {
+      onToast(
+        'error',
+        activeClsIsCentre
+          ? 'Le nom du centre doit contenir au moins 2 caractères.'
+          : 'Le nom de l’assurance doit contenir au moins 2 caractères.'
+      );
+      return;
+    }
+    setCreatingPrimary(true);
+    try {
+      if (activeClsIsCentre) {
+        await api.createSubCompanyForMonth(selectedMonthId, trimmed);
+        onToast('success', `Centre « ${trimmed} » ajouté.`);
+      } else {
+        await api.createCompany(selectedMonthId, trimmed);
+        onToast('success', `Assurance « ${trimmed} » ajoutée.`);
+      }
+      setNewPrimaryName('');
+      onStructureUpdated();
+    } catch (err: any) {
+      onToast(
+        'error',
+        err?.message || (activeClsIsCentre ? 'Impossible d’ajouter ce centre.' : 'Impossible d’ajouter cette assurance.')
+      );
+    } finally {
+      setCreatingPrimary(false);
+    }
+  };
+
+  const handleRenameCompany = async (companyId: string) => {
+    const trimmed = editingCompanyName.trim();
+    if (trimmed.length < 2) return;
+    try {
+      await api.renameCompany(companyId, trimmed);
+      setEditingCompanyId(null);
+      onToast('success', 'Assurance renommée.');
+      onStructureUpdated();
+    } catch (err: any) {
+      onToast('error', err?.message || 'Renommage impossible.');
+    }
+  };
+
+  const handleDeleteCompany = async (companyId: string, name: string) => {
+    try {
+      await api.deleteCompany(companyId);
+      onToast('info', `Assurance « ${name} » supprimée.`);
+      onStructureUpdated();
+    } catch (err: any) {
+      onToast('error', err?.message || 'Suppression impossible.');
+    }
+  };
+
+  const handleAddGroupToCompany = async (e: FormEvent, companyId: string) => {
+    e.preventDefault();
+    const trimmed = (newGroupByCompany[companyId] || '').trim();
     if (trimmed.length < 2) {
       onToast('error', 'Le nom du groupe doit contenir au moins 2 caractères.');
       return;
     }
-    setCreatingGroup(true);
+    setCreatingGroupForCompanyId(companyId);
     try {
-      await api.createSubCompanyForMonth(selectedMonthId, trimmed);
-      setNewGroupName('');
+      await api.createSubCompany(companyId, trimmed);
+      setNewGroupByCompany((prev) => ({ ...prev, [companyId]: '' }));
       onToast('success', `Groupe « ${trimmed} » ajouté.`);
       onStructureUpdated();
     } catch (err: any) {
       onToast('error', err?.message || 'Impossible d’ajouter ce groupe.');
     } finally {
-      setCreatingGroup(false);
+      setCreatingGroupForCompanyId(null);
     }
   };
 
@@ -474,7 +620,7 @@ export function AdminBrandView({
     try {
       await api.renameSubCompany(groupId, trimmed);
       setEditingGroupId(null);
-      onToast('success', 'Groupe renommé.');
+      onToast('success', activeClsIsCentre ? 'Centre renommé.' : 'Groupe renommé.');
       onStructureUpdated();
     } catch (err: any) {
       onToast('error', err?.message || 'Renommage impossible.');
@@ -484,7 +630,7 @@ export function AdminBrandView({
   const handleDeleteGroup = async (groupId: string, name: string) => {
     try {
       await api.deleteSubCompany(groupId);
-      onToast('info', `Groupe « ${name} » supprimé.`);
+      onToast('info', `${activeClsIsCentre ? 'Centre' : 'Groupe'} « ${name} » supprimé.`);
       onStructureUpdated();
     } catch (err: any) {
       onToast('error', err?.message || 'Suppression impossible.');
@@ -507,7 +653,114 @@ export function AdminBrandView({
         </button>
       </div>
 
-      {/* SECTION 0: Gestion de Classeurs */}
+      {/* SECTION 0A: Gestion des Sites */}
+      <section className="p-6 rounded-lg bg-white dark:bg-[#161920] border border-zinc-300 dark:border-zinc-700 space-y-5">
+        <div className="flex items-center gap-3 pb-4 border-b border-zinc-200 dark:border-zinc-800">
+          <MapPin className="w-5 h-5 text-brand shrink-0" />
+          <h2 className="font-display text-base font-bold text-zinc-950 dark:text-zinc-50">Gestion des Sites</h2>
+        </div>
+
+        <form onSubmit={handleAddSite} className="flex flex-col sm:flex-row items-stretch sm:items-end gap-3">
+          <div className="flex-1 space-y-1">
+            <label className="block text-xs font-semibold text-zinc-800 dark:text-zinc-200">Nouveau site *</label>
+            <input
+              type="text"
+              required
+              value={newSiteName}
+              onChange={(e) => setNewSiteName(e.target.value)}
+              placeholder="ex. Siège, Agence Nord, Centre Abidjan..."
+              className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
+            />
+          </div>
+          <button
+            type="submit"
+            disabled={creatingSite}
+            className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-md text-sm font-semibold text-white bg-brand disabled:opacity-50 cursor-pointer whitespace-nowrap"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Ajouter le site</span>
+          </button>
+        </form>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+          {sites.map((site) => {
+            const isEditing = editingSiteId === site.id;
+            return (
+              <div
+                key={site.id}
+                className="p-3.5 rounded-md border border-zinc-300 dark:border-zinc-700 bg-zinc-50/70 dark:bg-zinc-900/60 flex items-center justify-between gap-2"
+              >
+                {isEditing ? (
+                  <div className="flex-1 flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={editingSiteName}
+                      onChange={(e) => setEditingSiteName(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleRenameSite(site.id);
+                        }
+                      }}
+                      className="flex-1 min-w-0 px-2.5 py-1 rounded border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => handleRenameSite(site.id)}
+                      className="px-2.5 py-1 rounded bg-brand text-white text-xs font-semibold cursor-pointer"
+                    >
+                      OK
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditingSiteId(null)}
+                      className="px-2 py-1 text-xs font-semibold text-zinc-700 dark:text-zinc-300 cursor-pointer"
+                    >
+                      Annuler
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    <div className="min-w-0">
+                      <p className="font-display text-sm font-bold text-zinc-950 dark:text-zinc-50 truncate">
+                        {site.name}
+                      </p>
+                      <p className="text-xs font-mono-tabular font-medium text-zinc-600 dark:text-zinc-400 mt-0.5">
+                        {site.classifications.length} classeur{site.classifications.length > 1 ? 's' : ''}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingSiteId(site.id);
+                          setEditingSiteName(site.name);
+                        }}
+                        title="Renommer le site"
+                        className="p-1.5 rounded text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
+                      >
+                        <Edit2 className="w-3.5 h-3.5" />
+                      </button>
+                      {sites.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteSite(site)}
+                          title="Supprimer le site"
+                          className="p-1.5 rounded text-red-600 dark:text-red-400 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* SECTION 0B: Gestion de Classeurs */}
       <section className="p-6 rounded-lg bg-white dark:bg-[#161920] border border-zinc-300 dark:border-zinc-700 space-y-5">
         <div className="flex items-center gap-3 pb-4 border-b border-zinc-200 dark:border-zinc-800">
           <Layers className="w-5 h-5 text-brand shrink-0" />
@@ -517,7 +770,23 @@ export function AdminBrandView({
         </div>
 
         <form onSubmit={handleAddClassification} className="space-y-3">
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-end gap-3">
+          <div className="flex flex-col lg:flex-row items-stretch lg:items-end gap-3">
+            {sites.length > 0 && (
+              <div className="lg:w-52 space-y-1">
+                <label className="block text-xs font-semibold text-zinc-800 dark:text-zinc-200">Site *</label>
+                <select
+                  value={newClassificationSiteId || sites[0]?.id || ''}
+                  onChange={(e) => setNewClassificationSiteId(e.target.value)}
+                  className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
+                >
+                  {sites.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
             <div className="flex-1 space-y-1">
               <label className="block text-xs font-semibold text-zinc-800 dark:text-zinc-200">
                 Nouveau classeur *
@@ -552,17 +821,19 @@ export function AdminBrandView({
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
           {classifications.map((cls) => {
             const isCentre = cls.type === 'centre';
-            const groupTotal = cls.years.reduce(
+            const assuranceTotal = isCentre
+              ? 0
+              : cls.years.reduce(
+                  (sum, y) => sum + y.months.reduce((msum, m) => msum + m.companies.length, 0),
+                  0
+                );
+            const leafTotal = cls.years.reduce(
               (sum, y) =>
                 sum +
                 y.months.reduce(
                   (msum, m) => msum + m.companies.reduce((csum, c) => csum + c.subCompanies.length, 0),
                   0
                 ),
-              0
-            );
-            const docTotal = cls.years.reduce(
-              (sum, y) => sum + y.months.reduce((msum, m) => msum + (m.documentCount ?? 0), 0),
               0
             );
             const isEditing = editingClassificationId === cls.id;
@@ -610,8 +881,8 @@ export function AdminBrandView({
                         <p className="text-xs font-mono-tabular font-medium text-zinc-600 dark:text-zinc-400 mt-0.5">
                           {cls.years.length} année{cls.years.length > 1 ? 's' : ''} ·{' '}
                           {isCentre
-                            ? `${docTotal} document${docTotal > 1 ? 's' : ''}`
-                            : `${groupTotal} groupe${groupTotal > 1 ? 's' : ''}`}
+                            ? `${leafTotal} centre${leafTotal > 1 ? 's' : ''}`
+                            : `${assuranceTotal} assurance${assuranceTotal > 1 ? 's' : ''} · ${leafTotal} groupe${leafTotal > 1 ? 's' : ''}`}
                         </p>
                       </div>
                       <div className="flex items-center gap-1 shrink-0">
@@ -641,7 +912,27 @@ export function AdminBrandView({
                   )}
                 </div>
 
-                <div className="pt-2 border-t border-zinc-200 dark:border-zinc-800">
+                <div className="pt-2 border-t border-zinc-200 dark:border-zinc-800 space-y-2">
+                  {sites.length > 0 && (
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] font-semibold text-zinc-600 dark:text-zinc-400 shrink-0">
+                        Site :
+                      </span>
+                      <select
+                        aria-label={`Site du classeur ${cls.name}`}
+                        value={cls.siteId}
+                        disabled={updatingClsSiteId === cls.id}
+                        onChange={(e) => handleChangeClassificationSite(cls, e.target.value)}
+                        className="flex-1 min-w-0 px-2 py-1 rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-xs font-medium text-zinc-900 dark:text-zinc-100 disabled:opacity-50"
+                      >
+                        {sites.map((s) => (
+                          <option key={s.id} value={s.id}>
+                            {s.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
                   <ClassificationTypeCheckboxes
                     compact
                     value={cls.type || 'assurance'}
@@ -655,13 +946,13 @@ export function AdminBrandView({
         </div>
       </section>
 
-      {/* SECTION 1: Gestion des groupes */}
+      {/* SECTION 1: Gestion des assurances, groupes & centres */}
       <section className="p-6 rounded-lg bg-white dark:bg-[#161920] border border-zinc-300 dark:border-zinc-700 space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-zinc-200 dark:border-zinc-800">
           <div className="flex items-center gap-3">
             <Layers className="w-5 h-5 text-brand shrink-0" />
             <h2 className="font-display text-base font-bold text-zinc-950 dark:text-zinc-50">
-              Gestion des groupes
+              Gestion des assurances, groupes & centres
             </h2>
           </div>
 
@@ -723,8 +1014,8 @@ export function AdminBrandView({
           </form>
         )}
 
-        {/* Period picker + Add group form */}
-        <form onSubmit={handleAddGroup} className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+        {/* Period picker + Add Assurance (for Assurance) or Centre (for Centre) */}
+        <form onSubmit={handleAddPrimary} className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
           <div className="md:col-span-3 space-y-1">
             <label className="block text-xs font-semibold text-zinc-800 dark:text-zinc-200">Classeur</label>
             <select
@@ -788,55 +1079,45 @@ export function AdminBrandView({
             </select>
           </div>
 
-          {!activeClsIsCentre && (
-            <>
-              <div className="md:col-span-3 space-y-1">
-                <label className="block text-xs font-semibold text-zinc-800 dark:text-zinc-200">
-                  Nom du groupe *
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={newGroupName}
-                  onChange={(e) => setNewGroupName(e.target.value)}
-                  placeholder="ex. Siège social, Agence Lyon"
-                  className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
-                />
-              </div>
+          <div className="md:col-span-3 space-y-1">
+            <label className="block text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+              {activeClsIsCentre ? 'Nom du centre *' : 'Nom de l’assurance *'}
+            </label>
+            <input
+              type="text"
+              required
+              value={newPrimaryName}
+              onChange={(e) => setNewPrimaryName(e.target.value)}
+              placeholder={activeClsIsCentre ? 'ex. Centre Plateau, Centre Nord' : 'ex. AXA, Sanlam, Allianz'}
+              className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
+            />
+          </div>
 
-              <div className="md:col-span-2">
-                <button
-                  type="submit"
-                  disabled={creatingGroup || !selectedMonthId}
-                  className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-md text-sm font-semibold text-white bg-brand disabled:opacity-50 cursor-pointer whitespace-nowrap"
-                >
-                  <Plus className="w-4 h-4" />
-                  <span>Ajouter</span>
-                </button>
-              </div>
-            </>
-          )}
+          <div className="md:col-span-2">
+            <button
+              type="submit"
+              disabled={creatingPrimary || !selectedMonthId}
+              className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-md text-sm font-semibold text-white bg-brand disabled:opacity-50 cursor-pointer whitespace-nowrap"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Ajouter</span>
+            </button>
+          </div>
         </form>
 
-        {/* Existing groups list for the selected period (Assurance) or month summary (Centre) */}
+        {/* Existing Centres list (Centre classeur) */}
         {activeMonth && activeClsIsCentre && (
-          <p className="text-sm text-zinc-700 dark:text-zinc-300 p-4 rounded-md border border-zinc-300 dark:border-zinc-700 bg-zinc-50/70 dark:bg-zinc-900/60">
-            Les documents du classeur <strong className="font-semibold text-zinc-950 dark:text-zinc-50">{activeClassification?.name}</strong> sont enregistrés directement dans chaque mois ({activeMonth.documentCount ?? 0} document{(activeMonth.documentCount ?? 0) > 1 ? 's' : ''} en {activeMonth.label} {activeYear?.label}).
-          </p>
-        )}
-
-        {activeMonth && !activeClsIsCentre && (
           <div className="space-y-2.5 pt-2">
             <p className="text-xs font-bold text-zinc-700 dark:text-zinc-300">
-              Groupes enregistrés en {activeMonth.label} {activeYear?.label} ({activeMonthGroups.length})
+              Centres enregistrés en {activeMonth.label} {activeYear?.label} ({activeMonthCentres.length})
             </p>
-            {activeMonthGroups.length === 0 ? (
+            {activeMonthCentres.length === 0 ? (
               <p className="text-sm text-zinc-600 dark:text-zinc-400 p-4 rounded-md border border-dashed border-zinc-300 dark:border-zinc-700 text-center">
-                Aucun groupe dans cette période. Utilisez le formulaire ci-dessus pour en ajouter un.
+                Aucun centre dans cette période. Utilisez le formulaire ci-dessus pour en ajouter un.
               </p>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-                {activeMonthGroups.map((sc) => (
+                {activeMonthCentres.map((sc) => (
                   <div
                     key={sc.id}
                     className="p-3.5 rounded-md border border-zinc-300 dark:border-zinc-700 bg-zinc-50/70 dark:bg-zinc-900/60 flex items-center justify-between gap-2"
@@ -887,7 +1168,7 @@ export function AdminBrandView({
                               setEditingGroupId(sc.id);
                               setEditingGroupName(sc.name);
                             }}
-                            title="Renommer le groupe"
+                            title="Renommer le centre"
                             className="p-1.5 rounded text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
                           >
                             <Edit2 className="w-3.5 h-3.5" />
@@ -895,13 +1176,201 @@ export function AdminBrandView({
                           <button
                             type="button"
                             onClick={() => handleDeleteGroup(sc.id, sc.name)}
-                            title="Supprimer le groupe"
+                            title="Supprimer le centre"
                             className="p-1.5 rounded text-red-600 dark:text-red-400 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
                         </div>
                       </>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Existing Assurances & nested Groupes list (Assurance classeur) */}
+        {activeMonth && !activeClsIsCentre && (
+          <div className="space-y-3 pt-2">
+            <p className="text-xs font-bold text-zinc-700 dark:text-zinc-300">
+              Assurances enregistrées en {activeMonth.label} {activeYear?.label} ({activeMonth.companies.length})
+            </p>
+            {activeMonth.companies.length === 0 ? (
+              <p className="text-sm text-zinc-600 dark:text-zinc-400 p-4 rounded-md border border-dashed border-zinc-300 dark:border-zinc-700 text-center">
+                Aucune assurance dans cette période. Utilisez le formulaire ci-dessus pour en ajouter une.
+              </p>
+            ) : (
+              <div className="space-y-3">
+                {activeMonth.companies.map((company) => (
+                  <div
+                    key={company.id}
+                    className="p-4 rounded-md border border-zinc-300 dark:border-zinc-700 bg-zinc-50/70 dark:bg-zinc-900/60 space-y-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-zinc-200 dark:border-zinc-800">
+                      {editingCompanyId === company.id ? (
+                        <div className="flex-1 flex items-center gap-1.5">
+                          <input
+                            type="text"
+                            value={editingCompanyName}
+                            onChange={(e) => setEditingCompanyName(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                handleRenameCompany(company.id);
+                              }
+                            }}
+                            className="flex-1 min-w-0 px-2.5 py-1 rounded border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleRenameCompany(company.id)}
+                            className="px-2.5 py-1 rounded bg-brand text-white text-xs font-semibold cursor-pointer"
+                          >
+                            OK
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingCompanyId(null)}
+                            className="px-2 py-1 text-xs font-semibold text-zinc-700 dark:text-zinc-300 cursor-pointer"
+                          >
+                            Annuler
+                          </button>
+                        </div>
+                      ) : (
+                        <>
+                          <div className="flex items-center gap-2 min-w-0">
+                            <Building2 className="w-4 h-4 text-brand shrink-0" />
+                            <p className="font-display text-sm font-bold text-zinc-950 dark:text-zinc-50 truncate">
+                              {company.name}
+                            </p>
+                            <span className="text-xs font-mono-tabular font-medium text-zinc-600 dark:text-zinc-400">
+                              ({company.subCompanies.length} groupe{company.subCompanies.length > 1 ? 's' : ''})
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingCompanyId(company.id);
+                                setEditingCompanyName(company.name);
+                              }}
+                              title="Renommer l’assurance"
+                              className="p-1.5 rounded text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
+                            >
+                              <Edit2 className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteCompany(company.id, company.name)}
+                              title="Supprimer l’assurance"
+                              className="p-1.5 rounded text-red-600 dark:text-red-400 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </>
+                      )}
+                    </div>
+
+                    {/* Inline add Groupe form for this Assurance */}
+                    <form
+                      onSubmit={(e) => handleAddGroupToCompany(e, company.id)}
+                      className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2"
+                    >
+                      <input
+                        type="text"
+                        required
+                        value={newGroupByCompany[company.id] || ''}
+                        onChange={(e) =>
+                          setNewGroupByCompany((prev) => ({ ...prev, [company.id]: e.target.value }))
+                        }
+                        placeholder={`Ajouter un groupe dans ${company.name}...`}
+                        className="flex-1 px-3 py-1.5 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-xs font-medium text-zinc-950 dark:text-zinc-50"
+                      />
+                      <button
+                        type="submit"
+                        disabled={creatingGroupForCompanyId === company.id}
+                        className="inline-flex items-center justify-center gap-1 px-3 py-1.5 rounded-md text-xs font-semibold text-white bg-brand disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Ajouter groupe</span>
+                      </button>
+                    </form>
+
+                    {company.subCompanies.length > 0 && (
+                      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
+                        {company.subCompanies.map((sc) => (
+                          <div
+                            key={sc.id}
+                            className="p-2.5 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 flex items-center justify-between gap-2"
+                          >
+                            {editingGroupId === sc.id ? (
+                              <div className="flex-1 flex items-center gap-1">
+                                <input
+                                  type="text"
+                                  value={editingGroupName}
+                                  onChange={(e) => setEditingGroupName(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      handleRenameGroup(sc.id);
+                                    }
+                                  }}
+                                  className="flex-1 min-w-0 px-2 py-1 rounded border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-xs text-zinc-950 dark:text-zinc-50"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => handleRenameGroup(sc.id)}
+                                  className="px-2 py-1 rounded bg-brand text-white text-xs font-semibold cursor-pointer"
+                                >
+                                  OK
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingGroupId(null)}
+                                  className="px-1.5 py-1 text-xs font-semibold text-zinc-700 dark:text-zinc-300 cursor-pointer"
+                                >
+                                  ×
+                                </button>
+                              </div>
+                            ) : (
+                              <>
+                                <div className="min-w-0">
+                                  <p className="text-xs font-bold text-zinc-950 dark:text-zinc-50 truncate">
+                                    {sc.name}
+                                  </p>
+                                  <p className="text-[11px] font-mono-tabular font-medium text-zinc-600 dark:text-zinc-400">
+                                    {sc.documentCount} document{sc.documentCount > 1 ? 's' : ''}
+                                  </p>
+                                </div>
+                                <div className="flex items-center gap-0.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingGroupId(sc.id);
+                                      setEditingGroupName(sc.name);
+                                    }}
+                                    title="Renommer le groupe"
+                                    className="p-1 rounded text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
+                                  >
+                                    <Edit2 className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteGroup(sc.id, sc.name)}
+                                    title="Supprimer le groupe"
+                                    className="p-1 rounded text-red-600 dark:text-red-400 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              </>
+                            )}
+                          </div>
+                        ))}
+                      </div>
                     )}
                   </div>
                 ))}
@@ -1267,6 +1736,40 @@ export function AdminBrandView({
           </form>
         </section>
       </div>
+      {/* Confirm delete site modal */}
+      {confirmDeleteSite && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-zinc-950/65"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-md rounded-lg bg-white dark:bg-[#161920] border border-zinc-300 dark:border-zinc-700 p-6 space-y-4 shadow-xl">
+            <h3 className="font-display text-base font-bold text-zinc-950 dark:text-zinc-50">
+              Supprimer « {confirmDeleteSite.name} » ?
+            </h3>
+            <p className="text-sm font-medium text-zinc-700 dark:text-zinc-300">
+              Tous les classeurs et documents associés à ce site seront définitivement supprimés.
+            </p>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteSite(null)}
+                className="px-4 py-2 rounded-md text-sm font-semibold border border-zinc-400 dark:border-zinc-600 text-zinc-900 dark:text-zinc-100 cursor-pointer"
+              >
+                Annuler
+              </button>
+              <button
+                type="button"
+                onClick={handleDeleteSite}
+                className="px-4 py-2 rounded-md text-sm font-semibold text-white bg-red-600 hover:bg-red-700 cursor-pointer"
+              >
+                Supprimer définitivement
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Confirm delete classeur modal */}
       {confirmDeleteClassification && (
         <div

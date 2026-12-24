@@ -22,7 +22,6 @@ interface SearchViewProps {
   onGlobalQueryChange: (q: string) => void;
   onPreviewDocument: (doc: DocumentRecord) => void;
   onOpenSubCompany: (subCompanyId: string) => void;
-  onOpenMonth: (monthId: string) => void;
   onToast: (type: 'success' | 'error' | 'info', message: string) => void;
 }
 
@@ -34,7 +33,6 @@ export function SearchView({
   onGlobalQueryChange,
   onPreviewDocument,
   onOpenSubCompany,
-  onOpenMonth,
   onToast,
 }: SearchViewProps) {
   const [filters, setFilters] = useState<Omit<SearchFilters, 'q' | 'page' | 'pageSize' | 'sortBy' | 'sortDir'>>({
@@ -105,13 +103,29 @@ export function SearchView({
     return false;
   }, [filters.yearId, filters.classificationId, tree, classificationOptions]);
 
-  const subCompanies = useMemo(() => {
+  const companies = useMemo(() => {
     if (selectedIsCentre) return [];
+    const targetYears = filters.yearId ? years.filter((y) => y.id === filters.yearId) : years;
+    const assuranceMonths = targetYears
+      .filter((y) => y.classificationType !== 'centre')
+      .flatMap((y) => y.months);
+    const targetMonths = filters.monthId
+      ? assuranceMonths.filter((m) => m.id === filters.monthId)
+      : assuranceMonths;
+    return targetMonths.flatMap((m) => m.companies);
+  }, [years, filters.yearId, filters.monthId, selectedIsCentre]);
+
+  const subCompanies = useMemo(() => {
+    if (!selectedIsCentre && filters.companyId) {
+      return companies
+        .filter((c) => c.id === filters.companyId)
+        .flatMap((c) => c.subCompanies);
+    }
     const targetMonths = filters.monthId
       ? months.filter((m) => m.id === filters.monthId)
       : months;
     return targetMonths.flatMap((m) => m.companies.flatMap((c) => c.subCompanies));
-  }, [months, filters.monthId, selectedIsCentre]);
+  }, [months, companies, filters.monthId, filters.companyId, selectedIsCentre]);
 
   useEffect(() => {
     let active = true;
@@ -181,7 +195,7 @@ export function SearchView({
             type="search"
             value={globalQuery}
             onChange={(e) => onGlobalQueryChange(e.target.value)}
-            placeholder="Rechercher un nom de fichier, un mot dans les notes, un tag, un groupe..."
+            placeholder="Rechercher un nom de fichier, un mot dans les notes, un tag, une assurance, un groupe ou un centre..."
             className="w-full pl-10 pr-4 py-2.5 rounded-md border border-zinc-400 dark:border-zinc-600 bg-zinc-50 dark:bg-zinc-950 text-sm font-medium text-zinc-950 dark:text-zinc-50 placeholder:text-zinc-500"
           />
         </div>
@@ -260,14 +274,38 @@ export function SearchView({
           </div>
 
           <div className="space-y-1">
-            <label className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">Groupe</label>
+            <label className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">Assurance</label>
             <select
-              value={selectedIsCentre ? '' : filters.subCompanyId}
+              value={selectedIsCentre ? '' : filters.companyId}
               disabled={selectedIsCentre}
-              onChange={(e) => setFilters((f) => ({ ...f, subCompanyId: e.target.value }))}
+              onChange={(e) =>
+                setFilters((f) => ({
+                  ...f,
+                  companyId: e.target.value,
+                  subCompanyId: '',
+                }))
+              }
               className="w-full px-3 py-2 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-[13px] font-medium text-zinc-950 dark:text-zinc-100 disabled:opacity-50 disabled:cursor-not-allowed"
             >
-              <option value="">{selectedIsCentre ? 'Non applicable' : 'Tous les groupes'}</option>
+              <option value="">{selectedIsCentre ? 'Non applicable' : 'Toutes les assurances'}</option>
+              {companies.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="space-y-1">
+            <label className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+              {selectedIsCentre ? 'Centre' : 'Groupe / Centre'}
+            </label>
+            <select
+              value={filters.subCompanyId}
+              onChange={(e) => setFilters((f) => ({ ...f, subCompanyId: e.target.value }))}
+              className="w-full px-3 py-2 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-[13px] font-medium text-zinc-950 dark:text-zinc-100"
+            >
+              <option value="">{selectedIsCentre ? 'Tous les centres' : 'Tous les groupes / centres'}</option>
               {subCompanies.map((sc) => (
                 <option key={sc.id} value={sc.id}>
                   {sc.name}
@@ -401,13 +439,7 @@ export function SearchView({
                           </button>
                           <button
                             type="button"
-                            onClick={() => {
-                              if (doc.classificationType === 'centre') {
-                                onOpenMonth(doc.monthId);
-                              } else {
-                                onOpenSubCompany(doc.subCompanyId);
-                              }
-                            }}
+                            onClick={() => onOpenSubCompany(doc.subCompanyId)}
                             title="Ouvrir le dossier"
                             className="p-1.5 rounded text-zinc-700 dark:text-zinc-200 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 cursor-pointer"
                           >

@@ -7,6 +7,7 @@ import type {
   DocumentRecord,
   DocumentTypeItem,
   GedClassification,
+  GedSite,
   PaginationMeta,
   SearchFilters,
   ShareLinkRecord,
@@ -89,21 +90,36 @@ export const api = {
 
   getDashboard: () => apiRequest<DashboardStats>('/api/dashboard'),
 
-  getTree: () => apiRequest<{ tree: YearNode[]; classifications: GedClassification[] }>('/api/tree'),
+  getTree: () =>
+    apiRequest<{ tree: YearNode[]; classifications: GedClassification[]; sites: GedSite[] }>('/api/tree'),
+
+  // Sites CRUD
+  getSites: () => apiRequest<{ sites: GedSite[] }>('/api/sites'),
+  createSite: (name: string) =>
+    apiRequest<{ site: GedSite }>('/api/sites', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    }),
+  renameSite: (id: string, name: string) =>
+    apiRequest<{ id: string; name: string }>(`/api/sites/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name }),
+    }),
+  deleteSite: (id: string) => apiRequest<{ ok: boolean }>(`/api/sites/${id}`, { method: 'DELETE' }),
 
   // Classeurs CRUD
-  createClassification: (name: string, type: ClassificationType = 'assurance') =>
+  createClassification: (name: string, type: ClassificationType = 'assurance', siteId?: string) =>
     apiRequest<{ classification: GedClassification }>('/api/classifications', {
       method: 'POST',
-      body: JSON.stringify({ name, type }),
+      body: JSON.stringify({ name, type, ...(siteId ? { siteId } : {}) }),
     }),
-  updateClassification: (id: string, payload: { name?: string; type?: ClassificationType }) =>
-    apiRequest<{ id: string; name: string; type: ClassificationType }>(`/api/classifications/${id}`, {
+  updateClassification: (id: string, payload: { name?: string; type?: ClassificationType; siteId?: string }) =>
+    apiRequest<{ id: string; name: string; type: ClassificationType; siteId: string }>(`/api/classifications/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
   renameClassification: (id: string, name: string) =>
-    apiRequest<{ id: string; name: string; type: ClassificationType }>(`/api/classifications/${id}`, {
+    apiRequest<{ id: string; name: string; type: ClassificationType; siteId: string }>(`/api/classifications/${id}`, {
       method: 'PATCH',
       body: JSON.stringify({ name }),
     }),
@@ -296,6 +312,8 @@ export const api = {
     isActive: boolean;
     permissions: UserPermissions;
     scopeMode: 'all' | 'restricted';
+    allowedSiteIds: string[];
+    allowedClassificationIds: string[];
     allowedCompanyIds: string[];
     allowedSubCompanyIds: string[];
   }) => apiRequest<{ user: UserProfile }>('/api/admin/users', { method: 'POST', body: JSON.stringify(payload) }),
@@ -311,6 +329,8 @@ export const api = {
       isActive: boolean;
       permissions: UserPermissions;
       scopeMode: 'all' | 'restricted';
+      allowedSiteIds: string[];
+      allowedClassificationIds: string[];
       allowedCompanyIds: string[];
       allowedSubCompanyIds: string[];
     }>

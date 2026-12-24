@@ -91,23 +91,48 @@ export const ALL_PERMISSIONS: UserPermissions = {
   print: true,
   moveCopy: true,
   trashManage: true,
+  manageSites: true,
+  manageClassifications: true,
+  managePeriods: true,
+  manageEntities: true,
   manageStructure: true,
 };
+
+export function normalizeUserPermissions(raw: unknown): UserPermissions {
+  const parsed = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const legacyStructure = Boolean(parsed.manageStructure);
+  const hasGranularStructure =
+    parsed.manageSites !== undefined ||
+    parsed.manageClassifications !== undefined ||
+    parsed.managePeriods !== undefined ||
+    parsed.manageEntities !== undefined;
+
+  const manageSites = hasGranularStructure ? Boolean(parsed.manageSites) : legacyStructure;
+  const manageClassifications = hasGranularStructure ? Boolean(parsed.manageClassifications) : legacyStructure;
+  const managePeriods = hasGranularStructure ? Boolean(parsed.managePeriods) : legacyStructure;
+  const manageEntities = hasGranularStructure ? Boolean(parsed.manageEntities) : legacyStructure;
+
+  return {
+    read: Boolean(parsed.read),
+    uploadScan: Boolean(parsed.uploadScan),
+    download: Boolean(parsed.download),
+    share: Boolean(parsed.share),
+    print: Boolean(parsed.print),
+    moveCopy: Boolean(parsed.moveCopy),
+    trashManage: Boolean(parsed.trashManage),
+    manageSites,
+    manageClassifications,
+    managePeriods,
+    manageEntities,
+    manageStructure: manageSites || manageClassifications || managePeriods || manageEntities,
+  };
+}
 
 export function parseUserRow(row: any): UserProfile {
   let permissions: UserPermissions = { ...ALL_PERMISSIONS };
   try {
     const parsed = JSON.parse(row.permissions_json);
-    permissions = {
-      read: Boolean(parsed.read),
-      uploadScan: Boolean(parsed.uploadScan),
-      download: Boolean(parsed.download),
-      share: Boolean(parsed.share),
-      print: Boolean(parsed.print),
-      moveCopy: Boolean(parsed.moveCopy),
-      trashManage: Boolean(parsed.trashManage),
-      manageStructure: Boolean(parsed.manageStructure),
-    };
+    permissions = normalizeUserPermissions(parsed);
   } catch {
     // fallback
   }
@@ -124,6 +149,8 @@ export function parseUserRow(row: any): UserProfile {
     isActive: Boolean(row.is_active),
     permissions,
     scopeMode: isAdmin ? 'all' : row.scope_mode === 'restricted' ? 'restricted' : 'all',
+    allowedSiteIds: safeJsonArray(row.allowed_site_ids_json),
+    allowedClassificationIds: safeJsonArray(row.allowed_classification_ids_json),
     allowedCompanyIds: safeJsonArray(row.allowed_company_ids_json),
     allowedSubCompanyIds: safeJsonArray(row.allowed_sub_company_ids_json),
     createdAt: row.created_at,
@@ -271,6 +298,7 @@ export function getSubCompanyFolderSegments(subCompanyId: string): string[] | nu
         gc.classification_type as classification_type,
         y.label as year_label,
         m.label as month_label,
+        c.name as company_name,
         sc.name as sub_company_name
        FROM sub_companies sc
        JOIN companies c ON c.id = sc.company_id
@@ -285,6 +313,7 @@ export function getSubCompanyFolderSegments(subCompanyId: string): string[] | nu
         classification_type: string;
         year_label: string;
         month_label: string;
+        company_name: string;
         sub_company_name: string;
       }
     | undefined;
@@ -295,9 +324,13 @@ export function getSubCompanyFolderSegments(subCompanyId: string): string[] | nu
     sanitizeFsSegment(row.month_label, 'Mois'),
   ];
   if (row.classification_type === 'centre') {
-    return baseSegments;
+    return [...baseSegments, sanitizeFsSegment(row.sub_company_name, 'Centre')];
   }
-  return [...baseSegments, sanitizeFsSegment(row.sub_company_name, 'Groupe')];
+  return [
+    ...baseSegments,
+    sanitizeFsSegment(row.company_name === INTERNAL_COMPANY_NAME ? 'Assurance générale' : row.company_name, 'Assurance'),
+    sanitizeFsSegment(row.sub_company_name, 'Groupe'),
+  ];
 }
 
 export function ensureUploadSubdir(segments: string[]): string | null {
@@ -495,13 +528,23 @@ export function syncUploadDirectoryTree(): void {
     registerDir(segs);
   }
 
-  const companies = db.prepare('SELECT id, month_id FROM companies').all() as Array<{
+  const companies = db.prepare('SELECT id, month_id, name FROM companies').all() as Array<{
     id: string;
     month_id: string;
+    name: string;
   }>;
   const compMonthMap = new Map<string, string>();
+  const compSegMap = new Map<string, string[]>();
   for (const c of companies) {
     compMonthMap.set(c.id, c.month_id);
+    const mSegs = monthSegMap.get(c.month_id);
+    if (!mSegs) continue;
+    const clsType = monthClsTypeMap.get(c.month_id) || 'assurance';
+    if (clsType === 'assurance' && c.name !== INTERNAL_COMPANY_NAME) {
+      const segs = [...mSegs, sanitizeFsSegment(c.name, 'Assurance')];
+      compSegMap.set(c.id, segs);
+      registerDir(segs);
+    }
   }
 
   const subCompanies = db.prepare('SELECT id, company_id, name FROM sub_companies').all() as Array<{
@@ -511,17 +554,19 @@ export function syncUploadDirectoryTree(): void {
   }>;
   const subSegMap = new Map<string, string[]>();
   for (const sc of subCompanies) {
+    if (sc.name === CENTRE_LEAF_GROUP_NAME) continue;
     const monthId = compMonthMap.get(sc.company_id);
     if (!monthId) continue;
     const mSegs = monthSegMap.get(monthId);
     if (!mSegs) continue;
     const clsType = monthClsTypeMap.get(monthId) || 'assurance';
     if (clsType === 'centre') {
-      subSegMap.set(sc.id, mSegs);
-      registerDir(mSegs);
+      const segs = [...mSegs, sanitizeFsSegment(sc.name, 'Centre')];
+      subSegMap.set(sc.id, segs);
+      registerDir(segs);
     } else {
-      if (sc.name === CENTRE_LEAF_GROUP_NAME) continue;
-      const segs = [...mSegs, sanitizeFsSegment(sc.name, 'Groupe')];
+      const cSegs = compSegMap.get(sc.company_id) || [...mSegs, sanitizeFsSegment('Assurance générale', 'Assurance')];
+      const segs = [...cSegs, sanitizeFsSegment(sc.name, 'Groupe')];
       subSegMap.set(sc.id, segs);
       registerDir(segs);
     }
@@ -598,8 +643,16 @@ export function syncUploadDirectoryTree(): void {
   pruneEmptyUploadDirs(UPLOADS_DIR, expectedAbsDirs);
 }
 
-export function purgeExpiredTrashDocuments(): number {
-  const cutoffIso = new Date(Date.now() - TRASH_RETENTION_DAYS * 86_400_000).toISOString();
+let lastTrashPurgeCheckAt = 0;
+const TRASH_PURGE_COOLDOWN_MS = 5 * 60 * 1000;
+
+export function purgeExpiredTrashDocuments(force = false): number {
+  const nowMs = Date.now();
+  if (!force && nowMs - lastTrashPurgeCheckAt < TRASH_PURGE_COOLDOWN_MS) {
+    return 0;
+  }
+  lastTrashPurgeCheckAt = nowMs;
+  const cutoffIso = new Date(nowMs - TRASH_RETENTION_DAYS * 86_400_000).toISOString();
   const expiredRows = db
     .prepare('SELECT id, title, stored_filename FROM documents WHERE deleted_at IS NOT NULL AND deleted_at <= ?')
     .all(cutoffIso) as Array<{ id: string; title: string; stored_filename: string }>;
@@ -702,6 +755,7 @@ export function resetAllApplicationData(
     db.prepare('DELETE FROM months').run();
     db.prepare('DELETE FROM years').run();
     db.prepare('DELETE FROM ged_classifications').run();
+    db.prepare('DELETE FROM ged_sites').run();
     db.prepare('DELETE FROM audit_logs').run();
 
     if (keepSessionToken) {
@@ -734,9 +788,16 @@ export function resetAllApplicationData(
       `© ${currentYear} Arch — Gestion Électronique de Documents. Tous droits réservés.`
     );
 
+    db.prepare('INSERT INTO ged_sites (id, name, sort_order, created_at) VALUES (?, ?, ?, ?)').run(
+      'site_default',
+      'Site principal',
+      0,
+      nowIso
+    );
+
     db.prepare(
-      'INSERT INTO ged_classifications (id, name, classification_type, sort_order, created_at) VALUES (?, ?, ?, ?, ?)'
-    ).run('cls_default', 'Classeur principal', 'assurance', 0, nowIso);
+      'INSERT INTO ged_classifications (id, site_id, name, classification_type, sort_order, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+    ).run('cls_default', 'site_default', 'Classeur principal', 'assurance', 0, nowIso);
 
     db.prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('demo_seeded', '1')").run();
   });
@@ -769,6 +830,8 @@ export function initDatabase(): void {
       is_active INTEGER NOT NULL DEFAULT 1,
       permissions_json TEXT NOT NULL,
       scope_mode TEXT NOT NULL DEFAULT 'all',
+      allowed_site_ids_json TEXT NOT NULL DEFAULT '[]',
+      allowed_classification_ids_json TEXT NOT NULL DEFAULT '[]',
       allowed_company_ids_json TEXT NOT NULL DEFAULT '[]',
       allowed_sub_company_ids_json TEXT NOT NULL DEFAULT '[]',
       created_at TEXT NOT NULL
@@ -801,8 +864,16 @@ export function initDatabase(): void {
       sort_order INTEGER NOT NULL DEFAULT 0
     );
 
+    CREATE TABLE IF NOT EXISTS ged_sites (
+      id TEXT PRIMARY KEY,
+      name TEXT UNIQUE NOT NULL,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS ged_classifications (
       id TEXT PRIMARY KEY,
+      site_id TEXT NOT NULL DEFAULT 'site_default' REFERENCES ged_sites(id) ON DELETE CASCADE,
       name TEXT UNIQUE NOT NULL,
       classification_type TEXT NOT NULL DEFAULT 'assurance',
       sort_order INTEGER NOT NULL DEFAULT 0,
@@ -898,25 +969,124 @@ export function initDatabase(): void {
     CREATE INDEX IF NOT EXISTS idx_sub_companies_company ON sub_companies(company_id);
     CREATE INDEX IF NOT EXISTS idx_documents_sub_company ON documents(sub_company_id);
     CREATE INDEX IF NOT EXISTS idx_documents_deleted ON documents(deleted_at);
+    CREATE INDEX IF NOT EXISTS idx_documents_type ON documents(document_type_id);
+    CREATE INDEX IF NOT EXISTS idx_documents_deleted_created ON documents(deleted_at, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_documents_sub_deleted ON documents(sub_company_id, deleted_at);
+    CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+    CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+    CREATE INDEX IF NOT EXISTS idx_share_links_doc ON share_links(document_id);
     CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_audit_logs_user ON audit_logs(user_id);
     CREATE INDEX IF NOT EXISTS idx_audit_logs_category ON audit_logs(category);
   `);
 
-  // Safely migrate ged_classifications to add classification_type ('assurance' | 'centre')
+  // Safely migrate users table for hierarchical Site & Classeur scope columns
+  const userCols = db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>;
+  if (!userCols.some((c) => c.name === 'allowed_site_ids_json')) {
+    db.exec("ALTER TABLE users ADD COLUMN allowed_site_ids_json TEXT NOT NULL DEFAULT '[]'");
+  }
+  if (!userCols.some((c) => c.name === 'allowed_classification_ids_json')) {
+    db.exec("ALTER TABLE users ADD COLUMN allowed_classification_ids_json TEXT NOT NULL DEFAULT '[]'");
+  }
+
+  // Seed default site if none exist yet
+  const siteCount = (db.prepare('SELECT COUNT(*) as c FROM ged_sites').get() as any).c;
+  if (siteCount === 0) {
+    db.prepare('INSERT INTO ged_sites (id, name, sort_order, created_at) VALUES (?, ?, ?, ?)').run(
+      'site_default',
+      'Site principal',
+      0,
+      new Date().toISOString()
+    );
+  }
+  const firstSiteRow = db
+    .prepare('SELECT id FROM ged_sites ORDER BY sort_order ASC, created_at ASC LIMIT 1')
+    .get() as { id: string } | undefined;
+  const fallbackSiteId = firstSiteRow?.id || 'site_default';
+
+  // Safely migrate ged_classifications to add classification_type and site_id
   const clsCols = db.prepare('PRAGMA table_info(ged_classifications)').all() as Array<{ name: string }>;
   if (!clsCols.some((c) => c.name === 'classification_type')) {
     db.exec("ALTER TABLE ged_classifications ADD COLUMN classification_type TEXT NOT NULL DEFAULT 'assurance'");
   }
+  if (!clsCols.some((c) => c.name === 'site_id')) {
+    db.exec("ALTER TABLE ged_classifications ADD COLUMN site_id TEXT NOT NULL DEFAULT 'site_default'");
+  }
+  db.prepare(
+    `UPDATE ged_classifications
+     SET site_id = ?
+     WHERE site_id IS NULL OR trim(site_id) = '' OR site_id NOT IN (SELECT id FROM ged_sites)`
+  ).run(fallbackSiteId);
+  db.exec('CREATE INDEX IF NOT EXISTS idx_classifications_site ON ged_classifications(site_id);');
 
   // Seed default classeur if none exist yet, and migrate legacy default name
   const classificationCount = (db.prepare('SELECT COUNT(*) as c FROM ged_classifications').get() as any).c;
   if (classificationCount === 0) {
     db.prepare(
-      'INSERT INTO ged_classifications (id, name, classification_type, sort_order, created_at) VALUES (?, ?, ?, ?, ?)'
-    ).run('cls_default', 'Classeur principal', 'assurance', 0, new Date().toISOString());
+      'INSERT INTO ged_classifications (id, site_id, name, classification_type, sort_order, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+    ).run('cls_default', fallbackSiteId, 'Classeur principal', 'assurance', 0, new Date().toISOString());
   } else {
     db.prepare("UPDATE ged_classifications SET name = 'Classeur principal' WHERE id = 'cls_default' AND name = 'Classement GED'").run();
+  }
+
+  // Migrate any legacy __centre_docs__ placeholders into named Centres (or delete if empty)
+  const legacyCentreLeaves = db
+    .prepare(
+      `SELECT sc.id, c.month_id FROM sub_companies sc
+       JOIN companies c ON c.id = sc.company_id
+       WHERE sc.name = ?`
+    )
+    .all(CENTRE_LEAF_GROUP_NAME) as Array<{ id: string; month_id: string }>;
+  for (const leaf of legacyCentreLeaves) {
+    const docCount = (db.prepare('SELECT COUNT(*) as c FROM documents WHERE sub_company_id = ?').get(leaf.id) as any)?.c ?? 0;
+    if (docCount === 0) {
+      db.prepare('DELETE FROM sub_companies WHERE id = ?').run(leaf.id);
+    } else {
+      let candidate = 'Centre principal';
+      let counter = 2;
+      while (
+        db
+          .prepare(
+            `SELECT sc.id FROM sub_companies sc
+             JOIN companies c ON c.id = sc.company_id
+             WHERE c.month_id = ? AND lower(sc.name) = lower(?) AND sc.id != ?`
+          )
+          .get(leaf.month_id, candidate, leaf.id)
+      ) {
+        candidate = `Centre principal (${counter})`;
+        counter++;
+      }
+      db.prepare('UPDATE sub_companies SET name = ? WHERE id = ?').run(candidate, leaf.id);
+    }
+  }
+
+  // Ensure no internal __default_company__ container remains visible inside 'assurance' classeurs
+  const legacyAssuranceContainers = db
+    .prepare(
+      `SELECT c.id, c.month_id FROM companies c
+       JOIN months m ON m.id = c.month_id
+       JOIN years y ON y.id = m.year_id
+       JOIN ged_classifications gc ON gc.id = y.classification_id
+       WHERE gc.classification_type = 'assurance' AND c.name = ?`
+    )
+    .all(INTERNAL_COMPANY_NAME) as Array<{ id: string; month_id: string }>;
+  for (const co of legacyAssuranceContainers) {
+    const subCount = (db.prepare('SELECT COUNT(*) as c FROM sub_companies WHERE company_id = ?').get(co.id) as any)?.c ?? 0;
+    if (subCount === 0) {
+      db.prepare('DELETE FROM companies WHERE id = ?').run(co.id);
+    } else {
+      let candidate = 'Assurance générale';
+      let counter = 2;
+      while (
+        db
+          .prepare('SELECT id FROM companies WHERE month_id = ? AND lower(name) = lower(?) AND id != ?')
+          .get(co.month_id, candidate, co.id)
+      ) {
+        candidate = `Assurance générale (${counter})`;
+        counter++;
+      }
+      db.prepare('UPDATE companies SET name = ? WHERE id = ?').run(candidate, co.id);
+    }
   }
 
   // Safely migrate legacy `years` table (which had UNIQUE(label) without classification_id)
@@ -1089,7 +1259,7 @@ export function initDatabase(): void {
   ensureDemoFilesExist();
 
   // Automatically purge trash documents older than 30 days on boot
-  purgeExpiredTrashDocuments();
+  purgeExpiredTrashDocuments(true);
 }
 
 const DEMO_FILE_BUILDERS: Record<string, () => Buffer> = {
