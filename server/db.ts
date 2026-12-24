@@ -52,7 +52,7 @@ export const FRENCH_MONTHS_SERVER: ReadonlyArray<{ number: number; label: string
   { number: 11, label: 'Novembre' },
   { number: 12, label: 'Décembre' },
 ];
-const DB_PATH = path.resolve(DATA_DIR, 'archdoc.db');
+const DB_PATH = path.resolve(DATA_DIR, 'arch.db');
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
@@ -922,15 +922,6 @@ export function initDatabase(): void {
     db.prepare(
       "UPDATE brand_settings SET welcome_message = REPLACE(welcome_message, 'multi-filiales', 'multi-classeurs') WHERE welcome_message LIKE '%multi-filiales%'"
     ).run();
-    const rebrandMigrated = db
-      .prepare("SELECT value FROM app_meta WHERE key = 'arch_rebrand_v1'")
-      .get() as { value: string } | undefined;
-    if (!rebrandMigrated) {
-      db.prepare(
-        "UPDATE brand_settings SET app_name = REPLACE(app_name, 'ArchDoc', 'Arch'), footer_legal_text = REPLACE(footer_legal_text, 'ArchDoc', 'Arch') WHERE id = 1"
-      ).run();
-      db.prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('arch_rebrand_v1', '1')").run();
-    }
   }
 
   // Seed mandatory default document types

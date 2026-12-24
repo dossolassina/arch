@@ -25,7 +25,7 @@ L'application est immédiatement accessible sur le port **`80`** de votre serveu
 ## 3. Sécurité et Persistance Totale des Données (100% Anti-Perte)
 
 Le fichier `docker-compose.yml` utilise un montage de type *bind mount* (`./data:/app/data`). 
-Cela signifie que tous vos documents, l'arborescence physique (`data/uploads/...`), la base de données SQLite (`archdoc.db`) et les logos sont directement écrits dans le dossier `./data` de votre hôte Proxmox (par exemple `/opt/arch/data`).
+Cela signifie que tous vos documents, l'arborescence physique (`data/uploads/...`), la base de données SQLite (`arch.db`) et les logos sont directement écrits dans le dossier `./data` de votre hôte Proxmox (par exemple `/opt/arch/data`).
 
 - **Protection :** Vos données sont 100% à l'abri. Vous pouvez effectuer des `docker compose down`, des `docker compose pull` ou des mises à jour majeures de l'application sans jamais risquer de perdre vos fichiers ou vos archives.
 - **Stockage personnalisé :** Si vous souhaitez stocker les données sur un autre disque Proxmox (ex: ZFS ou NFS), il vous suffit de modifier le chemin dans `docker-compose.yml` :
