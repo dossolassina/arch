@@ -1,0 +1,6 @@
+{
+  "name": "ArchDoc",
+  "description": "Plateforme de gestion électronique de documents moderne, responsive et en marque blanche avec arborescence stricte, numérisation caméra et gestion des droits.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

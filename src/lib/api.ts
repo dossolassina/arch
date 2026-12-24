@@ -1,0 +1,389 @@
+import type {
+  AuditCategory,
+  AuditLogRecord,
+  BrandSettings,
+  DashboardStats,
+  DocumentRecord,
+  DocumentTypeItem,
+  GedClassification,
+  PaginationMeta,
+  SearchFilters,
+  ShareLinkRecord,
+  UserPermissions,
+  UserProfile,
+  YearNode,
+} from '../types/ged.ts';
+
+let memoryToken: string | null = null;
+
+export function setAuthToken(token: string | null): void {
+  memoryToken = token;
+}
+
+export function getAuthToken(): string | null {
+  return memoryToken;
+}
+
+async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const headers = new Headers(options.headers || {});
+  if (memoryToken) {
+    headers.set('Authorization', `Bearer ${memoryToken}`);
+  }
+  if (!(options.body instanceof FormData) && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+
+  const response = await fetch(path, { ...options, headers });
+  if (!response.ok) {
+    let message = `Erreur serveur (${response.status})`;
+    try {
+      const data = await response.json();
+      if (data?.error) message = data.error;
+    } catch {
+      // ignore non-JSON errors
+    }
+    throw new Error(message);
+  }
+  return response.json() as Promise<T>;
+}
+
+export async function fetchAuthenticatedBlob(
+  url: string
+): Promise<{ blob: Blob; contentType: string; filename: string | null }> {
+  const headers = new Headers();
+  if (memoryToken) {
+    headers.set('Authorization', `Bearer ${memoryToken}`);
+  }
+  const response = await fetch(url, { headers });
+  if (!response.ok) {
+    let message = 'Impossible de charger le fichier.';
+    try {
+      const data = await response.json();
+      if (data?.error) message = data.error;
+    } catch {
+      // ignore
+    }
+    throw new Error(message);
+  }
+  const disposition = response.headers.get('Content-Disposition') || '';
+  const filenameMatch = disposition.match(/filename="([^"]+)"/i);
+  const filename = filenameMatch?.[1] || null;
+  const blob = await response.blob();
+  return { blob, contentType: response.headers.get('Content-Type') || blob.type, filename };
+}
+
+export const api = {
+  getPublicBrand: () => apiRequest<{ brand: BrandSettings; documentTypes: DocumentTypeItem[] }>('/api/brand/public'),
+
+  login: (username: string, password: string) =>
+    apiRequest<{ token: string; user: UserProfile; brand: BrandSettings; documentTypes: DocumentTypeItem[] }>(
+      '/api/auth/login',
+      { method: 'POST', body: JSON.stringify({ username, password }) }
+    ),
+
+  logout: () => apiRequest<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+
+  me: () =>
+    apiRequest<{ user: UserProfile; brand: BrandSettings; documentTypes: DocumentTypeItem[] }>('/api/auth/me'),
+
+  getDashboard: () => apiRequest<DashboardStats>('/api/dashboard'),
+
+  getTree: () => apiRequest<{ tree: YearNode[]; classifications: GedClassification[] }>('/api/tree'),
+
+  // Classeurs CRUD
+  createClassification: (name: string) =>
+    apiRequest<{ classification: GedClassification }>('/api/classifications', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    }),
+  renameClassification: (id: string, name: string) =>
+    apiRequest<{ id: string; name: string }>(`/api/classifications/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name }),
+    }),
+  deleteClassification: (id: string) =>
+    apiRequest<{ ok: boolean }>(`/api/classifications/${id}`, { method: 'DELETE' }),
+
+  // Structure CRUD
+  createYear: (label: string, classificationId?: string) =>
+    apiRequest<{
+      id: string;
+      classificationId: string;
+      label: string;
+      months: Array<{ id: string; yearId: string; monthNumber: number; label: string }>;
+    }>('/api/structure/years', {
+      method: 'POST',
+      body: JSON.stringify({ label, classificationId }),
+    }),
+  renameYear: (id: string, label: string) =>
+    apiRequest<{ id: string; label: string }>(`/api/structure/years/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ label }),
+    }),
+  deleteYear: (id: string) => apiRequest<{ ok: boolean }>(`/api/structure/years/${id}`, { method: 'DELETE' }),
+
+  createMonth: (yearId: string, monthNumber: number, label: string) =>
+    apiRequest<{ id: string; yearId: string; monthNumber: number; label: string }>('/api/structure/months', {
+      method: 'POST',
+      body: JSON.stringify({ yearId, monthNumber, label }),
+    }),
+  renameMonth: (id: string, label: string) =>
+    apiRequest<{ id: string; label: string }>(`/api/structure/months/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ label }),
+    }),
+  deleteMonth: (id: string) => apiRequest<{ ok: boolean }>(`/api/structure/months/${id}`, { method: 'DELETE' }),
+
+  createCompany: (monthId: string, name: string) =>
+    apiRequest<{ id: string; monthId: string; name: string }>('/api/structure/companies', {
+      method: 'POST',
+      body: JSON.stringify({ monthId, name }),
+    }),
+  renameCompany: (id: string, name: string) =>
+    apiRequest<{ id: string; name: string }>(`/api/structure/companies/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name }),
+    }),
+  deleteCompany: (id: string) => apiRequest<{ ok: boolean }>(`/api/structure/companies/${id}`, { method: 'DELETE' }),
+
+  createSubCompany: (companyId: string, name: string) =>
+    apiRequest<{ id: string; companyId: string; name: string }>('/api/structure/sub-companies', {
+      method: 'POST',
+      body: JSON.stringify({ companyId, name }),
+    }),
+  renameSubCompany: (id: string, name: string) =>
+    apiRequest<{ id: string; name: string }>(`/api/structure/sub-companies/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name }),
+    }),
+  deleteSubCompany: (id: string) =>
+    apiRequest<{ ok: boolean }>(`/api/structure/sub-companies/${id}`, { method: 'DELETE' }),
+
+  // Documents
+  getDocuments: (filters: Partial<SearchFilters>) => {
+    const params = new URLSearchParams();
+    Object.entries(filters).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== '') {
+        params.set(k, String(v));
+      }
+    });
+    const qs = params.toString();
+    return apiRequest<{ documents: DocumentRecord[]; pagination: PaginationMeta }>(
+      `/api/documents${qs ? `?${qs}` : ''}`
+    );
+  },
+
+  uploadDocuments: (payload: {
+    subCompanyId: string;
+    documentTypeId: string;
+    title?: string;
+    tags?: Array<{ name: string; color: string }> | string;
+    metadata?: Record<string, string>;
+    notes?: string;
+    files: File[];
+  }) => {
+    const form = new FormData();
+    form.append('subCompanyId', payload.subCompanyId);
+    form.append('documentTypeId', payload.documentTypeId);
+    if (payload.title) form.append('title', payload.title);
+    if (payload.tags) {
+      if (typeof payload.tags === 'string') {
+        const tagArr = payload.tags
+          .split(',')
+          .map((t) => t.trim())
+          .filter(Boolean)
+          .map((name) => ({ name, color: '#3B82F6' }));
+        form.append('tags', JSON.stringify(tagArr));
+      } else {
+        form.append('tags', JSON.stringify(payload.tags));
+      }
+    }
+    if (payload.metadata) form.append('metadata', JSON.stringify(payload.metadata));
+    if (payload.notes) form.append('notes', payload.notes);
+    for (const file of payload.files) {
+      form.append('files', file);
+    }
+    return apiRequest<{ documents: DocumentRecord[] }>('/api/documents/upload', {
+      method: 'POST',
+      body: form,
+    });
+  },
+
+  updateDocument: (
+    id: string,
+    payload: {
+      title?: string;
+      documentTypeId?: string;
+      notes?: string;
+      tags?: Array<{ name: string; color: string }>;
+      metadata?: Record<string, string>;
+    }
+  ) =>
+    apiRequest<{ document: DocumentRecord }>(`/api/documents/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  clipboardAction: (action: 'copy' | 'move', documentIds: string[], targetSubCompanyId: string) =>
+    apiRequest<{ ok: boolean; action: string; affected: number }>('/api/documents/clipboard', {
+      method: 'POST',
+      body: JSON.stringify({ action, documentIds, targetSubCompanyId }),
+    }),
+
+  trashDocuments: (documentIds: string[]) =>
+    apiRequest<{ ok: boolean; count: number; retentionDays: number }>('/api/documents/trash', {
+      method: 'POST',
+      body: JSON.stringify({ documentIds }),
+    }),
+
+  getTrash: (page = 1, pageSize = 25) =>
+    apiRequest<{ documents: DocumentRecord[]; pagination: PaginationMeta; retentionDays: number }>(
+      `/api/trash?page=${page}&pageSize=${pageSize}`
+    ),
+
+  restoreTrash: (documentIds: string[]) =>
+    apiRequest<{ ok: boolean; count: number }>('/api/trash/restore', {
+      method: 'POST',
+      body: JSON.stringify({ documentIds }),
+    }),
+
+  purgeTrash: (documentIds: string[]) =>
+    apiRequest<{ ok: boolean; count: number }>('/api/trash/purge', {
+      method: 'POST',
+      body: JSON.stringify({ documentIds }),
+    }),
+
+  // Share links
+  getDocumentShares: (documentId: string) =>
+    apiRequest<{ links: ShareLinkRecord[] }>(`/api/documents/${documentId}/shares`),
+
+  createShareLink: (documentId: string, expiresInHours: number | null) =>
+    apiRequest<{ link: ShareLinkRecord }>(`/api/documents/${documentId}/shares`, {
+      method: 'POST',
+      body: JSON.stringify({ expiresInHours }),
+    }),
+
+  revokeShareLink: (shareId: string) => apiRequest<{ ok: boolean }>(`/api/shares/${shareId}`, { method: 'DELETE' }),
+
+  getPublicShare: (token: string) =>
+    apiRequest<{
+      document: DocumentRecord;
+      expiresAt: string | null;
+      sharedBy: string;
+      brand: BrandSettings;
+    }>(`/api/share/public/${encodeURIComponent(token)}`),
+
+  // Admin: Users
+  getUsers: () => apiRequest<{ users: UserProfile[] }>('/api/admin/users'),
+
+  createUser: (payload: {
+    username: string;
+    fullName: string;
+    roleLabel: string;
+    password: string;
+    isAdmin: boolean;
+    isActive: boolean;
+    permissions: UserPermissions;
+    scopeMode: 'all' | 'restricted';
+    allowedCompanyIds: string[];
+    allowedSubCompanyIds: string[];
+  }) => apiRequest<{ user: UserProfile }>('/api/admin/users', { method: 'POST', body: JSON.stringify(payload) }),
+
+  updateUser: (
+    id: string,
+    payload: Partial<{
+      username: string;
+      fullName: string;
+      roleLabel: string;
+      password: string;
+      isAdmin: boolean;
+      isActive: boolean;
+      permissions: UserPermissions;
+      scopeMode: 'all' | 'restricted';
+      allowedCompanyIds: string[];
+      allowedSubCompanyIds: string[];
+    }>
+  ) =>
+    apiRequest<{ user: UserProfile }>(`/api/admin/users/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteUser: (id: string) => apiRequest<{ ok: boolean }>(`/api/admin/users/${id}`, { method: 'DELETE' }),
+
+  // Admin: White-label
+  updateBrand: (payload: Partial<BrandSettings>) =>
+    apiRequest<{ brand: BrandSettings }>('/api/admin/brand', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  uploadBrandAsset: (kind: 'logo' | 'favicon', file: File) => {
+    const form = new FormData();
+    form.append('kind', kind);
+    form.append('file', file);
+    return apiRequest<{ brand: BrandSettings }>('/api/admin/brand/upload', {
+      method: 'POST',
+      body: form,
+    });
+  },
+
+  deleteBrandAsset: (kind: 'logo' | 'favicon') =>
+    apiRequest<{ brand: BrandSettings }>(`/api/admin/brand/asset/${kind}`, { method: 'DELETE' }),
+
+  createDocumentType: (label: string, color: string) =>
+    apiRequest<{ documentTypes: DocumentTypeItem[] }>('/api/admin/document-types', {
+      method: 'POST',
+      body: JSON.stringify({ label, color }),
+    }),
+
+  updateDocumentType: (id: string, label: string, color: string) =>
+    apiRequest<{ documentTypes: DocumentTypeItem[] }>(`/api/admin/document-types/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ label, color }),
+    }),
+
+  deleteDocumentType: (id: string) =>
+    apiRequest<{ documentTypes: DocumentTypeItem[] }>(`/api/admin/document-types/${id}`, { method: 'DELETE' }),
+
+  // Admin: Audit logs (Traçabilité)
+  getAuditLogs: (filters: {
+    q?: string;
+    category?: '' | AuditCategory;
+    userId?: string;
+    dateFrom?: string;
+    dateTo?: string;
+    page?: number;
+    pageSize?: number;
+  }) => {
+    const params = new URLSearchParams();
+    Object.entries(filters).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== '') {
+        params.set(k, String(v));
+      }
+    });
+    const qs = params.toString();
+    return apiRequest<{
+      logs: AuditLogRecord[];
+      users: Array<{ id: string; username: string; fullName: string }>;
+      pagination: PaginationMeta;
+    }>(`/api/admin/audit-logs${qs ? `?${qs}` : ''}`);
+  },
+
+  // Admin: Full system data reset
+  requestResetChallenge: () =>
+    apiRequest<{ code: string; expiresAt: string }>('/api/admin/reset/challenge', {
+      method: 'POST',
+    }),
+
+  cancelResetChallenge: () =>
+    apiRequest<{ ok: boolean }>('/api/admin/reset/cancel', {
+      method: 'POST',
+    }),
+
+  executeSystemReset: (code: string) =>
+    apiRequest<{ ok: boolean; brand: BrandSettings; documentTypes: DocumentTypeItem[] }>('/api/admin/reset', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    }),
+};

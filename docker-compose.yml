@@ -1,0 +1,16 @@
+services:
+  archdoc:
+    build: .
+    container_name: archdoc-ged
+    restart: unless-stopped
+    ports:
+      - "80:3000"
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - DATA_DIR=/app/data
+      - UPLOADS_DIR=/app/data/uploads
+    volumes:
+      # Stockage persistant sur l'hôte Proxmox (dossier ./data localisé dans le répertoire du projet)
+      # Vos documents, arborescence et base de données y seront sauvegardés en toute sécurité.
+      - ./data:/app/data

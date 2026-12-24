@@ -1,0 +1,1615 @@
+import 'dotenv/config';
+import Database from 'better-sqlite3';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { BrandSettings, UserPermissions, UserProfile } from '../src/types/ged.ts';
+import { buildDemoPdfBuffer, buildDemoScanPngBuffer } from './demoFiles.ts';
+
+function resolveConfiguredDirectory(envValue: string | undefined, fallbackDir: string, varName: string): string {
+  const trimmed = (envValue || '').trim();
+  if (!trimmed) {
+    return path.resolve(fallbackDir);
+  }
+  if (trimmed.includes('\0')) {
+    throw new Error(`Invalid ${varName}: null bytes are not allowed.`);
+  }
+  const resolved = path.resolve(trimmed);
+  const rootPath = path.parse(resolved).root;
+  if (resolved === rootPath) {
+    throw new Error(`Invalid ${varName}: cannot use filesystem root directory (${rootPath}).`);
+  }
+  return resolved;
+}
+
+export const DATA_DIR = resolveConfiguredDirectory(
+  process.env.DATA_DIR,
+  path.resolve(process.cwd(), 'data'),
+  'DATA_DIR'
+);
+export const UPLOADS_DIR = resolveConfiguredDirectory(
+  process.env.UPLOADS_DIR,
+  path.resolve(DATA_DIR, 'uploads'),
+  'UPLOADS_DIR'
+);
+if (UPLOADS_DIR === DATA_DIR) {
+  throw new Error('Invalid UPLOADS_DIR: must be a distinct directory from DATA_DIR.');
+}
+export const TMP_UPLOADS_DIR = path.resolve(DATA_DIR, 'tmp_uploads');
+export const BRAND_DIR = path.resolve(DATA_DIR, 'brand');
+export const TRASH_RETENTION_DAYS = 30;
+export const FRENCH_MONTHS_SERVER: ReadonlyArray<{ number: number; label: string }> = [
+  { number: 1, label: 'Janvier' },
+  { number: 2, label: 'Février' },
+  { number: 3, label: 'Mars' },
+  { number: 4, label: 'Avril' },
+  { number: 5, label: 'Mai' },
+  { number: 6, label: 'Juin' },
+  { number: 7, label: 'Juillet' },
+  { number: 8, label: 'Août' },
+  { number: 9, label: 'Septembre' },
+  { number: 10, label: 'Octobre' },
+  { number: 11, label: 'Novembre' },
+  { number: 12, label: 'Décembre' },
+];
+const DB_PATH = path.resolve(DATA_DIR, 'archdoc.db');
+
+fs.mkdirSync(DATA_DIR, { recursive: true });
+fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+fs.mkdirSync(TMP_UPLOADS_DIR, { recursive: true });
+fs.mkdirSync(BRAND_DIR, { recursive: true });
+
+export const db = new Database(DB_PATH);
+db.pragma('journal_mode = WAL');
+db.pragma('foreign_keys = ON');
+
+export function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+export function verifyPassword(password: string, storedHash: string): boolean {
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, keyHex] = parts;
+  const derived = crypto.scryptSync(password, salt, 64);
+  const keyBuf = Buffer.from(keyHex, 'hex');
+  if (derived.length !== keyBuf.length) return false;
+  return crypto.timingSafeEqual(derived, keyBuf);
+}
+
+export function createId(prefix = ''): string {
+  return prefix ? `${prefix}_${crypto.randomUUID()}` : crypto.randomUUID();
+}
+
+export const ALL_PERMISSIONS: UserPermissions = {
+  read: true,
+  uploadScan: true,
+  download: true,
+  share: true,
+  print: true,
+  moveCopy: true,
+  trashManage: true,
+  manageStructure: true,
+};
+
+export function parseUserRow(row: any): UserProfile {
+  let permissions: UserPermissions = { ...ALL_PERMISSIONS };
+  try {
+    const parsed = JSON.parse(row.permissions_json);
+    permissions = {
+      read: Boolean(parsed.read),
+      uploadScan: Boolean(parsed.uploadScan),
+      download: Boolean(parsed.download),
+      share: Boolean(parsed.share),
+      print: Boolean(parsed.print),
+      moveCopy: Boolean(parsed.moveCopy),
+      trashManage: Boolean(parsed.trashManage),
+      manageStructure: Boolean(parsed.manageStructure),
+    };
+  } catch {
+    // fallback
+  }
+  const isAdmin = Boolean(row.is_admin);
+  if (isAdmin) {
+    permissions = { ...ALL_PERMISSIONS };
+  }
+  return {
+    id: row.id,
+    username: row.username,
+    fullName: row.full_name,
+    roleLabel: row.role_label,
+    isAdmin,
+    isActive: Boolean(row.is_active),
+    permissions,
+    scopeMode: isAdmin ? 'all' : row.scope_mode === 'restricted' ? 'restricted' : 'all',
+    allowedCompanyIds: safeJsonArray(row.allowed_company_ids_json),
+    allowedSubCompanyIds: safeJsonArray(row.allowed_sub_company_ids_json),
+    createdAt: row.created_at,
+  };
+}
+
+export function safeJsonArray(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr.filter((v): v is string => typeof v === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+export type AuditCategory = 'auth' | 'document' | 'structure' | 'share' | 'admin';
+
+export interface AuditLogInput {
+  userId?: string | null;
+  username: string;
+  userFullName: string;
+  action: string;
+  actionLabel: string;
+  category: AuditCategory;
+  targetType: string;
+  targetId?: string | null;
+  targetLabel?: string;
+  details?: string;
+}
+
+export function recordAuditLog(entry: AuditLogInput): void {
+  try {
+    db.prepare(
+      `INSERT INTO audit_logs (
+        id, user_id, username, user_full_name, action, action_label, category,
+        target_type, target_id, target_label, details, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      createId('aud'),
+      entry.userId ?? null,
+      entry.username,
+      entry.userFullName,
+      entry.action,
+      entry.actionLabel,
+      entry.category,
+      entry.targetType,
+      entry.targetId ?? null,
+      (entry.targetLabel || '').slice(0, 240),
+      (entry.details || '').slice(0, 500),
+      new Date().toISOString()
+    );
+  } catch (err) {
+    console.error('Audit log write failed:', err);
+  }
+}
+
+const UUID_FILENAME_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[a-z0-9]+$/i;
+
+export function sanitizeFsSegment(raw: string, fallback = 'Sans_nom'): string {
+  const cleaned = String(raw || '')
+    .replace(/[\x00-\x1F\x7F]/g, '')
+    .replace(/[<>:"/\\|?*]/g, '_')
+    .replace(/\s+/g, ' ')
+    .replace(/^[.\s]+|[.\s]+$/g, '')
+    .slice(0, 90)
+    .trim();
+  if (!cleaned || cleaned === '.' || cleaned === '..') {
+    return fallback;
+  }
+  return cleaned;
+}
+
+export function sanitizeUploadFilename(originalName: string, fallbackExt = ''): string {
+  const rawExt = path.extname(originalName || '').toLowerCase() || fallbackExt.toLowerCase();
+  const safeExt = /^\.[a-z0-9]{1,8}$/.test(rawExt) ? rawExt : '';
+  const rawBase = safeExt && (originalName || '').toLowerCase().endsWith(safeExt)
+    ? (originalName || '').slice(0, -safeExt.length)
+    : path.basename(originalName || 'document', rawExt);
+  const safeBase = sanitizeFsSegment(rawBase, 'document');
+  return `${safeBase}${safeExt}`;
+}
+
+export function resolveConfinedUploadPath(relativePath: string): string | null {
+  if (!relativePath || typeof relativePath !== 'string') return null;
+  if (relativePath.includes('\0') || relativePath.includes('\\') || relativePath.startsWith('/')) {
+    return null;
+  }
+  const segments = relativePath.split('/');
+  if (segments.length === 0) return null;
+  for (const seg of segments) {
+    if (!seg || seg === '.' || seg === '..') return null;
+  }
+  const resolved = path.resolve(UPLOADS_DIR, ...segments);
+  if (!resolved.startsWith(UPLOADS_DIR + path.sep)) {
+    return null;
+  }
+  return resolved;
+}
+
+export function getSubCompanyFolderSegments(subCompanyId: string): string[] | null {
+  const row = db
+    .prepare(
+      `SELECT
+        gc.name as classification_name,
+        y.label as year_label,
+        m.label as month_label,
+        c.name as company_name,
+        sc.name as sub_company_name
+       FROM sub_companies sc
+       JOIN companies c ON c.id = sc.company_id
+       JOIN months m ON m.id = c.month_id
+       JOIN years y ON y.id = m.year_id
+       JOIN ged_classifications gc ON gc.id = y.classification_id
+       WHERE sc.id = ?`
+    )
+    .get(subCompanyId) as
+    | {
+        classification_name: string;
+        year_label: string;
+        month_label: string;
+        company_name: string;
+        sub_company_name: string;
+      }
+    | undefined;
+  if (!row) return null;
+  return [
+    sanitizeFsSegment(row.classification_name, 'Classeur'),
+    sanitizeFsSegment(row.year_label, 'Annee'),
+    sanitizeFsSegment(row.month_label, 'Mois'),
+    sanitizeFsSegment(row.company_name, 'Entreprise'),
+    sanitizeFsSegment(row.sub_company_name, 'Groupe'),
+  ];
+}
+
+export function ensureUploadSubdir(segments: string[]): string | null {
+  if (segments.length === 0) return null;
+  const rel = segments.join('/');
+  const resolved = resolveConfinedUploadPath(rel);
+  if (!resolved) return null;
+  fs.mkdirSync(resolved, { recursive: true });
+  return resolved;
+}
+
+export function allocateUniqueUploadFilePath(
+  subCompanyId: string,
+  desiredFilename: string,
+  fallbackExt = ''
+): { fullPath: string; storedRelativePath: string } | null {
+  const segments = getSubCompanyFolderSegments(subCompanyId);
+  if (!segments) return null;
+  const targetDir = ensureUploadSubdir(segments);
+  if (!targetDir) return null;
+
+  const cleanName = sanitizeUploadFilename(desiredFilename, fallbackExt);
+  const ext = path.extname(cleanName);
+  const base = ext ? cleanName.slice(0, -ext.length) : cleanName;
+
+  let candidateName = cleanName;
+  let candidateRel = [...segments, candidateName].join('/');
+  let candidateFull = resolveConfinedUploadPath(candidateRel);
+  if (!candidateFull) return null;
+
+  let counter = 2;
+  while (fs.existsSync(candidateFull) && counter < 1000) {
+    candidateName = `${base} (${counter})${ext}`;
+    candidateRel = [...segments, candidateName].join('/');
+    candidateFull = resolveConfinedUploadPath(candidateRel);
+    if (!candidateFull) return null;
+    counter++;
+  }
+
+  if (fs.existsSync(candidateFull)) {
+    candidateName = `${base}_${crypto.randomUUID().slice(0, 8)}${ext}`;
+    candidateRel = [...segments, candidateName].join('/');
+    candidateFull = resolveConfinedUploadPath(candidateRel);
+    if (!candidateFull) return null;
+  }
+
+  return { fullPath: candidateFull, storedRelativePath: candidateRel };
+}
+
+export function moveFileSafely(srcPath: string, dstPath: string): void {
+  if (srcPath === dstPath) return;
+  fs.mkdirSync(path.dirname(dstPath), { recursive: true });
+  try {
+    fs.renameSync(srcPath, dstPath);
+  } catch (err: any) {
+    if (err?.code === 'EXDEV') {
+      fs.copyFileSync(srcPath, dstPath);
+      fs.unlinkSync(srcPath);
+    } else {
+      throw err;
+    }
+  }
+}
+
+export function deleteUploadFileSafely(storedRelativePath: string): void {
+  const fullPath = resolveConfinedUploadPath(storedRelativePath);
+  if (!fullPath || !fs.existsSync(fullPath)) return;
+  try {
+    const stat = fs.lstatSync(fullPath);
+    if (stat.isFile()) {
+      fs.unlinkSync(fullPath);
+    }
+  } catch (err) {
+    console.error('Failed to unlink upload file:', err);
+  }
+}
+
+export function deleteDocumentsForSubtree(
+  kind: 'classification' | 'year' | 'month' | 'company' | 'sub_company',
+  nodeId: string
+): void {
+  let sql = '';
+  switch (kind) {
+    case 'classification':
+      sql = `SELECT d.stored_filename FROM documents d
+             JOIN sub_companies sc ON sc.id = d.sub_company_id
+             JOIN companies c ON c.id = sc.company_id
+             JOIN months m ON m.id = c.month_id
+             JOIN years y ON y.id = m.year_id
+             WHERE y.classification_id = ?`;
+      break;
+    case 'year':
+      sql = `SELECT d.stored_filename FROM documents d
+             JOIN sub_companies sc ON sc.id = d.sub_company_id
+             JOIN companies c ON c.id = sc.company_id
+             JOIN months m ON m.id = c.month_id
+             WHERE m.year_id = ?`;
+      break;
+    case 'month':
+      sql = `SELECT d.stored_filename FROM documents d
+             JOIN sub_companies sc ON sc.id = d.sub_company_id
+             JOIN companies c ON c.id = sc.company_id
+             WHERE c.month_id = ?`;
+      break;
+    case 'company':
+      sql = `SELECT d.stored_filename FROM documents d
+             JOIN sub_companies sc ON sc.id = d.sub_company_id
+             WHERE sc.company_id = ?`;
+      break;
+    case 'sub_company':
+      sql = `SELECT d.stored_filename FROM documents d WHERE d.sub_company_id = ?`;
+      break;
+  }
+  const rows = db.prepare(sql).all(nodeId) as Array<{ stored_filename: string }>;
+  for (const row of rows) {
+    deleteUploadFileSafely(row.stored_filename);
+  }
+}
+
+function pruneEmptyUploadDirs(currentDir: string, expectedAbsDirs: Set<string>): void {
+  if (!fs.existsSync(currentDir)) return;
+  for (const entry of fs.readdirSync(currentDir)) {
+    if (!entry || entry.includes('/') || entry.includes('\\') || entry === '.' || entry === '..') continue;
+    const childPath = path.resolve(currentDir, entry);
+    if (!childPath.startsWith(UPLOADS_DIR + path.sep)) continue;
+    try {
+      const stat = fs.lstatSync(childPath);
+      if (stat.isDirectory()) {
+        pruneEmptyUploadDirs(childPath, expectedAbsDirs);
+        if (!expectedAbsDirs.has(childPath) && fs.readdirSync(childPath).length === 0) {
+          fs.rmdirSync(childPath);
+        }
+      }
+    } catch {
+      // ignore transient filesystem errors
+    }
+  }
+}
+
+export function syncUploadDirectoryTree(): void {
+  const expectedAbsDirs = new Set<string>();
+  const registerDir = (segments: string[]) => {
+    for (let i = 1; i <= segments.length; i++) {
+      const dir = ensureUploadSubdir(segments.slice(0, i));
+      if (dir) expectedAbsDirs.add(dir);
+    }
+  };
+
+  // 1. Ensure every level of the DB hierarchy exists in /data/uploads
+  const classifications = db.prepare('SELECT id, name FROM ged_classifications').all() as Array<{
+    id: string;
+    name: string;
+  }>;
+  const clsMap = new Map<string, string>();
+  for (const cls of classifications) {
+    const seg = sanitizeFsSegment(cls.name, 'Classeur');
+    clsMap.set(cls.id, seg);
+    registerDir([seg]);
+  }
+
+  const years = db.prepare('SELECT id, classification_id, label FROM years').all() as Array<{
+    id: string;
+    classification_id: string;
+    label: string;
+  }>;
+  const yearSegMap = new Map<string, string[]>();
+  for (const y of years) {
+    const clsSeg = clsMap.get(y.classification_id);
+    if (!clsSeg) continue;
+    const segs = [clsSeg, sanitizeFsSegment(y.label, 'Annee')];
+    yearSegMap.set(y.id, segs);
+    registerDir(segs);
+  }
+
+  const months = db.prepare('SELECT id, year_id, label FROM months').all() as Array<{
+    id: string;
+    year_id: string;
+    label: string;
+  }>;
+  const monthSegMap = new Map<string, string[]>();
+  for (const m of months) {
+    const ySegs = yearSegMap.get(m.year_id);
+    if (!ySegs) continue;
+    const segs = [...ySegs, sanitizeFsSegment(m.label, 'Mois')];
+    monthSegMap.set(m.id, segs);
+    registerDir(segs);
+  }
+
+  const companies = db.prepare('SELECT id, month_id, name FROM companies').all() as Array<{
+    id: string;
+    month_id: string;
+    name: string;
+  }>;
+  const compSegMap = new Map<string, string[]>();
+  for (const c of companies) {
+    const mSegs = monthSegMap.get(c.month_id);
+    if (!mSegs) continue;
+    const segs = [...mSegs, sanitizeFsSegment(c.name, 'Entreprise')];
+    compSegMap.set(c.id, segs);
+    registerDir(segs);
+  }
+
+  const subCompanies = db.prepare('SELECT id, company_id, name FROM sub_companies').all() as Array<{
+    id: string;
+    company_id: string;
+    name: string;
+  }>;
+  const subSegMap = new Map<string, string[]>();
+  for (const sc of subCompanies) {
+    const cSegs = compSegMap.get(sc.company_id);
+    if (!cSegs) continue;
+    const segs = [...cSegs, sanitizeFsSegment(sc.name, 'Groupe')];
+    subSegMap.set(sc.id, segs);
+    registerDir(segs);
+  }
+
+  // 2. Relocate any document whose physical path does not match its current sub-company directory
+  const docs = db
+    .prepare('SELECT id, sub_company_id, original_filename, stored_filename FROM documents')
+    .all() as Array<{
+    id: string;
+    sub_company_id: string;
+    original_filename: string;
+    stored_filename: string;
+  }>;
+  const updateStoredStmt = db.prepare('UPDATE documents SET stored_filename = ? WHERE id = ?');
+
+  for (const doc of docs) {
+    const targetSegs = subSegMap.get(doc.sub_company_id);
+    if (!targetSegs) continue;
+    const expectedDirRel = targetSegs.join('/');
+    const currentStored = String(doc.stored_filename || '');
+    const currentDirRel = currentStored.includes('/') ? currentStored.slice(0, currentStored.lastIndexOf('/')) : '';
+    const currentBase = currentStored.includes('/')
+      ? currentStored.slice(currentStored.lastIndexOf('/') + 1)
+      : currentStored;
+    const isLegacyUuid = UUID_FILENAME_REGEX.test(currentBase);
+
+    if (currentDirRel === expectedDirRel && !isLegacyUuid) {
+      continue;
+    }
+
+    const desiredName = isLegacyUuid ? doc.original_filename || currentBase : currentBase || doc.original_filename;
+    const fallbackExt = path.extname(currentBase || doc.original_filename || '').toLowerCase();
+    const allocated = allocateUniqueUploadFilePath(doc.sub_company_id, desiredName, fallbackExt);
+    if (!allocated) continue;
+
+    const currentFull = resolveConfinedUploadPath(currentStored);
+    if (currentFull && fs.existsSync(currentFull)) {
+      try {
+        moveFileSafely(currentFull, allocated.fullPath);
+        updateStoredStmt.run(allocated.storedRelativePath, doc.id);
+      } catch (err) {
+        console.error(`Failed to relocate document ${doc.id}:`, err);
+      }
+    } else {
+      // Update DB path so self-healing demo files are created in the right subfolder
+      updateStoredStmt.run(allocated.storedRelativePath, doc.id);
+    }
+  }
+
+  // 3. Remove any orphaned legacy flat files at the root of /data/uploads that are no longer referenced in DB
+  const referencedStored = new Set(
+    (db.prepare('SELECT stored_filename FROM documents').all() as Array<{ stored_filename: string }>).map(
+      (r) => r.stored_filename
+    )
+  );
+  if (fs.existsSync(UPLOADS_DIR)) {
+    for (const entry of fs.readdirSync(UPLOADS_DIR)) {
+      if (!entry || entry.includes('/') || entry.includes('\\') || entry === '.' || entry === '..') continue;
+      if (referencedStored.has(entry)) continue;
+      const fullPath = path.resolve(UPLOADS_DIR, entry);
+      if (!fullPath.startsWith(UPLOADS_DIR + path.sep)) continue;
+      try {
+        if (fs.lstatSync(fullPath).isFile()) {
+          fs.unlinkSync(fullPath);
+        }
+      } catch {
+        // ignore cleanup errors
+      }
+    }
+  }
+
+  // 4. Remove obsolete empty directories left behind by renames or deletions
+  pruneEmptyUploadDirs(UPLOADS_DIR, expectedAbsDirs);
+}
+
+export function purgeExpiredTrashDocuments(): number {
+  const cutoffIso = new Date(Date.now() - TRASH_RETENTION_DAYS * 86_400_000).toISOString();
+  const expiredRows = db
+    .prepare('SELECT id, title, stored_filename FROM documents WHERE deleted_at IS NOT NULL AND deleted_at <= ?')
+    .all(cutoffIso) as Array<{ id: string; title: string; stored_filename: string }>;
+
+  if (expiredRows.length === 0) return 0;
+
+  const delStmt = db.prepare('DELETE FROM documents WHERE id = ?');
+  let purged = 0;
+
+  for (const row of expiredRows) {
+    deleteUploadFileSafely(row.stored_filename || '');
+    delStmt.run(row.id);
+    recordAuditLog({
+      userId: null,
+      username: 'system',
+      userFullName: `Système (Rétention ${TRASH_RETENTION_DAYS} j)`,
+      action: 'document.auto_purge',
+      actionLabel: 'Purge automatique (corbeille)',
+      category: 'document',
+      targetType: 'document',
+      targetId: row.id,
+      targetLabel: row.title,
+      details: `Conservation maximale de ${TRASH_RETENTION_DAYS} jours dépassée`,
+    });
+    purged++;
+  }
+
+  return purged;
+}
+
+function syncCopyrightYear(text: string): string {
+  const currentYear = String(new Date().getFullYear());
+  return text.replace(/(©|copyright)\s*\d{4}/gi, (_match, prefix: string) => `${prefix} ${currentYear}`);
+}
+
+export function getBrandSettings(): BrandSettings {
+  const currentYear = new Date().getFullYear();
+  const row = db.prepare('SELECT * FROM brand_settings WHERE id = 1').get() as any;
+  if (!row) {
+    return {
+      appName: 'Arch',
+      logoUrl: null,
+      faviconUrl: null,
+      primaryColor: '#1D4ED8',
+      secondaryColor: '#0F172A',
+      themeMode: 'light',
+      welcomeMessage:
+        'Accédez à votre espace sécurisé de gestion électronique de documents et d’archivage multi-classeurs.',
+      footerLegalText: `© ${currentYear} Arch — Gestion Électronique de Documents. Tous droits réservés.`,
+    };
+  }
+  return {
+    appName: row.app_name,
+    logoUrl: row.logo_filename ? `/api/brand/asset/${row.logo_filename}` : null,
+    faviconUrl: row.favicon_filename ? `/api/brand/asset/${row.favicon_filename}` : null,
+    primaryColor: row.primary_color,
+    secondaryColor: row.secondary_color,
+    themeMode: row.theme_mode === 'dark' ? 'dark' : 'light',
+    welcomeMessage: row.welcome_message,
+    footerLegalText: syncCopyrightYear(row.footer_legal_text),
+  };
+}
+
+function clearDirectoryTreeSafely(baseDir: string, currentDir: string = baseDir): void {
+  if (!fs.existsSync(currentDir)) return;
+  for (const entry of fs.readdirSync(currentDir)) {
+    if (!entry || entry.includes('/') || entry.includes('\\') || entry === '.' || entry === '..') continue;
+    const fullPath = path.resolve(currentDir, entry);
+    if (!fullPath.startsWith(baseDir + path.sep)) continue;
+    try {
+      const stat = fs.lstatSync(fullPath);
+      if (stat.isDirectory()) {
+        clearDirectoryTreeSafely(baseDir, fullPath);
+        fs.rmdirSync(fullPath);
+      } else if (stat.isFile()) {
+        fs.unlinkSync(fullPath);
+      }
+    } catch (err) {
+      console.error('Failed to remove path during reset:', err);
+    }
+  }
+}
+
+export function resetAllApplicationData(
+  actor: { id: string; username: string; fullName: string },
+  keepSessionToken?: string
+): void {
+  clearDirectoryTreeSafely(UPLOADS_DIR);
+  clearDirectoryTreeSafely(TMP_UPLOADS_DIR);
+  clearDirectoryTreeSafely(BRAND_DIR);
+
+  const nowIso = new Date().toISOString();
+  const currentYear = new Date().getFullYear();
+
+  const runResetTx = db.transaction(() => {
+    db.prepare('DELETE FROM share_links').run();
+    db.prepare('DELETE FROM documents').run();
+    db.prepare('DELETE FROM sub_companies').run();
+    db.prepare('DELETE FROM companies').run();
+    db.prepare('DELETE FROM months').run();
+    db.prepare('DELETE FROM years').run();
+    db.prepare('DELETE FROM ged_classifications').run();
+    db.prepare('DELETE FROM audit_logs').run();
+
+    if (keepSessionToken) {
+      db.prepare('DELETE FROM sessions WHERE token != ?').run(keepSessionToken);
+    } else {
+      db.prepare('DELETE FROM sessions WHERE user_id != ?').run(actor.id);
+    }
+    db.prepare('DELETE FROM users WHERE id != ?').run(actor.id);
+
+    db.prepare('DELETE FROM document_types').run();
+    const insertType = db.prepare(
+      'INSERT INTO document_types (id, label, color, is_system, sort_order) VALUES (?, ?, ?, 1, ?)'
+    );
+    insertType.run('type_courrier_emis', 'Courrier émis', '#16428B', 1);
+    insertType.run('type_courrier_recu', 'Courrier reçu', '#0F766E', 2);
+    insertType.run('type_cheque', 'Chèque', '#B45309', 3);
+    insertType.run('type_autre', 'Autre', '#475569', 4);
+
+    db.prepare(
+      `UPDATE brand_settings SET
+        app_name = ?, logo_filename = NULL, favicon_filename = NULL,
+        primary_color = ?, secondary_color = ?, theme_mode = 'light',
+        welcome_message = ?, footer_legal_text = ?
+       WHERE id = 1`
+    ).run(
+      'Arch',
+      '#16428B',
+      '#101216',
+      'Accédez à votre espace sécurisé de gestion électronique de documents et d’archivage multi-classeurs.',
+      `© ${currentYear} Arch — Gestion Électronique de Documents. Tous droits réservés.`
+    );
+
+    db.prepare('INSERT INTO ged_classifications (id, name, sort_order, created_at) VALUES (?, ?, ?, ?)').run(
+      'cls_default',
+      'Classeur principal',
+      0,
+      nowIso
+    );
+
+    db.prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('demo_seeded', '1')").run();
+  });
+
+  runResetTx();
+  syncUploadDirectoryTree();
+
+  recordAuditLog({
+    userId: actor.id,
+    username: actor.username,
+    userFullName: actor.fullName,
+    action: 'admin.system_reset',
+    actionLabel: 'Réinitialisation complète',
+    category: 'admin',
+    targetType: 'system',
+    targetLabel: 'Toutes les données enregistrées',
+    details: 'Documents, classeurs, entreprises, partages, utilisateurs secondaires et personnalisation réinitialisés',
+  });
+}
+
+export function initDatabase(): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY,
+      username TEXT UNIQUE NOT NULL,
+      full_name TEXT NOT NULL,
+      role_label TEXT NOT NULL DEFAULT 'Collaborateur',
+      password_hash TEXT NOT NULL,
+      is_admin INTEGER NOT NULL DEFAULT 0,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      permissions_json TEXT NOT NULL,
+      scope_mode TEXT NOT NULL DEFAULT 'all',
+      allowed_company_ids_json TEXT NOT NULL DEFAULT '[]',
+      allowed_sub_company_ids_json TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS sessions (
+      token TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS brand_settings (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      app_name TEXT NOT NULL,
+      logo_filename TEXT,
+      favicon_filename TEXT,
+      primary_color TEXT NOT NULL,
+      secondary_color TEXT NOT NULL,
+      theme_mode TEXT NOT NULL DEFAULT 'light',
+      welcome_message TEXT NOT NULL,
+      footer_legal_text TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS document_types (
+      id TEXT PRIMARY KEY,
+      label TEXT UNIQUE NOT NULL,
+      color TEXT NOT NULL DEFAULT '#1D4ED8',
+      is_system INTEGER NOT NULL DEFAULT 0,
+      sort_order INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS ged_classifications (
+      id TEXT PRIMARY KEY,
+      name TEXT UNIQUE NOT NULL,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS years (
+      id TEXT PRIMARY KEY,
+      classification_id TEXT NOT NULL DEFAULT 'cls_default' REFERENCES ged_classifications(id) ON DELETE CASCADE,
+      label TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      UNIQUE(classification_id, label)
+    );
+
+    CREATE TABLE IF NOT EXISTS months (
+      id TEXT PRIMARY KEY,
+      year_id TEXT NOT NULL REFERENCES years(id) ON DELETE CASCADE,
+      month_number INTEGER NOT NULL,
+      label TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      UNIQUE(year_id, month_number)
+    );
+
+    CREATE TABLE IF NOT EXISTS companies (
+      id TEXT PRIMARY KEY,
+      month_id TEXT NOT NULL REFERENCES months(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      UNIQUE(month_id, name)
+    );
+
+    CREATE TABLE IF NOT EXISTS sub_companies (
+      id TEXT PRIMARY KEY,
+      company_id TEXT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      UNIQUE(company_id, name)
+    );
+
+    CREATE TABLE IF NOT EXISTS documents (
+      id TEXT PRIMARY KEY,
+      sub_company_id TEXT NOT NULL REFERENCES sub_companies(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      original_filename TEXT NOT NULL,
+      stored_filename TEXT NOT NULL,
+      format TEXT NOT NULL,
+      mime_type TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL,
+      document_type_id TEXT NOT NULL REFERENCES document_types(id),
+      tags_json TEXT NOT NULL DEFAULT '[]',
+      metadata_json TEXT NOT NULL DEFAULT '{}',
+      notes TEXT NOT NULL DEFAULT '',
+      author_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      author_name TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      deleted_at TEXT,
+      deleted_by_name TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS share_links (
+      id TEXT PRIMARY KEY,
+      token TEXT UNIQUE NOT NULL,
+      document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+      created_by_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      created_by_name TEXT NOT NULL,
+      expires_at TEXT,
+      revoked_at TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS audit_logs (
+      id TEXT PRIMARY KEY,
+      user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      username TEXT NOT NULL,
+      user_full_name TEXT NOT NULL,
+      action TEXT NOT NULL,
+      action_label TEXT NOT NULL,
+      category TEXT NOT NULL,
+      target_type TEXT NOT NULL,
+      target_id TEXT,
+      target_label TEXT NOT NULL DEFAULT '',
+      details TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS app_meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_months_year ON months(year_id);
+    CREATE INDEX IF NOT EXISTS idx_companies_month ON companies(month_id);
+    CREATE INDEX IF NOT EXISTS idx_sub_companies_company ON sub_companies(company_id);
+    CREATE INDEX IF NOT EXISTS idx_documents_sub_company ON documents(sub_company_id);
+    CREATE INDEX IF NOT EXISTS idx_documents_deleted ON documents(deleted_at);
+    CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_audit_logs_user ON audit_logs(user_id);
+    CREATE INDEX IF NOT EXISTS idx_audit_logs_category ON audit_logs(category);
+  `);
+
+  // Seed default classeur if none exist yet, and migrate legacy default name
+  const classificationCount = (db.prepare('SELECT COUNT(*) as c FROM ged_classifications').get() as any).c;
+  if (classificationCount === 0) {
+    db.prepare('INSERT INTO ged_classifications (id, name, sort_order, created_at) VALUES (?, ?, ?, ?)').run(
+      'cls_default',
+      'Classeur principal',
+      0,
+      new Date().toISOString()
+    );
+  } else {
+    db.prepare("UPDATE ged_classifications SET name = 'Classeur principal' WHERE id = 'cls_default' AND name = 'Classement GED'").run();
+  }
+
+  // Safely migrate legacy `years` table (which had UNIQUE(label) without classification_id)
+  const yearCols = db.prepare('PRAGMA table_info(years)').all() as Array<{ name: string }>;
+  const hasClassificationCol = yearCols.some((c) => c.name === 'classification_id');
+  if (!hasClassificationCol) {
+    const firstCls = db
+      .prepare('SELECT id FROM ged_classifications ORDER BY sort_order ASC, created_at ASC LIMIT 1')
+      .get() as { id: string } | undefined;
+    const defaultClsId = firstCls?.id || 'cls_default';
+    db.pragma('foreign_keys = OFF');
+    const migrateYears = db.transaction(() => {
+      db.exec(`
+        CREATE TABLE years_new (
+          id TEXT PRIMARY KEY,
+          classification_id TEXT NOT NULL REFERENCES ged_classifications(id) ON DELETE CASCADE,
+          label TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          UNIQUE(classification_id, label)
+        );
+      `);
+      db.prepare(
+        `INSERT INTO years_new (id, classification_id, label, created_at)
+         SELECT id, ?, label, created_at FROM years`
+      ).run(defaultClsId);
+      db.exec(`
+        DROP TABLE years;
+        ALTER TABLE years_new RENAME TO years;
+      `);
+    });
+    migrateYears();
+    db.pragma('foreign_keys = ON');
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_years_classification ON years(classification_id);');
+
+  const docCols = db.prepare('PRAGMA table_info(documents)').all() as Array<{ name: string }>;
+  const hasMetadataCol = docCols.some((c) => c.name === 'metadata_json');
+  if (!hasMetadataCol) {
+    db.exec("ALTER TABLE documents ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}'");
+  }
+
+  // Seed white-label defaults
+  const brandRow = db.prepare('SELECT id FROM brand_settings WHERE id = 1').get();
+  if (!brandRow) {
+    db.prepare(
+      `INSERT INTO brand_settings (
+        id, app_name, logo_filename, favicon_filename, primary_color, secondary_color,
+        theme_mode, welcome_message, footer_legal_text
+      ) VALUES (1, ?, NULL, NULL, ?, ?, 'light', ?, ?)`
+    ).run(
+      'Arch',
+      '#16428B',
+      '#101216',
+      'Accédez à votre espace sécurisé de gestion électronique de documents et d’archivage multi-classeurs.',
+      `© ${new Date().getFullYear()} Arch — Gestion Électronique de Documents. Tous droits réservés.`
+    );
+  } else {
+    db.prepare(
+      "UPDATE brand_settings SET welcome_message = REPLACE(welcome_message, 'multi-filiales', 'multi-classeurs') WHERE welcome_message LIKE '%multi-filiales%'"
+    ).run();
+    const rebrandMigrated = db
+      .prepare("SELECT value FROM app_meta WHERE key = 'arch_rebrand_v1'")
+      .get() as { value: string } | undefined;
+    if (!rebrandMigrated) {
+      db.prepare(
+        "UPDATE brand_settings SET app_name = REPLACE(app_name, 'ArchDoc', 'Arch'), footer_legal_text = REPLACE(footer_legal_text, 'ArchDoc', 'Arch') WHERE id = 1"
+      ).run();
+      db.prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('arch_rebrand_v1', '1')").run();
+    }
+  }
+
+  // Seed mandatory default document types
+  const typeCount = (db.prepare('SELECT COUNT(*) as c FROM document_types').get() as any).c;
+  if (typeCount === 0) {
+    const insertType = db.prepare(
+      'INSERT INTO document_types (id, label, color, is_system, sort_order) VALUES (?, ?, ?, 1, ?)'
+    );
+    insertType.run('type_courrier_emis', 'Courrier émis', '#16428B', 1);
+    insertType.run('type_courrier_recu', 'Courrier reçu', '#0F766E', 2);
+    insertType.run('type_cheque', 'Chèque', '#B45309', 3);
+    insertType.run('type_autre', 'Autre', '#475569', 4);
+  }
+
+  // Seed default administrator account and migrate legacy 'admin' account if present
+  const userCount = (db.prepare('SELECT COUNT(*) as c FROM users').get() as any).c;
+  const now = new Date().toISOString();
+  let adminId = 'usr_admin';
+  const envAdminPass = process.env.ADMIN_DEFAULT_PASSWORD?.trim();
+  const initialAdminPass =
+    envAdminPass && envAdminPass.length > 0 && envAdminPass !== 'admin' ? envAdminPass : 'administrateur';
+
+  if (userCount === 0) {
+    db.prepare(
+      `INSERT INTO users (
+        id, username, full_name, role_label, password_hash, is_admin, is_active,
+        permissions_json, scope_mode, allowed_company_ids_json, allowed_sub_company_ids_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, 1, 1, ?, 'all', '[]', '[]', ?)`
+    ).run(
+      adminId,
+      'administrateur',
+      'Dosso Lassina',
+      'Super Administrateur',
+      hashPassword(initialAdminPass),
+      JSON.stringify(ALL_PERMISSIONS),
+      now
+    );
+    db.prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('admin_account_migrated_v2', '1')").run();
+  } else {
+    const existingAdmin = db.prepare('SELECT id FROM users WHERE is_admin = 1 LIMIT 1').get() as any;
+    if (existingAdmin) adminId = existingAdmin.id;
+
+    const adminMigratedRow = db
+      .prepare("SELECT value FROM app_meta WHERE key = 'admin_account_migrated_v2'")
+      .get() as { value: string } | undefined;
+
+    if (!adminMigratedRow) {
+      const legacyAdmin = db
+        .prepare("SELECT id FROM users WHERE id = 'usr_admin' OR lower(username) IN ('admin', 'administrateur') LIMIT 1")
+        .get() as { id: string } | undefined;
+      if (legacyAdmin) {
+        const conflict = db
+          .prepare("SELECT id FROM users WHERE lower(username) = 'administrateur' AND id != ?")
+          .get(legacyAdmin.id) as { id: string } | undefined;
+        if (!conflict) {
+          db.prepare(
+            `UPDATE users
+             SET username = ?, full_name = ?, role_label = ?, password_hash = ?
+             WHERE id = ?`
+          ).run(
+            'administrateur',
+            'Dosso Lassina',
+            'Super Administrateur',
+            hashPassword(initialAdminPass),
+            legacyAdmin.id
+          );
+          db.prepare(
+            "UPDATE documents SET author_name = ? WHERE author_id = ? AND author_name = 'Administrateur Principal'"
+          ).run('Dosso Lassina', legacyAdmin.id);
+          db.prepare(
+            "UPDATE documents SET deleted_by_name = ? WHERE deleted_by_name = 'Administrateur Principal'"
+          ).run('Dosso Lassina');
+          db.prepare(
+            "UPDATE audit_logs SET username = ?, user_full_name = ? WHERE user_id = ? AND lower(username) = 'admin'"
+          ).run('administrateur', 'Dosso Lassina', legacyAdmin.id);
+          db.prepare(
+            "UPDATE audit_logs SET target_label = ? WHERE target_label = 'Administrateur Principal'"
+          ).run('Dosso Lassina');
+        }
+      }
+      db.prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('admin_account_migrated_v2', '1')").run();
+    }
+  }
+
+  // Seed realistic demo hierarchy & real documents only on very first launch (not after an admin reset)
+  const demoSeededRow = db.prepare("SELECT value FROM app_meta WHERE key = 'demo_seeded'").get() as
+    | { value: string }
+    | undefined;
+  const yearCount = (db.prepare('SELECT COUNT(*) as c FROM years').get() as any).c;
+  if (!demoSeededRow) {
+    if (yearCount === 0) {
+      seedDemoData(adminId);
+    }
+    db.prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('demo_seeded', '1')").run();
+  }
+
+  // Ensure legacy demo user "claire" is removed
+  const claireRemovedRow = db.prepare("SELECT value FROM app_meta WHERE key = 'claire_removed_v1'").get() as
+    | { value: string }
+    | undefined;
+  if (!claireRemovedRow) {
+    db.prepare("DELETE FROM users WHERE id = 'usr_claire' OR lower(username) = 'claire'").run();
+    db.prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('claire_removed_v1', '1')").run();
+  }
+
+  // Synchronize the complete folder hierarchy inside /data/uploads (including migrating legacy flat files)
+  syncUploadDirectoryTree();
+
+  // Self-heal any missing demo binaries on disk (e.g. after volume/snapshot sync)
+  ensureDemoFilesExist();
+
+  // Automatically purge trash documents older than 30 days on boot
+  purgeExpiredTrashDocuments();
+}
+
+const DEMO_FILE_BUILDERS: Record<string, () => Buffer> = {
+  doc_demo_01: () =>
+    buildDemoPdfBuffer({
+      company: 'Groupe Alpha',
+      subCompany: 'Filiale Sud',
+      docType: 'Courrier emis',
+      title: 'Notification de renouvellement de contrat cadre 2027',
+      reference: 'ALP-SUD-2026-418',
+      date: '18/12/2026',
+      lines: [
+        'Madame, Monsieur,',
+        '',
+        'Nous avons le plaisir de vous confirmer le renouvellement de notre accord',
+        'cadre de prestations logistiques pour l exercice fiscal 2027, applicable',
+        'au perimetre de la Filiale Sud a compter du 1er janvier 2027.',
+        '',
+        'Les conditions tarifaires revisees ainsi que les engagements de niveaux',
+        'de service (SLA) figurent en annexe du dossier contractuel.',
+        '',
+        'Nous restons a votre disposition pour toute precision complementaire.',
+        '',
+        'La Direction Regionale - Groupe Alpha / Filiale Sud',
+      ],
+    }),
+  doc_demo_02: () => buildDemoScanPngBuffer('cheque'),
+  doc_demo_03: () =>
+    buildDemoPdfBuffer({
+      company: 'Groupe Alpha',
+      subCompany: 'Filiale Sud',
+      docType: 'Courrier recu',
+      title: 'Avis de controle annuel de conformite securite incendie',
+      reference: 'EXT-PREV-2026-902',
+      date: '14/12/2026',
+      lines: [
+        'Objet : Rapport de verification periodique des installations',
+        '',
+        'A la suite de notre intervention sur le site de Marseille - Filiale Sud,',
+        'nous confirmons la conformite complete des dispositifs de detection et',
+        'd extinction automatique pour la periode 2026-2027.',
+        '',
+        'Aucune non-conformite majeure n a ete relevee lors de l inspection.',
+        'Prochaine visite reglementaire planifiee en decembre 2027.',
+      ],
+    }),
+  doc_demo_04: () =>
+    Buffer.from(
+      [
+        'COMPTE RENDU DE RÉUNION — CLÔTURE MENSUELLE DÉCEMBRE 2026',
+        'Entité : Groupe Alpha / Filiale Sud',
+        'Date : 16 décembre 2026',
+        'Participants : Direction régionale, Comptabilité, Service Achats',
+        '====================================================================',
+        '',
+        '1. SUIVI DES COURRIERS ET RÈGLEMENTS',
+        '   - 100 % des courriers entrants ont été numérisés dans Arch sous 24h.',
+        '   - Les bordereaux de chèques de décembre sont validés et rapprochés.',
+        '',
+        '2. ARCHIVAGE ET QUALITÉ',
+        '   - Vérification systématique de la typologie (Courrier émis / reçu / Chèque).',
+        '   - Préparation de l’ouverture de l’exercice 2027 dès le 2 janvier.',
+        '',
+        '3. ACTIONS À SUIVRE',
+        '   - Transmettre le récapitulatif annuel au Siège Paris avant le 28 décembre.',
+      ].join('\n'),
+      'utf8'
+    ),
+  doc_demo_05: () => buildDemoScanPngBuffer('scan_letter'),
+  doc_demo_06: () =>
+    buildDemoPdfBuffer({
+      company: 'Holding Horizon',
+      subCompany: 'Direction Financiere',
+      docType: 'Courrier emis',
+      title: 'Note de cadrage budgetaire T1 2027',
+      reference: 'HOR-FIN-2026-109',
+      date: '19/12/2026',
+      lines: [
+        'A l attention des directions financieres de filiales,',
+        '',
+        'Veuillez trouver ci-joint les directives de consolidation de tresorerie',
+        'pour le premier trimestre 2027. Les remontees de pieces justificatives',
+        'doivent etre classees par mois et par groupe dans les classeurs.',
+        '',
+        'Direction Financiere - Holding Horizon',
+      ],
+    }),
+  doc_demo_07: () =>
+    Buffer.from(
+      'BORDEREAU DE REMISE DE CHÈQUES — NOVEMBRE 2026\nFiliale Sud — Banque Populaire\nTotal remis : 28 430,00 € (3 chèques)\nStatut : Encaissé et lettré en comptabilité.',
+      'utf8'
+    ),
+  doc_demo_trash_01: () =>
+    Buffer.from(
+      'BROUILLON OBSOLÈTE — NOTE INTERNE DE TEST\nCe document a été placé dans la corbeille pour illustrer la restauration et la suppression définitive.',
+      'utf8'
+    ),
+  doc_demo_09: () =>
+    buildDemoPdfBuffer({
+      company: 'Groupe Alpha',
+      subCompany: 'Siege Paris',
+      docType: 'Autre',
+      title: 'Synthese annuelle d archivage exercice 2025',
+      reference: 'ALP-PAR-2025-880',
+      date: '29/12/2025',
+      lines: [
+        'Bilan de cloture documentaire de l exercice 2025.',
+        '',
+        'L ensemble des pieces justificatives, courriers reglementaires et',
+        'remises bancaires de l annee 2025 ont ete controles et archives.',
+      ],
+    }),
+};
+
+function ensureDemoFilesExist(): void {
+  const rows = db
+    .prepare("SELECT id, stored_filename FROM documents WHERE id LIKE 'doc_demo_%'")
+    .all() as Array<{ id: string; stored_filename: string }>;
+  const updateSize = db.prepare('UPDATE documents SET size_bytes = ? WHERE id = ?');
+
+  for (const row of rows) {
+    const builder = DEMO_FILE_BUILDERS[row.id];
+    if (!builder) continue;
+    const fullPath = resolveConfinedUploadPath(row.stored_filename);
+    if (!fullPath) continue;
+    if (!fs.existsSync(fullPath)) {
+      fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+      const buf = builder();
+      fs.writeFileSync(fullPath, buf);
+      updateSize.run(buf.length, row.id);
+    }
+  }
+}
+
+function writeDemoFile(
+  subCompanyId: string,
+  originalFilename: string,
+  content: Buffer | string
+): { storedFilename: string; sizeBytes: number } {
+  const ext = path.extname(originalFilename || '').toLowerCase();
+  const allocated = allocateUniqueUploadFilePath(subCompanyId, originalFilename, ext);
+  if (!allocated) {
+    throw new Error(`Impossible de créer le chemin de stockage pour ${originalFilename}`);
+  }
+  const buf = typeof content === 'string' ? Buffer.from(content, 'utf8') : content;
+  fs.writeFileSync(allocated.fullPath, buf);
+  return { storedFilename: allocated.storedRelativePath, sizeBytes: buf.length };
+}
+
+function seedDemoData(adminId: string): void {
+  const now = new Date();
+  const daysAgo = (d: number) => new Date(now.getTime() - d * 86400000).toISOString();
+
+  // Years (inside default classification)
+  const y2026 = 'yr_2026';
+  const y2025 = 'yr_2025';
+  db.prepare('INSERT INTO years (id, classification_id, label, created_at) VALUES (?, ?, ?, ?)').run(
+    y2026,
+    'cls_default',
+    '2026',
+    daysAgo(60)
+  );
+  db.prepare('INSERT INTO years (id, classification_id, label, created_at) VALUES (?, ?, ?, ?)').run(
+    y2025,
+    'cls_default',
+    '2025',
+    daysAgo(400)
+  );
+
+  // Months
+  const m2026Dec = 'mo_2026_12';
+  const m2026Nov = 'mo_2026_11';
+  const m2025Dec = 'mo_2025_12';
+  db.prepare('INSERT INTO months (id, year_id, month_number, label, created_at) VALUES (?, ?, ?, ?, ?)').run(
+    m2026Dec,
+    y2026,
+    12,
+    'Décembre',
+    daysAgo(20)
+  );
+  db.prepare('INSERT INTO months (id, year_id, month_number, label, created_at) VALUES (?, ?, ?, ?, ?)').run(
+    m2026Nov,
+    y2026,
+    11,
+    'Novembre',
+    daysAgo(50)
+  );
+  db.prepare('INSERT INTO months (id, year_id, month_number, label, created_at) VALUES (?, ?, ?, ?, ?)').run(
+    m2025Dec,
+    y2025,
+    12,
+    'Décembre',
+    daysAgo(380)
+  );
+
+  // Companies
+  const cAlphaDec = 'co_alpha_2026_12';
+  const cHorizonDec = 'co_horizon_2026_12';
+  const cAlphaNov = 'co_alpha_2026_11';
+  const cAlpha2025 = 'co_alpha_2025_12';
+  db.prepare('INSERT INTO companies (id, month_id, name, created_at) VALUES (?, ?, ?, ?)').run(
+    cAlphaDec,
+    m2026Dec,
+    'Groupe Alpha',
+    daysAgo(20)
+  );
+  db.prepare('INSERT INTO companies (id, month_id, name, created_at) VALUES (?, ?, ?, ?)').run(
+    cHorizonDec,
+    m2026Dec,
+    'Holding Horizon',
+    daysAgo(19)
+  );
+  db.prepare('INSERT INTO companies (id, month_id, name, created_at) VALUES (?, ?, ?, ?)').run(
+    cAlphaNov,
+    m2026Nov,
+    'Groupe Alpha',
+    daysAgo(49)
+  );
+  db.prepare('INSERT INTO companies (id, month_id, name, created_at) VALUES (?, ?, ?, ?)').run(
+    cAlpha2025,
+    m2025Dec,
+    'Groupe Alpha',
+    daysAgo(375)
+  );
+
+  // Sub-companies
+  const scFilialeSudDec = 'sub_filiale_sud_2026_12';
+  const scSiegeParisDec = 'sub_siege_paris_2026_12';
+  const scDirFinDec = 'sub_dir_fin_2026_12';
+  const scFilialeSudNov = 'sub_filiale_sud_2026_11';
+  const scSiegeParis2025 = 'sub_siege_paris_2025_12';
+
+  db.prepare('INSERT INTO sub_companies (id, company_id, name, created_at) VALUES (?, ?, ?, ?)').run(
+    scFilialeSudDec,
+    cAlphaDec,
+    'Filiale Sud',
+    daysAgo(20)
+  );
+  db.prepare('INSERT INTO sub_companies (id, company_id, name, created_at) VALUES (?, ?, ?, ?)').run(
+    scSiegeParisDec,
+    cAlphaDec,
+    'Siège Paris',
+    daysAgo(20)
+  );
+  db.prepare('INSERT INTO sub_companies (id, company_id, name, created_at) VALUES (?, ?, ?, ?)').run(
+    scDirFinDec,
+    cHorizonDec,
+    'Direction Financière',
+    daysAgo(19)
+  );
+  db.prepare('INSERT INTO sub_companies (id, company_id, name, created_at) VALUES (?, ?, ?, ?)').run(
+    scFilialeSudNov,
+    cAlphaNov,
+    'Filiale Sud',
+    daysAgo(48)
+  );
+  db.prepare('INSERT INTO sub_companies (id, company_id, name, created_at) VALUES (?, ?, ?, ?)').run(
+    scSiegeParis2025,
+    cAlpha2025,
+    'Siège Paris',
+    daysAgo(370)
+  );
+
+  const insertDoc = db.prepare(
+    `INSERT INTO documents (
+      id, sub_company_id, title, original_filename, stored_filename, format, mime_type,
+      size_bytes, document_type_id, tags_json, notes, author_id, author_name, created_at,
+      deleted_at, deleted_by_name
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  );
+
+  // 1. Courrier émis PDF — Filiale Sud (Déc 2026)
+  const f1 = writeDemoFile(
+    scFilialeSudDec,
+    'Courrier_Renouvellement_Contrat_2027.pdf',
+    buildDemoPdfBuffer({
+      company: 'Groupe Alpha',
+      subCompany: 'Filiale Sud',
+      docType: 'Courrier emis',
+      title: 'Notification de renouvellement de contrat cadre 2027',
+      reference: 'ALP-SUD-2026-418',
+      date: '18/12/2026',
+      lines: [
+        'Madame, Monsieur,',
+        '',
+        'Nous avons le plaisir de vous confirmer le renouvellement de notre accord',
+        'cadre de prestations logistiques pour l exercice fiscal 2027, applicable',
+        'au perimetre de la Filiale Sud a compter du 1er janvier 2027.',
+        '',
+        'Les conditions tarifaires revisees ainsi que les engagements de niveaux',
+        'de service (SLA) figurent en annexe du dossier contractuel.',
+        '',
+        'Nous restons a votre disposition pour toute precision complementaire.',
+        '',
+        'La Direction Regionale - Groupe Alpha / Filiale Sud',
+      ],
+    })
+  );
+  insertDoc.run(
+    'doc_demo_01',
+    scFilialeSudDec,
+    'Renouvellement contrat cadre 2027',
+    'Courrier_Renouvellement_Contrat_2027.pdf',
+    f1.storedFilename,
+    'pdf',
+    'application/pdf',
+    f1.sizeBytes,
+    'type_courrier_emis',
+    JSON.stringify(['contrat', '2027', 'logistique']),
+    'Courrier recommandé envoyé au partenaire logistique régional avec accusé de réception.',
+    adminId,
+    'Dosso Lassina',
+    daysAgo(2),
+    null,
+    null
+  );
+
+  // 2. Chèque PNG — Filiale Sud (Déc 2026)
+  const f2 = writeDemoFile(scFilialeSudDec, 'Scan_Cheque_BatiPro_084912.png', buildDemoScanPngBuffer('cheque'));
+  insertDoc.run(
+    'doc_demo_02',
+    scFilialeSudDec,
+    'Chèque règlement fournisseur BatiPro #084912',
+    'Scan_Cheque_BatiPro_084912.png',
+    f2.storedFilename,
+    'image',
+    'image/png',
+    f2.sizeBytes,
+    'type_cheque',
+    JSON.stringify(['règlement', 'fournisseur', 'banque']),
+    'Numérisation recto du chèque n°084912 d’un montant de 14 850,00 € remis en banque.',
+    adminId,
+    'Dosso Lassina',
+    daysAgo(1),
+    null,
+    null
+  );
+
+  // 3. Courrier reçu PDF — Filiale Sud (Déc 2026)
+  const f3 = writeDemoFile(
+    scFilialeSudDec,
+    'Courrier_Conformite_Incendie_2026.pdf',
+    buildDemoPdfBuffer({
+      company: 'Groupe Alpha',
+      subCompany: 'Filiale Sud',
+      docType: 'Courrier recu',
+      title: 'Avis de controle annuel de conformite securite incendie',
+      reference: 'EXT-PREV-2026-902',
+      date: '14/12/2026',
+      lines: [
+        'Objet : Rapport de verification periodique des installations',
+        '',
+        'A la suite de notre intervention sur le site de Marseille - Filiale Sud,',
+        'nous confirmons la conformite complete des dispositifs de detection et',
+        'd extinction automatique pour la periode 2026-2027.',
+        '',
+        'Aucune non-conformite majeure n a ete relevee lors de l inspection.',
+        'Prochaine visite reglementaire planifiee en decembre 2027.',
+      ],
+    })
+  );
+  insertDoc.run(
+    'doc_demo_03',
+    scFilialeSudDec,
+    'Rapport conformité sécurité incendie 2026',
+    'Courrier_Conformite_Incendie_2026.pdf',
+    f3.storedFilename,
+    'pdf',
+    'application/pdf',
+    f3.sizeBytes,
+    'type_courrier_recu',
+    JSON.stringify(['conformité', 'sécurité', 'audit']),
+    'Attestation reçue du bureau de contrôle certifié — aucune réserve signalée.',
+    adminId,
+    'Dosso Lassina',
+    daysAgo(5),
+    null,
+    null
+  );
+
+  // 4. Autre TXT — Filiale Sud (Déc 2026)
+  const txtContent = [
+    'COMPTE RENDU DE RÉUNION — CLÔTURE MENSUELLE DÉCEMBRE 2026',
+    'Entité : Groupe Alpha / Filiale Sud',
+    'Date : 16 décembre 2026',
+    'Participants : Direction régionale, Comptabilité, Service Achats',
+    '====================================================================',
+    '',
+    '1. SUIVI DES COURRIERS ET RÈGLEMENTS',
+    '   - 100 % des courriers entrants ont été numérisés dans Arch sous 24h.',
+    '   - Les bordereaux de chèques de décembre sont validés et rapprochés.',
+    '',
+    '2. ARCHIVAGE ET QUALITÉ',
+    '   - Vérification systématique de la typologie (Courrier émis / reçu / Chèque).',
+    '   - Préparation de l’ouverture de l’exercice 2027 dès le 2 janvier.',
+    '',
+    '3. ACTIONS À SUIVRE',
+    '   - Transmettre le récapitulatif annuel au Siège Paris avant le 28 décembre.',
+  ].join('\n');
+  const f4 = writeDemoFile(scFilialeSudDec, 'CR_Cloture_Decembre_2026.txt', txtContent);
+  insertDoc.run(
+    'doc_demo_04',
+    scFilialeSudDec,
+    'Compte rendu clôture mensuelle décembre',
+    'CR_Cloture_Decembre_2026.txt',
+    f4.storedFilename,
+    'text',
+    'text/plain',
+    f4.sizeBytes,
+    'type_autre',
+    JSON.stringify(['réunion', 'clôture', 'interne']),
+    'Synthèse des décisions opérationnelles et actions de fin d’année.',
+    adminId,
+    'Dosso Lassina',
+    daysAgo(3),
+    null,
+    null
+  );
+
+  // 5. Courrier reçu Image Scan — Siège Paris (Déc 2026)
+  const f5 = writeDemoFile(scSiegeParisDec, 'Scan_Courrier_Juridique_Paris.png', buildDemoScanPngBuffer('scan_letter'));
+  insertDoc.run(
+    'doc_demo_05',
+    scSiegeParisDec,
+    'Courrier signé Direction Juridique (Scan)',
+    'Scan_Courrier_Juridique_Paris.png',
+    f5.storedFilename,
+    'image',
+    'image/png',
+    f5.sizeBytes,
+    'type_courrier_recu',
+    JSON.stringify(['juridique', 'original', 'signé']),
+    'Original papier scanné avec tampon de réception du secrétariat général.',
+    adminId,
+    'Dosso Lassina',
+    daysAgo(4),
+    null,
+    null
+  );
+
+  // 6. Courrier émis PDF — Direction Financière (Holding Horizon, Déc 2026)
+  const f6 = writeDemoFile(
+    scDirFinDec,
+    'Note_Cadrage_Budget_T1_2027.pdf',
+    buildDemoPdfBuffer({
+      company: 'Holding Horizon',
+      subCompany: 'Direction Financiere',
+      docType: 'Courrier emis',
+      title: 'Note de cadrage budgetaire T1 2027',
+      reference: 'HOR-FIN-2026-109',
+      date: '19/12/2026',
+      lines: [
+        'A l attention des directions financieres de filiales,',
+        '',
+        'Veuillez trouver ci-joint les directives de consolidation de tresorerie',
+        'pour le premier trimestre 2027. Les remontees de pieces justificatives',
+        'doivent etre classees par mois et par groupe dans les classeurs.',
+        '',
+        'Direction Financiere - Holding Horizon',
+      ],
+    })
+  );
+  insertDoc.run(
+    'doc_demo_06',
+    scDirFinDec,
+    'Note de cadrage budgétaire T1 2027',
+    'Note_Cadrage_Budget_T1_2027.pdf',
+    f6.storedFilename,
+    'pdf',
+    'application/pdf',
+    f6.sizeBytes,
+    'type_courrier_emis',
+    JSON.stringify(['budget', 'holding', 'trésorerie']),
+    'Circulaire financière adressée à l’ensemble des contrôleurs de gestion.',
+    adminId,
+    'Dosso Lassina',
+    daysAgo(1),
+    null,
+    null
+  );
+
+  // 7. Bordereau TXT — Filiale Sud (Nov 2026)
+  const f7 = writeDemoFile(
+    scFilialeSudNov,
+    'Bordereau_Remise_Nov2026.txt',
+    'BORDEREAU DE REMISE DE CHÈQUES — NOVEMBRE 2026\nFiliale Sud — Banque Populaire\nTotal remis : 28 430,00 € (3 chèques)\nStatut : Encaissé et lettré en comptabilité.'
+  );
+  insertDoc.run(
+    'doc_demo_07',
+    scFilialeSudNov,
+    'Bordereau remise chèques novembre 2026',
+    'Bordereau_Remise_Nov2026.txt',
+    f7.storedFilename,
+    'text',
+    'text/plain',
+    f7.sizeBytes,
+    'type_cheque',
+    JSON.stringify(['remise', 'novembre', 'comptabilité']),
+    'Récapitulatif des encaissements par chèque du mois de novembre.',
+    adminId,
+    'Dosso Lassina',
+    daysAgo(28),
+    null,
+    null
+  );
+
+  // 8. Soft-deleted demo document in Trash — Filiale Sud (Nov 2026)
+  const f8 = writeDemoFile(
+    scFilialeSudNov,
+    'Brouillon_Note_Interne_Nov2026.txt',
+    'BROUILLON OBSOLÈTE — NOTE INTERNE DE TEST\nCe document a été placé dans la corbeille pour illustrer la restauration et la suppression définitive.'
+  );
+  insertDoc.run(
+    'doc_demo_trash_01',
+    scFilialeSudNov,
+    'Brouillon note interne (à vérifier)',
+    'Brouillon_Note_Interne_Nov2026.txt',
+    f8.storedFilename,
+    'text',
+    'text/plain',
+    f8.sizeBytes,
+    'type_autre',
+    JSON.stringify(['brouillon']),
+    'Document envoyé à la corbeille suite à la publication de la version finale.',
+    adminId,
+    'Dosso Lassina',
+    daysAgo(25),
+    daysAgo(1),
+    'Dosso Lassina'
+  );
+
+  // 9. Historical archive PDF — 2025 / Décembre / Groupe Alpha / Siège Paris
+  const f9 = writeDemoFile(
+    scSiegeParis2025,
+    'Synthese_Archivage_2025.pdf',
+    buildDemoPdfBuffer({
+      company: 'Groupe Alpha',
+      subCompany: 'Siege Paris',
+      docType: 'Autre',
+      title: 'Synthese annuelle d archivage exercice 2025',
+      reference: 'ALP-PAR-2025-880',
+      date: '29/12/2025',
+      lines: [
+        'Bilan de cloture documentaire de l exercice 2025.',
+        '',
+        'L ensemble des pieces justificatives, courriers reglementaires et',
+        'remises bancaires de l annee 2025 ont ete controles et archives.',
+      ],
+    })
+  );
+  insertDoc.run(
+    'doc_demo_09',
+    scSiegeParis2025,
+    'Synthèse annuelle d’archivage 2025',
+    'Synthese_Archivage_2025.pdf',
+    f9.storedFilename,
+    'pdf',
+    'application/pdf',
+    f9.sizeBytes,
+    'type_autre',
+    JSON.stringify(['bilan', '2025', 'archive']),
+    'Clôture documentaire de l’exercice précédent.',
+    adminId,
+    'Dosso Lassina',
+    daysAgo(360),
+    null,
+    null
+  );
+}

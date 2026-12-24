@@ -1,0 +1,2805 @@
+import 'dotenv/config';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import multer from 'multer';
+import yazl from 'yazl';
+import {
+  ALL_PERMISSIONS,
+  allocateUniqueUploadFilePath,
+  BRAND_DIR,
+  createId,
+  DATA_DIR,
+  db,
+  deleteDocumentsForSubtree,
+  deleteUploadFileSafely,
+  FRENCH_MONTHS_SERVER,
+  getBrandSettings,
+  hashPassword,
+  initDatabase,
+  moveFileSafely,
+  parseUserRow,
+  purgeExpiredTrashDocuments,
+  recordAuditLog,
+  resetAllApplicationData,
+  resolveConfinedUploadPath,
+  safeJsonArray,
+  sanitizeFsSegment,
+  sanitizeUploadFilename,
+  syncUploadDirectoryTree,
+  TMP_UPLOADS_DIR,
+  TRASH_RETENTION_DAYS,
+  UPLOADS_DIR,
+  verifyPassword,
+} from './server/db.ts';
+import type {
+  CompanyNode,
+  DocumentFormat,
+  DocumentRecord,
+  DocumentTypeItem,
+  GedClassification,
+  MonthNode,
+  SubCompanyNode,
+  UserPermissions,
+  UserProfile,
+  YearNode,
+} from './src/types/ged.ts';
+
+initDatabase();
+setInterval(() => {
+  try {
+    purgeExpiredTrashDocuments();
+  } catch (err) {
+    console.error('Periodic trash retention purge failed:', err);
+  }
+}, 60 * 60 * 1000).unref();
+
+interface AuthedRequest extends Request {
+  user?: UserProfile;
+  authToken?: string;
+}
+
+const ALLOWED_DOC_EXTENSIONS = new Set(['.pdf', '.jpg', '.jpeg', '.png', '.webp', '.txt', '.doc', '.docx']);
+const ALLOWED_BRAND_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.ico']);
+
+function resolveConfinedPath(baseDir: string, filename: string): string | null {
+  if (!filename || filename.includes('/') || filename.includes('\\') || filename.includes('..')) {
+    return null;
+  }
+  const resolved = path.resolve(baseDir, filename);
+  if (!resolved.startsWith(baseDir + path.sep)) {
+    return null;
+  }
+  return resolved;
+}
+
+function detectDocumentFormat(ext: string, mimeType: string): DocumentFormat | null {
+  const lower = ext.toLowerCase();
+  if (lower === '.pdf' || mimeType === 'application/pdf') return 'pdf';
+  if (['.jpg', '.jpeg', '.png', '.webp'].includes(lower) || mimeType.startsWith('image/')) return 'image';
+  if (['.txt', '.doc', '.docx'].includes(lower) || mimeType.startsWith('text/')) return 'text';
+  return null;
+}
+
+function getSafeContentType(ext: string, fallbackMime: string): string {
+  switch (ext.toLowerCase()) {
+    case '.pdf':
+      return 'application/pdf';
+    case '.png':
+      return 'image/png';
+    case '.jpg':
+    case '.jpeg':
+      return 'image/jpeg';
+    case '.webp':
+      return 'image/webp';
+    case '.ico':
+      return 'image/x-icon';
+    case '.txt':
+      return 'text/plain; charset=utf-8';
+    case '.doc':
+      return 'application/msword';
+    case '.docx':
+      return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    default:
+      return fallbackMime || 'application/octet-stream';
+  }
+}
+
+function sanitizeDownloadFilename(name: string): string {
+  return name.replace(/["\\\r\n/]/g, '_').trim() || 'document';
+}
+
+function isValidHexColor(value: unknown): value is string {
+  return typeof value === 'string' && /^#[0-9a-fA-F]{6}$/.test(value);
+}
+
+function canAccessSubCompany(user: UserProfile, companyId: string, subCompanyId: string): boolean {
+  if (user.isAdmin || user.scopeMode === 'all') return true;
+  if (user.allowedSubCompanyIds.includes(subCompanyId)) return true;
+  if (user.allowedCompanyIds.includes(companyId)) return true;
+  return false;
+}
+
+function getSubCompanyHierarchy(subCompanyId: string): {
+  subCompanyId: string;
+  companyId: string;
+  monthId: string;
+  yearId: string;
+} | null {
+  const row = db
+    .prepare(
+      `SELECT sc.id as subCompanyId, c.id as companyId, m.id as monthId, y.id as yearId
+       FROM sub_companies sc
+       JOIN companies c ON c.id = sc.company_id
+       JOIN months m ON m.id = c.month_id
+       JOIN years y ON y.id = m.year_id
+       WHERE sc.id = ?`
+    )
+    .get(subCompanyId) as any;
+  return row ?? null;
+}
+
+function parseDocumentTags(raw: string): Array<{ name: string; color: string }> {
+  try {
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr)) return [];
+    return arr
+      .map((item) => {
+        if (typeof item === 'string') {
+          return { name: item, color: '#3B82F6' };
+        }
+        return {
+          name: String(item.name || ''),
+          color: String(item.color || '#3B82F6'),
+        };
+      })
+      .filter((t) => t.name.trim().length > 0);
+  } catch {
+    return [];
+  }
+}
+
+function parseDocumentMetadata(raw: string): Record<string, string> {
+  try {
+    const obj = JSON.parse(raw);
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return {};
+    const res: Record<string, string> = {};
+    for (const [k, v] of Object.entries(obj)) {
+      if (typeof k === 'string' && v !== null && v !== undefined) {
+        res[k] = String(v);
+      }
+    }
+    return res;
+  } catch {
+    return {};
+  }
+}
+
+function mapDocumentRow(row: any): DocumentRecord {
+  return {
+    id: row.id,
+    subCompanyId: row.sub_company_id,
+    title: row.title,
+    originalFilename: row.original_filename,
+    format: row.format as DocumentFormat,
+    mimeType: row.mime_type,
+    sizeBytes: Number(row.size_bytes),
+    documentTypeId: row.document_type_id,
+    documentTypeLabel: row.document_type_label,
+    documentTypeColor: row.document_type_color,
+    tags: parseDocumentTags(row.tags_json),
+    metadata: parseDocumentMetadata(row.metadata_json),
+    notes: row.notes || '',
+    authorId: row.author_id || '',
+    authorName: row.author_name || 'Système',
+    createdAt: row.created_at,
+    deletedAt: row.deleted_at || null,
+    deletedByName: row.deleted_by_name || null,
+    classificationId: row.classification_id,
+    classificationName: row.classification_name,
+    yearId: row.year_id,
+    yearLabel: row.year_label,
+    monthId: row.month_id,
+    monthLabel: row.month_label,
+    companyId: row.company_id,
+    companyName: row.company_name,
+    subCompanyName: row.sub_company_name,
+  };
+}
+
+const DOC_SELECT_JOIN = `
+  SELECT
+    d.*,
+    dt.label as document_type_label,
+    dt.color as document_type_color,
+    sc.name as sub_company_name,
+    c.id as company_id,
+    c.name as company_name,
+    m.id as month_id,
+    m.label as month_label,
+    y.id as year_id,
+    y.label as year_label,
+    gc.id as classification_id,
+    gc.name as classification_name
+  FROM documents d
+  JOIN document_types dt ON dt.id = d.document_type_id
+  JOIN sub_companies sc ON sc.id = d.sub_company_id
+  JOIN companies c ON c.id = sc.company_id
+  JOIN months m ON m.id = c.month_id
+  JOIN years y ON y.id = m.year_id
+  JOIN ged_classifications gc ON gc.id = y.classification_id
+`;
+
+function getDocumentTypes(): DocumentTypeItem[] {
+  const rows = db
+    .prepare(
+      `SELECT dt.*,
+        (SELECT COUNT(*) FROM documents d WHERE d.document_type_id = dt.id AND d.deleted_at IS NULL) as document_count
+       FROM document_types dt
+       ORDER BY dt.sort_order ASC, dt.label ASC`
+    )
+    .all() as any[];
+
+  return rows.map((r) => ({
+    id: r.id,
+    label: r.label,
+    color: r.color,
+    isSystem: Boolean(r.is_system),
+    sortOrder: Number(r.sort_order),
+    documentCount: Number(r.document_count || 0),
+  }));
+}
+
+function getScopedClassifications(user: UserProfile): GedClassification[] {
+  const classifications = db
+    .prepare('SELECT * FROM ged_classifications ORDER BY sort_order ASC, created_at ASC, name ASC')
+    .all() as any[];
+  const years = db.prepare('SELECT * FROM years ORDER BY label DESC').all() as any[];
+  const months = db.prepare('SELECT * FROM months ORDER BY month_number ASC').all() as any[];
+  const companies = db.prepare('SELECT * FROM companies ORDER BY name ASC').all() as any[];
+  const subCompanies = db
+    .prepare(
+      `SELECT sc.*,
+        (SELECT COUNT(*) FROM documents d WHERE d.sub_company_id = sc.id AND d.deleted_at IS NULL) as doc_count
+       FROM sub_companies sc
+       ORDER BY sc.name ASC`
+    )
+    .all() as any[];
+
+  const subByCompany = new Map<string, SubCompanyNode[]>();
+  for (const sc of subCompanies) {
+    if (!canAccessSubCompany(user, sc.company_id, sc.id)) continue;
+    const list = subByCompany.get(sc.company_id) || [];
+    list.push({
+      id: sc.id,
+      companyId: sc.company_id,
+      name: sc.name,
+      documentCount: Number(sc.doc_count || 0),
+    });
+    subByCompany.set(sc.company_id, list);
+  }
+
+  const companyByMonth = new Map<string, CompanyNode[]>();
+  for (const c of companies) {
+    const allowedSubs = subByCompany.get(c.id) || [];
+    const explicitlyAllowedCompany =
+      user.isAdmin || user.scopeMode === 'all' || user.allowedCompanyIds.includes(c.id);
+    if (!explicitlyAllowedCompany && allowedSubs.length === 0) continue;
+    const list = companyByMonth.get(c.month_id) || [];
+    list.push({
+      id: c.id,
+      monthId: c.month_id,
+      name: c.name,
+      subCompanies: allowedSubs,
+    });
+    companyByMonth.set(c.month_id, list);
+  }
+
+  const monthByYear = new Map<string, MonthNode[]>();
+  for (const m of months) {
+    const allowedCompanies = companyByMonth.get(m.id) || [];
+    if (user.scopeMode === 'restricted' && !user.isAdmin && allowedCompanies.length === 0) continue;
+    const list = monthByYear.get(m.year_id) || [];
+    list.push({
+      id: m.id,
+      yearId: m.year_id,
+      monthNumber: Number(m.month_number),
+      label: m.label,
+      companies: allowedCompanies,
+    });
+    monthByYear.set(m.year_id, list);
+  }
+
+  const classificationNameById = new Map<string, string>(classifications.map((c) => [c.id, c.name]));
+  const yearsByClassification = new Map<string, YearNode[]>();
+  for (const y of years) {
+    const allowedMonths = monthByYear.get(y.id) || [];
+    if (user.scopeMode === 'restricted' && !user.isAdmin && allowedMonths.length === 0) continue;
+    const clsId = y.classification_id || 'cls_default';
+    const list = yearsByClassification.get(clsId) || [];
+    list.push({
+      id: y.id,
+      classificationId: clsId,
+      classificationName: classificationNameById.get(clsId) || 'Classeur principal',
+      label: y.label,
+      months: allowedMonths,
+    });
+    yearsByClassification.set(clsId, list);
+  }
+
+  const result: GedClassification[] = [];
+  for (const cls of classifications) {
+    const clsYears = yearsByClassification.get(cls.id) || [];
+    if (user.scopeMode === 'restricted' && !user.isAdmin && clsYears.length === 0) continue;
+    result.push({
+      id: cls.id,
+      name: cls.name,
+      sortOrder: Number(cls.sort_order || 0),
+      createdAt: cls.created_at,
+      years: clsYears,
+    });
+  }
+  return result;
+}
+
+function getScopedTree(user: UserProfile): YearNode[] {
+  return getScopedClassifications(user).flatMap((cls) => cls.years);
+}
+
+// Multer staging storage for documents (strict extension check; moved to hierarchical /data/uploads after validation)
+const documentUpload = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, TMP_UPLOADS_DIR),
+    filename: (_req, file, cb) => {
+      const ext = path.extname(file.originalname || '').toLowerCase();
+      cb(null, `${crypto.randomUUID()}${ext}`);
+    },
+  }),
+  limits: { fileSize: 25 * 1024 * 1024, files: 20 },
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    if (!ALLOWED_DOC_EXTENSIONS.has(ext)) {
+      cb(new Error('Format de fichier non pris en charge. Formats acceptés : PDF, JPG, PNG, WEBP, TXT, DOC, DOCX.'));
+      return;
+    }
+    cb(null, true);
+  },
+});
+
+// Multer storage for brand assets (raster images only)
+const brandUpload = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, BRAND_DIR),
+    filename: (_req, file, cb) => {
+      const ext = path.extname(file.originalname || '').toLowerCase();
+      cb(null, `${crypto.randomUUID()}${ext}`);
+    },
+  }),
+  limits: { fileSize: 5 * 1024 * 1024, files: 1 },
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    if (!ALLOWED_BRAND_EXTENSIONS.has(ext)) {
+      cb(new Error('Format d’image non autorisé pour le logo/favicon (PNG, JPG, WEBP, ICO uniquement).'));
+      return;
+    }
+    cb(null, true);
+  },
+});
+
+function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+  if (!token) {
+    res.status(401).json({ error: 'Authentification requise.' });
+    return;
+  }
+  const sessionRow = db
+    .prepare(
+      `SELECT s.token, s.expires_at, u.*
+       FROM sessions s
+       JOIN users u ON u.id = s.user_id
+       WHERE s.token = ?`
+    )
+    .get(token) as any;
+
+  if (!sessionRow) {
+    res.status(401).json({ error: 'Session invalide ou expirée.' });
+    return;
+  }
+  if (new Date(sessionRow.expires_at).getTime() < Date.now()) {
+    db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+    res.status(401).json({ error: 'Session expirée. Veuillez vous reconnecter.' });
+    return;
+  }
+  if (!sessionRow.is_active) {
+    res.status(403).json({ error: 'Ce compte utilisateur est désactivé.' });
+    return;
+  }
+
+  req.user = parseUserRow(sessionRow);
+  req.authToken = token;
+  next();
+}
+
+function requirePermission(perm: keyof UserPermissions) {
+  return (req: AuthedRequest, res: Response, next: NextFunction): void => {
+    if (!req.user) {
+      res.status(401).json({ error: 'Authentification requise.' });
+      return;
+    }
+    if (req.user.isAdmin || req.user.permissions[perm]) {
+      next();
+      return;
+    }
+    res.status(403).json({ error: 'Vous ne disposez pas des droits nécessaires pour cette action.' });
+  };
+}
+
+function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction): void {
+  if (!req.user?.isAdmin) {
+    res.status(403).json({ error: 'Accès réservé aux administrateurs.' });
+    return;
+  }
+  next();
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '5mb' }));
+
+  // Public white-label configuration & document types
+  app.get('/api/brand/public', (_req, res) => {
+    res.json({
+      brand: getBrandSettings(),
+      documentTypes: getDocumentTypes(),
+    });
+  });
+
+  // Public brand logo / favicon asset serving (confined to BRAND_DIR)
+  app.get('/api/brand/asset/:filename', (req, res) => {
+    const filePath = resolveConfinedPath(BRAND_DIR, req.params.filename);
+    if (!filePath || !fs.existsSync(filePath)) {
+      res.status(404).json({ error: 'Ressource introuvable.' });
+      return;
+    }
+    const ext = path.extname(filePath).toLowerCase();
+    if (!ALLOWED_BRAND_EXTENSIONS.has(ext)) {
+      res.status(400).json({ error: 'Format non autorisé.' });
+      return;
+    }
+    res.setHeader('Content-Type', getSafeContentType(ext, 'image/png'));
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.sendFile(filePath);
+  });
+
+  // Authentication
+  app.post('/api/auth/login', (req, res) => {
+    const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+    if (!username || !password) {
+      res.status(400).json({ error: 'Veuillez renseigner votre identifiant et votre mot de passe.' });
+      return;
+    }
+
+    const row = db.prepare('SELECT * FROM users WHERE lower(username) = lower(?)').get(username) as any;
+    if (!row || !verifyPassword(password, row.password_hash)) {
+      res.status(401).json({ error: 'Identifiant ou mot de passe incorrect.' });
+      return;
+    }
+    if (!row.is_active) {
+      res.status(403).json({ error: 'Votre compte est désactivé. Contactez un administrateur.' });
+      return;
+    }
+
+    // Purge expired sessions
+    db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(new Date().toISOString());
+
+    const token = crypto.randomBytes(32).toString('hex');
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + 24 * 60 * 60 * 1000).toISOString();
+    db.prepare('INSERT INTO sessions (token, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)').run(
+      token,
+      row.id,
+      expiresAt,
+      now.toISOString()
+    );
+
+    recordAuditLog({
+      userId: row.id,
+      username: row.username,
+      userFullName: row.full_name,
+      action: 'auth.login',
+      actionLabel: 'Connexion',
+      category: 'auth',
+      targetType: 'session',
+      targetLabel: row.full_name,
+      details: `Rôle : ${row.role_label}`,
+    });
+
+    res.json({
+      token,
+      user: parseUserRow(row),
+      brand: getBrandSettings(),
+      documentTypes: getDocumentTypes(),
+    });
+  });
+
+  app.post('/api/auth/logout', requireAuth, (req: AuthedRequest, res) => {
+    if (req.authToken) {
+      db.prepare('DELETE FROM sessions WHERE token = ?').run(req.authToken);
+    }
+    if (req.user) {
+      recordAuditLog({
+        userId: req.user.id,
+        username: req.user.username,
+        userFullName: req.user.fullName,
+        action: 'auth.logout',
+        actionLabel: 'Déconnexion',
+        category: 'auth',
+        targetType: 'session',
+        targetLabel: req.user.fullName,
+      });
+    }
+    res.json({ ok: true });
+  });
+
+  app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
+    res.json({
+      user: req.user,
+      brand: getBrandSettings(),
+      documentTypes: getDocumentTypes(),
+    });
+  });
+
+  // Dashboard statistics (scoped to user's permitted companies/sub-companies)
+  app.get('/api/dashboard', requireAuth, (req: AuthedRequest, res) => {
+    purgeExpiredTrashDocuments();
+    const user = req.user!;
+    const allActiveRows = db
+      .prepare(`${DOC_SELECT_JOIN} WHERE d.deleted_at IS NULL ORDER BY d.created_at DESC`)
+      .all() as any[];
+
+    const scopedActive = allActiveRows
+      .filter((r) => canAccessSubCompany(user, r.company_id, r.sub_company_id))
+      .map(mapDocumentRow);
+
+    const allTrashRows = db
+      .prepare(`${DOC_SELECT_JOIN} WHERE d.deleted_at IS NOT NULL`)
+      .all() as any[];
+    const trashCount = allTrashRows.filter((r) => canAccessSubCompany(user, r.company_id, r.sub_company_id)).length;
+
+    const totalSizeBytes = scopedActive.reduce((acc, d) => acc + d.sizeBytes, 0);
+
+    const types = getDocumentTypes();
+    const byTypeMap = new Map<string, { typeId: string; label: string; color: string; count: number; sizeBytes: number }>();
+    for (const t of types) {
+      byTypeMap.set(t.id, { typeId: t.id, label: t.label, color: t.color, count: 0, sizeBytes: 0 });
+    }
+    for (const doc of scopedActive) {
+      const bucket = byTypeMap.get(doc.documentTypeId);
+      if (bucket) {
+        bucket.count += 1;
+        bucket.sizeBytes += doc.sizeBytes;
+      }
+    }
+
+    const formatCounts: Record<DocumentFormat, number> = { pdf: 0, image: 0, text: 0 };
+    for (const doc of scopedActive) {
+      formatCounts[doc.format] = (formatCounts[doc.format] || 0) + 1;
+    }
+
+    const tree = getScopedTree(user);
+    const companySet = new Set<string>();
+    const subCompanySet = new Set<string>();
+    for (const y of tree) {
+      for (const m of y.months) {
+        for (const c of m.companies) {
+          companySet.add(c.id);
+          for (const sc of c.subCompanies) {
+            subCompanySet.add(sc.id);
+          }
+        }
+      }
+    }
+
+    res.json({
+      totalDocuments: scopedActive.length,
+      totalSizeBytes,
+      totalCompanies: companySet.size,
+      totalSubCompanies: subCompanySet.size,
+      trashCount,
+      byType: Array.from(byTypeMap.values()),
+      byFormat: [
+        { format: 'pdf', count: formatCounts.pdf },
+        { format: 'image', count: formatCounts.image },
+        { format: 'text', count: formatCounts.text },
+      ],
+      recentDocuments: scopedActive.slice(0, 8),
+    });
+  });
+
+  // Strict Folder Tree & Classeurs
+  app.get('/api/tree', requireAuth, (req: AuthedRequest, res) => {
+    purgeExpiredTrashDocuments();
+    const classifications = getScopedClassifications(req.user!);
+    res.json({
+      classifications,
+      tree: classifications.flatMap((c) => c.years),
+    });
+  });
+
+  // Export complete accessible folder hierarchy and active documents as a streamed ZIP archive
+  app.get('/api/export/zip', requireAuth, async (req: AuthedRequest, res) => {
+    const user = req.user!;
+    if (!user.isAdmin && (!user.permissions.download || !user.permissions.read)) {
+      res.status(403).json({ error: 'Vous n’avez pas l’autorisation d’exporter l’arborescence et les documents.' });
+      return;
+    }
+
+    purgeExpiredTrashDocuments();
+    const classifications = getScopedClassifications(user);
+
+    const activeDocRows = db
+      .prepare(
+        `SELECT id, sub_company_id, title, original_filename, stored_filename
+         FROM documents
+         WHERE deleted_at IS NULL
+         ORDER BY created_at ASC`
+      )
+      .all() as Array<{
+      id: string;
+      sub_company_id: string;
+      title: string;
+      original_filename: string;
+      stored_filename: string;
+    }>;
+
+    const docsBySubCompany = new Map<string, typeof activeDocRows>();
+    for (const row of activeDocRows) {
+      const list = docsBySubCompany.get(row.sub_company_id) || [];
+      list.push(row);
+      docsBySubCompany.set(row.sub_company_id, list);
+    }
+
+    const brand = getBrandSettings();
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}h${pad(now.getMinutes())}`;
+    const appSlug = sanitizeFsSegment(brand.appName || 'Arch', 'Arch').replace(/\s+/g, '_');
+    const zipFilename = sanitizeDownloadFilename(`arborescence_${appSlug}_${stamp}.zip`);
+
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Disposition', `attachment; filename="${zipFilename}"`);
+
+    const zipfile = new yazl.ZipFile();
+    zipfile.outputStream.on('error', (err: Error) => {
+      console.error('ZIP export stream error:', err);
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Erreur lors de la création de l’archive ZIP.' });
+      } else {
+        res.end();
+      }
+    });
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        zipfile.outputStream.unpipe(res);
+      }
+    });
+
+    zipfile.outputStream.pipe(res);
+
+    const addedDirs = new Set<string>();
+    const usedFileEntriesLower = new Set<string>();
+    let folderCount = 0;
+    let fileCount = 0;
+
+    const ensureZipDir = (segments: string[]) => {
+      const safeSegments = segments.map((s) => sanitizeFsSegment(s, 'Dossier'));
+      const dirKey = safeSegments.join('/');
+      if (!addedDirs.has(dirKey)) {
+        addedDirs.add(dirKey);
+        zipfile.addEmptyDirectory(dirKey);
+        folderCount++;
+      }
+      return safeSegments;
+    };
+
+    const allocateUniqueZipEntry = (folderSegments: string[], preferredName: string, fallbackExt: string): string => {
+      const cleanName = sanitizeUploadFilename(preferredName, fallbackExt);
+      const ext = path.extname(cleanName);
+      const base = ext ? cleanName.slice(0, -ext.length) : cleanName;
+
+      let candidate = `${folderSegments.join('/')}/${cleanName}`;
+      let counter = 2;
+      while (usedFileEntriesLower.has(candidate.toLowerCase()) && counter < 1000) {
+        candidate = `${folderSegments.join('/')}/${base} (${counter})${ext}`;
+        counter++;
+      }
+      if (usedFileEntriesLower.has(candidate.toLowerCase())) {
+        candidate = `${folderSegments.join('/')}/${base}_${crypto.randomUUID().slice(0, 6)}${ext}`;
+      }
+      usedFileEntriesLower.add(candidate.toLowerCase());
+      return candidate;
+    };
+
+    for (const cls of classifications) {
+      const clsSeg = sanitizeFsSegment(cls.name, 'Classeur');
+      ensureZipDir([clsSeg]);
+
+      for (const year of cls.years) {
+        const yearSeg = sanitizeFsSegment(year.label, 'Annee');
+        ensureZipDir([clsSeg, yearSeg]);
+
+        for (const month of year.months) {
+          const monthSeg = sanitizeFsSegment(month.label, 'Mois');
+          ensureZipDir([clsSeg, yearSeg, monthSeg]);
+
+          for (const company of month.companies) {
+            const compSeg = sanitizeFsSegment(company.name, 'Entreprise');
+            ensureZipDir([clsSeg, yearSeg, monthSeg, compSeg]);
+
+            for (const sub of company.subCompanies) {
+              const subSeg = sanitizeFsSegment(sub.name, 'Groupe');
+              const folderSegments = ensureZipDir([clsSeg, yearSeg, monthSeg, compSeg, subSeg]);
+              const docs = docsBySubCompany.get(sub.id) || [];
+
+              for (const doc of docs) {
+                const fullPath = resolveConfinedUploadPath(doc.stored_filename);
+                if (!fullPath || !fs.existsSync(fullPath)) continue;
+                try {
+                  if (!fs.lstatSync(fullPath).isFile()) continue;
+                } catch {
+                  continue;
+                }
+                const ext = path.extname(doc.original_filename || doc.stored_filename || '').toLowerCase();
+                const preferred = doc.original_filename || `${doc.title || 'document'}${ext}`;
+                const entryPath = allocateUniqueZipEntry(folderSegments, preferred, ext);
+                zipfile.addFile(fullPath, entryPath);
+                fileCount++;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    recordAuditLog({
+      userId: user.id,
+      username: user.username,
+      userFullName: user.fullName,
+      action: 'structure.export_zip',
+      actionLabel: 'Export ZIP de l’arborescence',
+      category: 'structure',
+      targetType: 'archive',
+      targetLabel: zipFilename,
+      details: `${folderCount} dossier(s) · ${fileCount} document(s)`,
+    });
+
+    zipfile.end();
+  });
+
+  app.get('/api/classifications', requireAuth, (req: AuthedRequest, res) => {
+    res.json({ classifications: getScopedClassifications(req.user!) });
+  });
+
+  app.post('/api/classifications', requireAuth, requirePermission('manageStructure'), (req: AuthedRequest, res) => {
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    if (name.length < 2 || name.length > 80) {
+      res.status(400).json({ error: 'Le nom du classeur doit contenir entre 2 et 80 caractères.' });
+      return;
+    }
+    const dup = db.prepare('SELECT id FROM ged_classifications WHERE lower(name) = lower(?)').get(name);
+    if (dup) {
+      res.status(409).json({ error: `Le classeur « ${name} » existe déjà.` });
+      return;
+    }
+    const maxOrder = (db.prepare('SELECT MAX(sort_order) as m FROM ged_classifications').get() as any)?.m ?? 0;
+    const id = createId('cls');
+    const now = new Date().toISOString();
+    db.prepare('INSERT INTO ged_classifications (id, name, sort_order, created_at) VALUES (?, ?, ?, ?)').run(
+      id,
+      name,
+      Number(maxOrder) + 1,
+      now
+    );
+    syncUploadDirectoryTree();
+    recordAuditLog({
+      userId: req.user!.id,
+      username: req.user!.username,
+      userFullName: req.user!.fullName,
+      action: 'structure.classification_create',
+      actionLabel: 'Création de classeur',
+      category: 'structure',
+      targetType: 'classification',
+      targetId: id,
+      targetLabel: name,
+    });
+    res.status(201).json({
+      classification: { id, name, sortOrder: Number(maxOrder) + 1, createdAt: now, years: [] },
+    });
+  });
+
+  app.patch('/api/classifications/:id', requireAuth, requirePermission('manageStructure'), (req: AuthedRequest, res) => {
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    if (name.length < 2 || name.length > 80) {
+      res.status(400).json({ error: 'Le nom du classeur doit contenir entre 2 et 80 caractères.' });
+      return;
+    }
+    const prev = db.prepare('SELECT name FROM ged_classifications WHERE id = ?').get(req.params.id) as
+      | { name: string }
+      | undefined;
+    if (!prev) {
+      res.status(404).json({ error: 'Classeur introuvable.' });
+      return;
+    }
+    const dup = db
+      .prepare('SELECT id FROM ged_classifications WHERE lower(name) = lower(?) AND id != ?')
+      .get(name, req.params.id);
+    if (dup) {
+      res.status(409).json({ error: `Le classeur « ${name} » existe déjà.` });
+      return;
+    }
+    db.prepare('UPDATE ged_classifications SET name = ? WHERE id = ?').run(name, req.params.id);
+    syncUploadDirectoryTree();
+    recordAuditLog({
+      userId: req.user!.id,
+      username: req.user!.username,
+      userFullName: req.user!.fullName,
+      action: 'structure.classification_rename',
+      actionLabel: 'Renommage de classeur',
+      category: 'structure',
+      targetType: 'classification',
+      targetId: req.params.id,
+      targetLabel: name,
+      details: `Ancien nom : ${prev.name}`,
+    });
+    res.json({ id: req.params.id, name });
+  });
+
+  app.delete('/api/classifications/:id', requireAuth, requirePermission('manageStructure'), (req: AuthedRequest, res) => {
+    const total = (db.prepare('SELECT COUNT(*) as c FROM ged_classifications').get() as any)?.c ?? 0;
+    if (total <= 1) {
+      res.status(400).json({ error: 'Vous devez conserver au moins un classeur.' });
+      return;
+    }
+    const existing = db.prepare('SELECT name FROM ged_classifications WHERE id = ?').get(req.params.id) as
+      | { name: string }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Classeur introuvable.' });
+      return;
+    }
+    deleteDocumentsForSubtree('classification', req.params.id);
+    db.prepare('DELETE FROM ged_classifications WHERE id = ?').run(req.params.id);
+    syncUploadDirectoryTree();
+    recordAuditLog({
+      userId: req.user!.id,
+      username: req.user!.username,
+      userFullName: req.user!.fullName,
+      action: 'structure.classification_delete',
+      actionLabel: 'Suppression de classeur',
+      category: 'structure',
+      targetType: 'classification',
+      targetId: req.params.id,
+      targetLabel: existing.name,
+    });
+    res.json({ ok: true });
+  });
+
+  // Structure CRUD (Classeur -> Année -> Mois -> Entreprise -> Groupe)
+  app.post('/api/structure/years', requireAuth, requirePermission('manageStructure'), (req: AuthedRequest, res) => {
+    const label = typeof req.body?.label === 'string' ? req.body.label.trim() : '';
+    if (!/^\d{4}$/.test(label)) {
+      res.status(400).json({ error: 'Veuillez saisir une année valide sur 4 chiffres (ex. 2027).' });
+      return;
+    }
+    let classificationId = typeof req.body?.classificationId === 'string' ? req.body.classificationId.trim() : '';
+    let classificationName = 'Classeur principal';
+    if (classificationId) {
+      const clsExists = db.prepare('SELECT id, name FROM ged_classifications WHERE id = ?').get(classificationId) as
+        | { id: string; name: string }
+        | undefined;
+      if (!clsExists) {
+        res.status(404).json({ error: 'Classeur introuvable.' });
+        return;
+      }
+      classificationName = clsExists.name;
+    } else {
+      const firstCls = db
+        .prepare('SELECT id, name FROM ged_classifications ORDER BY sort_order ASC, created_at ASC LIMIT 1')
+        .get() as { id: string; name: string } | undefined;
+      if (!firstCls) {
+        res.status(400).json({ error: 'Aucun classeur disponible.' });
+        return;
+      }
+      classificationId = firstCls.id;
+      classificationName = firstCls.name;
+    }
+
+    const existing = db
+      .prepare('SELECT id FROM years WHERE classification_id = ? AND label = ?')
+      .get(classificationId, label);
+    if (existing) {
+      res.status(409).json({ error: `L’année ${label} existe déjà dans ce classeur.` });
+      return;
+    }
+    const id = createId('yr');
+    const nowIso = new Date().toISOString();
+    const createdMonths: Array<{ id: string; yearId: string; monthNumber: number; label: string }> = [];
+
+    const insertYearWithMonths = db.transaction(() => {
+      db.prepare('INSERT INTO years (id, classification_id, label, created_at) VALUES (?, ?, ?, ?)').run(
+        id,
+        classificationId,
+        label,
+        nowIso
+      );
+      const insertMonthStmt = db.prepare(
+        'INSERT INTO months (id, year_id, month_number, label, created_at) VALUES (?, ?, ?, ?, ?)'
+      );
+      for (const m of FRENCH_MONTHS_SERVER) {
+        const monthId = createId('mo');
+        insertMonthStmt.run(monthId, id, m.number, m.label, nowIso);
+        createdMonths.push({ id: monthId, yearId: id, monthNumber: m.number, label: m.label });
+      }
+    });
+    insertYearWithMonths();
+    syncUploadDirectoryTree();
+
+    recordAuditLog({
+      userId: req.user!.id,
+      username: req.user!.username,
+      userFullName: req.user!.fullName,
+      action: 'structure.year_create',
+      actionLabel: 'Création d’année',
+      category: 'structure',
+      targetType: 'year',
+      targetId: id,
+      targetLabel: label,
+      details: `Classeur : ${classificationName} · 12 mois créés automatiquement`,
+    });
+    res.status(201).json({ id, classificationId, label, months: createdMonths });
+  });
+
+  app.patch('/api/structure/years/:id', requireAuth, requirePermission('manageStructure'), (req: AuthedRequest, res) => {
+    const label = typeof req.body?.label === 'string' ? req.body.label.trim() : '';
+    if (!/^\d{4}$/.test(label)) {
+      res.status(400).json({ error: 'Veuillez saisir une année valide sur 4 chiffres.' });
+      return;
+    }
+    const current = db.prepare('SELECT classification_id, label FROM years WHERE id = ?').get(req.params.id) as
+      | { classification_id: string; label: string }
+      | undefined;
+    if (!current) {
+      res.status(404).json({ error: 'Année introuvable.' });
+      return;
+    }
+    const dup = db
+      .prepare('SELECT id FROM years WHERE classification_id = ? AND label = ? AND id != ?')
+      .get(current.classification_id, label, req.params.id);
+    if (dup) {
+      res.status(409).json({ error: `L’année ${label} existe déjà dans ce classeur.` });
+      return;
+    }
+    db.prepare('UPDATE years SET label = ? WHERE id = ?').run(label, req.params.id);
+    syncUploadDirectoryTree();
+    recordAuditLog({
+      userId: req.user!.id,
+      username: req.user!.username,
+      userFullName: req.user!.fullName,
+      action: 'structure.year_rename',
+      actionLabel: 'Renommage d’année',
+      category: 'structure',
+      targetType: 'year',
+      targetId: req.params.id,
+      targetLabel: label,
+      details: `Ancienne valeur : ${current.label}`,
+    });
+    res.json({ id: req.params.id, label });
+  });
+
+  app.delete('/api/structure/years/:id', requireAuth, requirePermission('manageStructure'), (req: AuthedRequest, res) => {
+    const existing = db.prepare('SELECT label FROM years WHERE id = ?').get(req.params.id) as
+      | { label: string }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Année introuvable.' });
+      return;
+    }
+    deleteDocumentsForSubtree('year', req.params.id);
+    db.prepare('DELETE FROM years WHERE id = ?').run(req.params.id);
+    syncUploadDirectoryTree();
+    recordAuditLog({
+      userId: req.user!.id,
+      username: req.user!.username,
+      userFullName: req.user!.fullName,
+      action: 'structure.year_delete',
+      actionLabel: 'Suppression d’année',
+      category: 'structure',
+      targetType: 'year',
+      targetId: req.params.id,
+      targetLabel: existing.label,
+    });
+    res.json({ ok: true });
+  });
+
+  app.post('/api/structure/months', requireAuth, requirePermission('manageStructure'), (req: AuthedRequest, res) => {
+    const yearId = typeof req.body?.yearId === 'string' ? req.body.yearId : '';
+    const monthNumber = Number(req.body?.monthNumber);
+    const label = typeof req.body?.label === 'string' ? req.body.label.trim() : '';
+    if (!yearId || !Number.isInteger(monthNumber) || monthNumber < 1 || monthNumber > 12 || !label) {
+      res.status(400).json({ error: 'Année et mois valides requis.' });
+      return;
+    }
+    const dup = db.prepare('SELECT id FROM months WHERE year_id = ? AND month_number = ?').get(yearId, monthNumber);
+    if (dup) {
+      res.status(409).json({ error: `Le mois ${label} existe déjà dans cette année.` });
+      return;
+    }
+    const id = createId('mo');
+    db.prepare('INSERT INTO months (id, year_id, month_number, label, created_at) VALUES (?, ?, ?, ?, ?)').run(
+      id,
+      yearId,
+      monthNumber,
+      label,
+      new Date().toISOString()
+    );
+    syncUploadDirectoryTree();
+    recordAuditLog({
+      userId: req.user!.id,
+      username: req.user!.username,
+      userFullName: req.user!.fullName,
+      action: 'structure.month_create',
+      actionLabel: 'Ajout de mois',
+      category: 'structure',
+      targetType: 'month',
+      targetId: id,
+      targetLabel: label,
+    });
+    res.status(201).json({ id, yearId, monthNumber, label });
+  });
+
+  app.patch('/api/structure/months/:id', requireAuth, requirePermission('manageStructure'), (req: AuthedRequest, res) => {
+    const label = typeof req.body?.label === 'string' ? req.body.label.trim() : '';
+    if (!label) {
+      res.status(400).json({ error: 'Libellé de mois requis.' });
+      return;
+    }
+    const result = db.prepare('UPDATE months SET label = ? WHERE id = ?').run(label, req.params.id);
+    if (result.changes === 0) {
+      res.status(404).json({ error: 'Mois introuvable.' });
+      return;
+    }
+    syncUploadDirectoryTree();
+    recordAuditLog({
+      userId: req.user!.id,
+      username: req.user!.username,
+      userFullName: req.user!.fullName,
+      action: 'structure.month_rename',
+      actionLabel: 'Renommage de mois',
+      category: 'structure',
+      targetType: 'month',
+      targetId: req.params.id,
+      targetLabel: label,
+    });
+    res.json({ id: req.params.id, label });
+  });
+
+  app.delete('/api/structure/months/:id', requireAuth, requirePermission('manageStructure'), (req: AuthedRequest, res) => {
+    const existing = db.prepare('SELECT label FROM months WHERE id = ?').get(req.params.id) as
+      | { label: string }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Mois introuvable.' });
+      return;
+    }
+    deleteDocumentsForSubtree('month', req.params.id);
+    db.prepare('DELETE FROM months WHERE id = ?').run(req.params.id);
+    syncUploadDirectoryTree();
+    recordAuditLog({
+      userId: req.user!.id,
+      username: req.user!.username,
+      userFullName: req.user!.fullName,
+      action: 'structure.month_delete',
+      actionLabel: 'Suppression de mois',
+      category: 'structure',
+      targetType: 'month',
+      targetId: req.params.id,
+      targetLabel: existing.label,
+    });
+    res.json({ ok: true });
+  });
+
+  app.post('/api/structure/companies', requireAuth, requirePermission('manageStructure'), (req: AuthedRequest, res) => {
+    const monthId = typeof req.body?.monthId === 'string' ? req.body.monthId : '';
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    if (!monthId || name.length < 2) {
+      res.status(400).json({ error: 'Le nom de l’entreprise doit contenir au moins 2 caractères.' });
+      return;
+    }
+    const dup = db
+      .prepare('SELECT id FROM companies WHERE month_id = ? AND lower(name) = lower(?)')
+      .get(monthId, name);
+    if (dup) {
+      res.status(409).json({ error: `L’entreprise « ${name} » existe déjà dans ce mois.` });
+      return;
+    }
+    const id = createId('co');
+    db.prepare('INSERT INTO companies (id, month_id, name, created_at) VALUES (?, ?, ?, ?)').run(
+      id,
+      monthId,
+      name,
+      new Date().toISOString()
+    );
+    syncUploadDirectoryTree();
+    recordAuditLog({
+      userId: req.user!.id,
+      username: req.user!.username,
+      userFullName: req.user!.fullName,
+      action: 'structure.company_create',
+      actionLabel: 'Création d’entreprise',
+      category: 'structure',
+      targetType: 'company',
+      targetId: id,
+      targetLabel: name,
+    });
+    res.status(201).json({ id, monthId, name });
+  });
+
+  app.patch('/api/structure/companies/:id', requireAuth, requirePermission('manageStructure'), (req: AuthedRequest, res) => {
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    if (name.length < 2) {
+      res.status(400).json({ error: 'Le nom de l’entreprise doit contenir au moins 2 caractères.' });
+      return;
+    }
+    const result = db.prepare('UPDATE companies SET name = ? WHERE id = ?').run(name, req.params.id);
+    if (result.changes === 0) {
+      res.status(404).json({ error: 'Entreprise introuvable.' });
+      return;
+    }
+    syncUploadDirectoryTree();
+    recordAuditLog({
+      userId: req.user!.id,
+      username: req.user!.username,
+      userFullName: req.user!.fullName,
+      action: 'structure.company_rename',
+      actionLabel: 'Renommage d’entreprise',
+      category: 'structure',
+      targetType: 'company',
+      targetId: req.params.id,
+      targetLabel: name,
+    });
+    res.json({ id: req.params.id, name });
+  });
+
+  app.delete('/api/structure/companies/:id', requireAuth, requirePermission('manageStructure'), (req: AuthedRequest, res) => {
+    const existing = db.prepare('SELECT name FROM companies WHERE id = ?').get(req.params.id) as
+      | { name: string }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Entreprise introuvable.' });
+      return;
+    }
+    deleteDocumentsForSubtree('company', req.params.id);
+    db.prepare('DELETE FROM companies WHERE id = ?').run(req.params.id);
+    syncUploadDirectoryTree();
+    recordAuditLog({
+      userId: req.user!.id,
+      username: req.user!.username,
+      userFullName: req.user!.fullName,
+      action: 'structure.company_delete',
+      actionLabel: 'Suppression d’entreprise',
+      category: 'structure',
+      targetType: 'company',
+      targetId: req.params.id,
+      targetLabel: existing.name,
+    });
+    res.json({ ok: true });
+  });
+
+  app.post('/api/structure/sub-companies', requireAuth, requirePermission('manageStructure'), (req: AuthedRequest, res) => {
+    const companyId = typeof req.body?.companyId === 'string' ? req.body.companyId : '';
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    if (!companyId || name.length < 2) {
+      res.status(400).json({ error: 'Le nom du groupe doit contenir au moins 2 caractères.' });
+      return;
+    }
+    const dup = db
+      .prepare('SELECT id FROM sub_companies WHERE company_id = ? AND lower(name) = lower(?)')
+      .get(companyId, name);
+    if (dup) {
+      res.status(409).json({ error: `Le groupe « ${name} » existe déjà dans cette entreprise.` });
+      return;
+    }
+    const id = createId('sub');
+    db.prepare('INSERT INTO sub_companies (id, company_id, name, created_at) VALUES (?, ?, ?, ?)').run(
+      id,
+      companyId,
+      name,
+      new Date().toISOString()
+    );
+    syncUploadDirectoryTree();
+    recordAuditLog({
+      userId: req.user!.id,
+      username: req.user!.username,
+      userFullName: req.user!.fullName,
+      action: 'structure.sub_company_create',
+      actionLabel: 'Création de groupe',
+      category: 'structure',
+      targetType: 'sub_company',
+      targetId: id,
+      targetLabel: name,
+    });
+    res.status(201).json({ id, companyId, name });
+  });
+
+  app.patch('/api/structure/sub-companies/:id', requireAuth, requirePermission('manageStructure'), (req: AuthedRequest, res) => {
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    if (name.length < 2) {
+      res.status(400).json({ error: 'Le nom du groupe doit contenir au moins 2 caractères.' });
+      return;
+    }
+    const result = db.prepare('UPDATE sub_companies SET name = ? WHERE id = ?').run(name, req.params.id);
+    if (result.changes === 0) {
+      res.status(404).json({ error: 'Groupe introuvable.' });
+      return;
+    }
+    syncUploadDirectoryTree();
+    recordAuditLog({
+      userId: req.user!.id,
+      username: req.user!.username,
+      userFullName: req.user!.fullName,
+      action: 'structure.sub_company_rename',
+      actionLabel: 'Renommage de groupe',
+      category: 'structure',
+      targetType: 'sub_company',
+      targetId: req.params.id,
+      targetLabel: name,
+    });
+    res.json({ id: req.params.id, name });
+  });
+
+  app.delete('/api/structure/sub-companies/:id', requireAuth, requirePermission('manageStructure'), (req: AuthedRequest, res) => {
+    const existing = db.prepare('SELECT name FROM sub_companies WHERE id = ?').get(req.params.id) as
+      | { name: string }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Groupe introuvable.' });
+      return;
+    }
+    deleteDocumentsForSubtree('sub_company', req.params.id);
+    db.prepare('DELETE FROM sub_companies WHERE id = ?').run(req.params.id);
+    syncUploadDirectoryTree();
+    recordAuditLog({
+      userId: req.user!.id,
+      username: req.user!.username,
+      userFullName: req.user!.fullName,
+      action: 'structure.sub_company_delete',
+      actionLabel: 'Suppression de groupe',
+      category: 'structure',
+      targetType: 'sub_company',
+      targetId: req.params.id,
+      targetLabel: existing.name,
+    });
+    res.json({ ok: true });
+  });
+
+  // Search & list documents with combinable filters + server-side pagination & sorting
+  app.get('/api/documents', requireAuth, requirePermission('read'), (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const conditions: string[] = ['d.deleted_at IS NULL'];
+    const params: any[] = [];
+
+    const {
+      q,
+      classificationId,
+      yearId,
+      monthId,
+      companyId,
+      subCompanyId,
+      documentTypeId,
+      format,
+      dateFrom,
+      dateTo,
+      sortBy,
+      sortDir,
+    } = req.query;
+
+    if (typeof classificationId === 'string' && classificationId) {
+      conditions.push('gc.id = ?');
+      params.push(classificationId);
+    }
+    if (typeof yearId === 'string' && yearId) {
+      conditions.push('y.id = ?');
+      params.push(yearId);
+    }
+    if (typeof monthId === 'string' && monthId) {
+      conditions.push('m.id = ?');
+      params.push(monthId);
+    }
+    if (typeof companyId === 'string' && companyId) {
+      conditions.push('c.id = ?');
+      params.push(companyId);
+    }
+    if (typeof subCompanyId === 'string' && subCompanyId) {
+      conditions.push('sc.id = ?');
+      params.push(subCompanyId);
+    }
+    if (typeof documentTypeId === 'string' && documentTypeId) {
+      conditions.push('d.document_type_id = ?');
+      params.push(documentTypeId);
+    }
+    if (typeof format === 'string' && ['pdf', 'image', 'text'].includes(format)) {
+      conditions.push('d.format = ?');
+      params.push(format);
+    }
+    if (typeof dateFrom === 'string' && dateFrom) {
+      conditions.push('substr(d.created_at, 1, 10) >= ?');
+      params.push(dateFrom);
+    }
+    const tag = typeof req.query.tag === 'string' ? req.query.tag.trim() : '';
+    if (tag) {
+      conditions.push('lower(d.tags_json) LIKE ?');
+      params.push(`%${tag.toLowerCase()}%`);
+    }
+    if (typeof dateTo === 'string' && dateTo) {
+      conditions.push('substr(d.created_at, 1, 10) <= ?');
+      params.push(dateTo);
+    }
+    if (typeof q === 'string' && q.trim()) {
+      const like = `%${q.trim().toLowerCase()}%`;
+      conditions.push(
+        `(lower(d.title) LIKE ? OR lower(d.original_filename) LIKE ? OR lower(d.notes) LIKE ? OR lower(d.tags_json) LIKE ? OR lower(c.name) LIKE ? OR lower(sc.name) LIKE ? OR lower(dt.label) LIKE ?)`
+      );
+      params.push(like, like, like, like, like, like, like);
+    }
+
+    // Strict RBAC scope filtering directly in SQL so COUNT/LIMIT/OFFSET remain exact at 10-year scale
+    if (!user.isAdmin && user.scopeMode === 'restricted') {
+      const scopeParts: string[] = [];
+      if (user.allowedCompanyIds.length > 0) {
+        scopeParts.push(`c.id IN (${user.allowedCompanyIds.map(() => '?').join(',')})`);
+        params.push(...user.allowedCompanyIds);
+      }
+      if (user.allowedSubCompanyIds.length > 0) {
+        scopeParts.push(`sc.id IN (${user.allowedSubCompanyIds.map(() => '?').join(',')})`);
+        params.push(...user.allowedSubCompanyIds);
+      }
+      if (scopeParts.length === 0) {
+        res.json({
+          documents: [],
+          pagination: { page: 1, pageSize: 25, total: 0, totalPages: 1 },
+        });
+        return;
+      }
+      conditions.push(`(${scopeParts.join(' OR ')})`);
+    }
+
+    const whereClause = `WHERE ${conditions.join(' AND ')}`;
+    const dir = sortDir === 'asc' ? 'ASC' : 'DESC';
+    const orderExpr =
+      sortBy === 'title'
+        ? `lower(d.title) ${dir}, d.created_at DESC`
+        : sortBy === 'type'
+          ? `lower(dt.label) ${dir}, d.created_at DESC`
+          : `d.created_at ${dir}`;
+
+    const totalRow = db
+      .prepare(
+        `SELECT COUNT(*) AS total
+         FROM documents d
+         JOIN sub_companies sc ON sc.id = d.sub_company_id
+         JOIN companies c ON c.id = sc.company_id
+         JOIN months m ON m.id = c.month_id
+         JOIN years y ON y.id = m.year_id
+         JOIN ged_classifications gc ON gc.id = y.classification_id
+         JOIN document_types dt ON dt.id = d.document_type_id
+         ${whereClause}`
+      )
+      .get(...params) as { total: number };
+    const total = totalRow?.total ?? 0;
+
+    const rawPage = typeof req.query.page === 'string' ? Number.parseInt(req.query.page, 10) : 1;
+    const rawPageSize = typeof req.query.pageSize === 'string' ? Number.parseInt(req.query.pageSize, 10) : 25;
+    const pageSize = Math.min(100, Math.max(5, Number.isNaN(rawPageSize) ? 25 : rawPageSize));
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const page = Math.min(totalPages, Math.max(1, Number.isNaN(rawPage) ? 1 : rawPage));
+    const offset = (page - 1) * pageSize;
+
+    const sql = `${DOC_SELECT_JOIN} ${whereClause} ORDER BY ${orderExpr} LIMIT ? OFFSET ?`;
+    const rows = db.prepare(sql).all(...params, pageSize, offset) as any[];
+    const docs = rows.map(mapDocumentRow);
+
+    res.json({
+      documents: docs,
+      pagination: { page, pageSize, total, totalPages },
+    });
+  });
+
+  // Upload or save scanned documents (STRICTLY inside a sub-company)
+  app.post('/api/documents/upload', requireAuth, requirePermission('uploadScan'), (req: AuthedRequest, res) => {
+    documentUpload.array('files', 20)(req, res, (err) => {
+      if (err) {
+        res.status(400).json({ error: err.message || 'Erreur lors du téléversement.' });
+        return;
+      }
+
+      const files = (req.files as Express.Multer.File[]) || [];
+      const movedRelativePaths: string[] = [];
+      const cleanupFiles = () => {
+        for (const f of files) {
+          const p = resolveConfinedPath(TMP_UPLOADS_DIR, f.filename);
+          if (p && fs.existsSync(p)) {
+            try {
+              fs.unlinkSync(p);
+            } catch {
+              // ignore cleanup errors
+            }
+          }
+        }
+        for (const rel of movedRelativePaths) {
+          deleteUploadFileSafely(rel);
+        }
+      };
+
+      const subCompanyId = typeof req.body?.subCompanyId === 'string' ? req.body.subCompanyId.trim() : '';
+      const documentTypeId = typeof req.body?.documentTypeId === 'string' ? req.body.documentTypeId.trim() : '';
+
+      if (!subCompanyId) {
+        cleanupFiles();
+        res.status(400).json({
+          error: 'Règle métier : les documents ne peuvent être déposés qu’à l’intérieur d’un groupe.',
+        });
+        return;
+      }
+
+      const hierarchy = getSubCompanyHierarchy(subCompanyId);
+      if (!hierarchy) {
+        cleanupFiles();
+        res.status(404).json({ error: 'Groupe cible introuvable.' });
+        return;
+      }
+      if (!canAccessSubCompany(req.user!, hierarchy.companyId, hierarchy.subCompanyId)) {
+        cleanupFiles();
+        res.status(403).json({ error: 'Accès refusé pour ce groupe.' });
+        return;
+      }
+
+      const docType = db.prepare('SELECT id FROM document_types WHERE id = ?').get(documentTypeId);
+      if (!docType) {
+        cleanupFiles();
+        res.status(400).json({ error: 'Le type de document est obligatoire.' });
+        return;
+      }
+
+      if (files.length === 0) {
+        res.status(400).json({ error: 'Aucun fichier sélectionné.' });
+        return;
+      }
+
+      // Validate all file formats before moving into the hierarchical /data/uploads tree
+      const preparedMeta: Array<{ file: Express.Multer.File; ext: string; fmt: DocumentFormat }> = [];
+      for (const f of files) {
+        const ext = path.extname(f.originalname || '').toLowerCase();
+        const fmt = detectDocumentFormat(ext, f.mimetype);
+        if (!fmt) {
+          cleanupFiles();
+          res.status(400).json({ error: `Format non pris en charge pour ${f.originalname}.` });
+          return;
+        }
+        preparedMeta.push({ file: f, ext, fmt });
+      }
+
+      const customTitle = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+      const notes = typeof req.body?.notes === 'string' ? req.body.notes.trim() : '';
+      const tagsRaw = req.body?.tags;
+      let tags: Array<{ name: string; color: string }> = [];
+      if (typeof tagsRaw === 'string') {
+        try {
+          const parsed = JSON.parse(tagsRaw);
+          if (Array.isArray(parsed)) {
+            tags = parsed.map((t: any) => ({ name: String(t?.name || '').trim(), color: String(t?.color || '#3B82F6') })).filter((t: any) => t.name.length > 0);
+          } else {
+            tags = tagsRaw.split(',').map((t: string) => t.trim()).filter(Boolean).map((name: string) => ({ name, color: '#3B82F6' }));
+          }
+        } catch {
+          tags = tagsRaw.split(',').map((t: string) => t.trim()).filter(Boolean).map((name: string) => ({ name, color: '#3B82F6' }));
+        }
+      } else if (Array.isArray(tagsRaw)) {
+        tags = tagsRaw.map((t: any) => ({ name: String(t?.name || '').trim(), color: String(t?.color || '#3B82F6') })).filter((t: any) => t.name.length > 0);
+      }
+
+      const metadataRaw = req.body?.metadata;
+      let metadata: Record<string, string> = {};
+      if (typeof metadataRaw === 'string') {
+        try {
+          metadata = JSON.parse(metadataRaw);
+        } catch {
+          metadata = {};
+        }
+      } else if (metadataRaw && typeof metadataRaw === 'object' && !Array.isArray(metadataRaw)) {
+        metadata = metadataRaw;
+      }
+
+      const now = new Date().toISOString();
+      const createdIds: string[] = [];
+
+      const insertStmt = db.prepare(
+        `INSERT INTO documents (
+          id, sub_company_id, title, original_filename, stored_filename, format, mime_type,
+          size_bytes, document_type_id, tags_json, metadata_json, notes, author_id, author_name, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+
+      try {
+        for (let i = 0; i < preparedMeta.length; i++) {
+          const { file: f, ext, fmt } = preparedMeta[i];
+          const stagedPath = resolveConfinedPath(TMP_UPLOADS_DIR, f.filename);
+          const allocated = allocateUniqueUploadFilePath(subCompanyId, f.originalname || f.filename, ext);
+          if (!stagedPath || !fs.existsSync(stagedPath) || !allocated) {
+            throw new Error('Chemin de stockage invalide.');
+          }
+          moveFileSafely(stagedPath, allocated.fullPath);
+          movedRelativePaths.push(allocated.storedRelativePath);
+
+          const docId = createId('doc');
+          const baseName = path.basename(f.originalname, ext);
+          const finalTitle =
+            customTitle && preparedMeta.length === 1
+              ? customTitle
+              : customTitle && preparedMeta.length > 1
+                ? `${customTitle} (${i + 1})`
+                : baseName;
+
+          insertStmt.run(
+            docId,
+            subCompanyId,
+            finalTitle,
+            f.originalname,
+            allocated.storedRelativePath,
+            fmt,
+            getSafeContentType(ext, f.mimetype),
+            f.size,
+            documentTypeId,
+            JSON.stringify(tags),
+            JSON.stringify(metadata),
+            notes,
+            req.user!.id,
+            req.user!.fullName,
+            now
+          );
+          createdIds.push(docId);
+        }
+      } catch (moveErr) {
+        if (createdIds.length > 0) {
+          const delDoc = db.prepare('DELETE FROM documents WHERE id = ?');
+          for (const id of createdIds) delDoc.run(id);
+        }
+        cleanupFiles();
+        console.error('Upload move error:', moveErr);
+        res.status(500).json({ error: 'Erreur lors de l’enregistrement du fichier sur le stockage.' });
+        return;
+      }
+
+      const placeholders = createdIds.map(() => '?').join(',');
+      const createdRows = db
+        .prepare(`${DOC_SELECT_JOIN} WHERE d.id IN (${placeholders})`)
+        .all(...createdIds) as any[];
+
+      for (const created of createdRows) {
+        recordAuditLog({
+          userId: req.user!.id,
+          username: req.user!.username,
+          userFullName: req.user!.fullName,
+          action: 'document.upload',
+          actionLabel: 'Ajout de document',
+          category: 'document',
+          targetType: 'document',
+          targetId: created.id,
+          targetLabel: created.title,
+          details: `${created.company_name} / ${created.sub_company_name} (${created.document_type_label})`,
+        });
+      }
+
+      res.status(201).json({ documents: createdRows.map(mapDocumentRow) });
+    });
+  });
+
+  // Update document metadata
+  app.patch('/api/documents/:id', requireAuth, requirePermission('uploadScan'), (req: AuthedRequest, res) => {
+    const existing = db.prepare(`${DOC_SELECT_JOIN} WHERE d.id = ?`).get(req.params.id) as any;
+    if (!existing) {
+      res.status(404).json({ error: 'Document introuvable.' });
+      return;
+    }
+    if (!canAccessSubCompany(req.user!, existing.company_id, existing.sub_company_id)) {
+      res.status(403).json({ error: 'Accès refusé pour ce document.' });
+      return;
+    }
+
+    const title = typeof req.body?.title === 'string' && req.body.title.trim() ? req.body.title.trim() : existing.title;
+    const documentTypeId =
+      typeof req.body?.documentTypeId === 'string' && req.body.documentTypeId
+        ? req.body.documentTypeId
+        : existing.document_type_id;
+    const notes = typeof req.body?.notes === 'string' ? req.body.notes.trim() : existing.notes;
+    const tags = Array.isArray(req.body?.tags)
+      ? req.body.tags.map((t: any) => ({ name: String(t?.name || '').trim(), color: String(t?.color || '#3B82F6') })).filter((t: any) => t.name.length > 0)
+      : parseDocumentTags(existing.tags_json);
+
+    const metadata = req.body?.metadata && typeof req.body.metadata === 'object' && !Array.isArray(req.body.metadata)
+      ? req.body.metadata
+      : parseDocumentMetadata(existing.metadata_json);
+
+    const typeExists = db.prepare('SELECT id FROM document_types WHERE id = ?').get(documentTypeId);
+    if (!typeExists) {
+      res.status(400).json({ error: 'Type de document invalide.' });
+      return;
+    }
+
+    db.prepare('UPDATE documents SET title = ?, document_type_id = ?, notes = ?, tags_json = ?, metadata_json = ? WHERE id = ?').run(
+      title,
+      documentTypeId,
+      notes,
+      JSON.stringify(tags),
+      JSON.stringify(metadata),
+      req.params.id
+    );
+
+    const updated = db.prepare(`${DOC_SELECT_JOIN} WHERE d.id = ?`).get(req.params.id) as any;
+    recordAuditLog({
+      userId: req.user!.id,
+      username: req.user!.username,
+      userFullName: req.user!.fullName,
+      action: 'document.update',
+      actionLabel: 'Modification de document',
+      category: 'document',
+      targetType: 'document',
+      targetId: req.params.id,
+      targetLabel: title,
+      details: `${updated.company_name} / ${updated.sub_company_name}`,
+    });
+    res.json({ document: mapDocumentRow(updated) });
+  });
+
+  // Stream document binary safely for preview, print, or download
+  app.get('/api/documents/:id/file', requireAuth, (req: AuthedRequest, res) => {
+    const isDownload = req.query.download === '1';
+    const user = req.user!;
+
+    if (isDownload && !user.isAdmin && !user.permissions.download) {
+      res.status(403).json({ error: 'Vous n’avez pas l’autorisation de télécharger ce document.' });
+      return;
+    }
+    if (!isDownload && !user.isAdmin && !user.permissions.read && !user.permissions.print) {
+      res.status(403).json({ error: 'Vous n’avez pas l’autorisation de consulter ce document.' });
+      return;
+    }
+
+    const row = db.prepare(`${DOC_SELECT_JOIN} WHERE d.id = ?`).get(req.params.id) as any;
+    if (!row) {
+      res.status(404).json({ error: 'Document introuvable.' });
+      return;
+    }
+    if (!canAccessSubCompany(user, row.company_id, row.sub_company_id)) {
+      res.status(403).json({ error: 'Accès refusé pour ce document.' });
+      return;
+    }
+
+    const filePath = resolveConfinedUploadPath(row.stored_filename);
+    if (!filePath || !fs.existsSync(filePath)) {
+      res.status(404).json({ error: 'Fichier binaire introuvable sur le stockage.' });
+      return;
+    }
+
+    if (isDownload) {
+      recordAuditLog({
+        userId: user.id,
+        username: user.username,
+        userFullName: user.fullName,
+        action: 'document.download',
+        actionLabel: 'Téléchargement',
+        category: 'document',
+        targetType: 'document',
+        targetId: row.id,
+        targetLabel: row.title,
+        details: `${row.company_name} / ${row.sub_company_name}`,
+      });
+    }
+
+    const ext = path.extname(row.original_filename || row.stored_filename).toLowerCase();
+    const contentType = getSafeContentType(ext, row.mime_type);
+    const safeName = sanitizeDownloadFilename(row.original_filename);
+
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader(
+      'Content-Disposition',
+      `${isDownload ? 'attachment' : 'inline'}; filename="${safeName}"`
+    );
+    res.sendFile(filePath);
+  });
+
+  // Copy or Move documents across sub-companies (even across different years/months/companies)
+  app.post('/api/documents/clipboard', requireAuth, requirePermission('moveCopy'), (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const action = req.body?.action === 'copy' ? 'copy' : req.body?.action === 'move' ? 'move' : null;
+    const documentIds = Array.isArray(req.body?.documentIds)
+      ? req.body.documentIds.filter((id: unknown): id is string => typeof id === 'string')
+      : [];
+    const targetSubCompanyId = typeof req.body?.targetSubCompanyId === 'string' ? req.body.targetSubCompanyId : '';
+
+    if (!action || documentIds.length === 0 || !targetSubCompanyId) {
+      res.status(400).json({ error: 'Paramètres de copie/déplacement invalides.' });
+      return;
+    }
+
+    const targetHierarchy = getSubCompanyHierarchy(targetSubCompanyId);
+    if (!targetHierarchy) {
+      res.status(404).json({ error: 'Groupe de destination introuvable.' });
+      return;
+    }
+    if (!canAccessSubCompany(user, targetHierarchy.companyId, targetHierarchy.subCompanyId)) {
+      res.status(403).json({ error: 'Accès refusé pour le groupe de destination.' });
+      return;
+    }
+
+    const placeholders = documentIds.map(() => '?').join(',');
+    const sourceRows = db
+      .prepare(`${DOC_SELECT_JOIN} WHERE d.id IN (${placeholders}) AND d.deleted_at IS NULL`)
+      .all(...documentIds) as any[];
+
+    if (sourceRows.length === 0) {
+      res.status(404).json({ error: 'Aucun document valide trouvé.' });
+      return;
+    }
+
+    for (const row of sourceRows) {
+      if (!canAccessSubCompany(user, row.company_id, row.sub_company_id)) {
+        res.status(403).json({ error: `Accès refusé pour le document « ${row.title} ».` });
+        return;
+      }
+    }
+
+    const now = new Date().toISOString();
+    let affected = 0;
+
+    if (action === 'move') {
+      const updateStmt = db.prepare('UPDATE documents SET sub_company_id = ?, stored_filename = ? WHERE id = ?');
+      for (const row of sourceRows) {
+        if (row.sub_company_id === targetSubCompanyId) {
+          affected++;
+          continue;
+        }
+        const srcPath = resolveConfinedUploadPath(row.stored_filename);
+        const ext = path.extname(row.original_filename || row.stored_filename).toLowerCase();
+        const desiredName = row.original_filename || path.posix.basename(row.stored_filename);
+        const allocated = allocateUniqueUploadFilePath(targetSubCompanyId, desiredName, ext);
+        if (!allocated) continue;
+
+        if (srcPath && fs.existsSync(srcPath)) {
+          moveFileSafely(srcPath, allocated.fullPath);
+        }
+        updateStmt.run(targetSubCompanyId, allocated.storedRelativePath, row.id);
+        affected++;
+      }
+    } else {
+      const insertStmt = db.prepare(
+        `INSERT INTO documents (
+          id, sub_company_id, title, original_filename, stored_filename, format, mime_type,
+          size_bytes, document_type_id, tags_json, notes, author_id, author_name, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const row of sourceRows) {
+        const srcPath = resolveConfinedUploadPath(row.stored_filename);
+        if (!srcPath || !fs.existsSync(srcPath)) continue;
+        const ext = path.extname(row.original_filename || row.stored_filename).toLowerCase();
+        const desiredName = row.original_filename || path.posix.basename(row.stored_filename);
+        const allocated = allocateUniqueUploadFilePath(targetSubCompanyId, desiredName, ext);
+        if (!allocated) continue;
+        fs.copyFileSync(srcPath, allocated.fullPath);
+
+        const sameFolder = row.sub_company_id === targetSubCompanyId;
+        const copyTitle = sameFolder ? `${row.title} (Copie)` : row.title;
+
+        insertStmt.run(
+          createId('doc'),
+          targetSubCompanyId,
+          copyTitle,
+          row.original_filename,
+          allocated.storedRelativePath,
+          row.format,
+          row.mime_type,
+          row.size_bytes,
+          row.document_type_id,
+          row.tags_json,
+          row.notes,
+          user.id,
+          user.fullName,
+          now
+        );
+        affected++;
+      }
+    }
+
+    recordAuditLog({
+      userId: user.id,
+      username: user.username,
+      userFullName: user.fullName,
+      action: action === 'copy' ? 'document.copy' : 'document.move',
+      actionLabel: action === 'copy' ? 'Copie de document' : 'Déplacement de document',
+      category: 'document',
+      targetType: 'document',
+      targetId: sourceRows[0]?.id ?? null,
+      targetLabel: sourceRows.length === 1 ? sourceRows[0].title : `${affected} documents`,
+      details: `${affected} élément(s) ${action === 'copy' ? 'copié(s)' : 'déplacé(s)'}`,
+    });
+
+    res.json({ ok: true, action, affected });
+  });
+
+  // Soft delete documents -> Trash (Corbeille)
+  app.post('/api/documents/trash', requireAuth, requirePermission('trashManage'), (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const documentIds = Array.isArray(req.body?.documentIds)
+      ? req.body.documentIds.filter((id: unknown): id is string => typeof id === 'string')
+      : [];
+    if (documentIds.length === 0) {
+      res.status(400).json({ error: 'Aucun document sélectionné.' });
+      return;
+    }
+
+    const placeholders = documentIds.map(() => '?').join(',');
+    const rows = db
+      .prepare(`${DOC_SELECT_JOIN} WHERE d.id IN (${placeholders}) AND d.deleted_at IS NULL`)
+      .all(...documentIds) as any[];
+
+    const now = new Date().toISOString();
+    const stmt = db.prepare('UPDATE documents SET deleted_at = ?, deleted_by_name = ? WHERE id = ?');
+    let count = 0;
+
+    for (const row of rows) {
+      if (!canAccessSubCompany(user, row.company_id, row.sub_company_id)) continue;
+      stmt.run(now, user.fullName, row.id);
+      recordAuditLog({
+        userId: user.id,
+        username: user.username,
+        userFullName: user.fullName,
+        action: 'document.trash',
+        actionLabel: 'Mise à la corbeille',
+        category: 'document',
+        targetType: 'document',
+        targetId: row.id,
+        targetLabel: row.title,
+        details: `${row.company_name} / ${row.sub_company_name}`,
+      });
+      count++;
+    }
+
+    res.json({ ok: true, count, retentionDays: TRASH_RETENTION_DAYS });
+  });
+
+  // List Trash (server-side paginated)
+  app.get('/api/trash', requireAuth, (req: AuthedRequest, res) => {
+    purgeExpiredTrashDocuments();
+    const user = req.user!;
+    const conditions: string[] = ['d.deleted_at IS NOT NULL'];
+    const params: any[] = [];
+
+    if (!user.isAdmin && user.scopeMode === 'restricted') {
+      const scopeParts: string[] = [];
+      if (user.allowedCompanyIds.length > 0) {
+        scopeParts.push(`c.id IN (${user.allowedCompanyIds.map(() => '?').join(',')})`);
+        params.push(...user.allowedCompanyIds);
+      }
+      if (user.allowedSubCompanyIds.length > 0) {
+        scopeParts.push(`sc.id IN (${user.allowedSubCompanyIds.map(() => '?').join(',')})`);
+        params.push(...user.allowedSubCompanyIds);
+      }
+      if (scopeParts.length === 0) {
+        res.json({
+          documents: [],
+          pagination: { page: 1, pageSize: 25, total: 0, totalPages: 1 },
+          retentionDays: TRASH_RETENTION_DAYS,
+        });
+        return;
+      }
+      conditions.push(`(${scopeParts.join(' OR ')})`);
+    }
+
+    const whereClause = `WHERE ${conditions.join(' AND ')}`;
+    const totalRow = db
+      .prepare(
+        `SELECT COUNT(*) AS total
+         FROM documents d
+         JOIN sub_companies sc ON sc.id = d.sub_company_id
+         JOIN companies c ON c.id = sc.company_id
+         ${whereClause}`
+      )
+      .get(...params) as { total: number };
+    const total = totalRow?.total ?? 0;
+
+    const rawPage = typeof req.query.page === 'string' ? Number.parseInt(req.query.page, 10) : 1;
+    const rawPageSize = typeof req.query.pageSize === 'string' ? Number.parseInt(req.query.pageSize, 10) : 25;
+    const pageSize = Math.min(100, Math.max(5, Number.isNaN(rawPageSize) ? 25 : rawPageSize));
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const page = Math.min(totalPages, Math.max(1, Number.isNaN(rawPage) ? 1 : rawPage));
+    const offset = (page - 1) * pageSize;
+
+    const rows = db
+      .prepare(`${DOC_SELECT_JOIN} ${whereClause} ORDER BY d.deleted_at DESC LIMIT ? OFFSET ?`)
+      .all(...params, pageSize, offset) as any[];
+
+    res.json({
+      documents: rows.map(mapDocumentRow),
+      pagination: { page, pageSize, total, totalPages },
+      retentionDays: TRASH_RETENTION_DAYS,
+    });
+  });
+
+  // Restore from Trash
+  app.post('/api/trash/restore', requireAuth, requirePermission('trashManage'), (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const documentIds = Array.isArray(req.body?.documentIds)
+      ? req.body.documentIds.filter((id: unknown): id is string => typeof id === 'string')
+      : [];
+    if (documentIds.length === 0) {
+      res.status(400).json({ error: 'Aucun document sélectionné.' });
+      return;
+    }
+
+    const placeholders = documentIds.map(() => '?').join(',');
+    const rows = db
+      .prepare(`${DOC_SELECT_JOIN} WHERE d.id IN (${placeholders}) AND d.deleted_at IS NOT NULL`)
+      .all(...documentIds) as any[];
+
+    const stmt = db.prepare('UPDATE documents SET deleted_at = NULL, deleted_by_name = NULL WHERE id = ?');
+    let count = 0;
+    for (const row of rows) {
+      if (!canAccessSubCompany(user, row.company_id, row.sub_company_id)) continue;
+      stmt.run(row.id);
+      recordAuditLog({
+        userId: user.id,
+        username: user.username,
+        userFullName: user.fullName,
+        action: 'document.restore',
+        actionLabel: 'Restauration',
+        category: 'document',
+        targetType: 'document',
+        targetId: row.id,
+        targetLabel: row.title,
+      });
+      count++;
+    }
+    res.json({ ok: true, count });
+  });
+
+  // Permanent delete from Trash
+  app.post('/api/trash/purge', requireAuth, requirePermission('trashManage'), (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const documentIds = Array.isArray(req.body?.documentIds)
+      ? req.body.documentIds.filter((id: unknown): id is string => typeof id === 'string')
+      : [];
+    if (documentIds.length === 0) {
+      res.status(400).json({ error: 'Aucun document sélectionné.' });
+      return;
+    }
+
+    const placeholders = documentIds.map(() => '?').join(',');
+    const rows = db
+      .prepare(`${DOC_SELECT_JOIN} WHERE d.id IN (${placeholders}) AND d.deleted_at IS NOT NULL`)
+      .all(...documentIds) as any[];
+
+    const delStmt = db.prepare('DELETE FROM documents WHERE id = ?');
+    let count = 0;
+    for (const row of rows) {
+      if (!canAccessSubCompany(user, row.company_id, row.sub_company_id)) continue;
+      deleteUploadFileSafely(row.stored_filename);
+      delStmt.run(row.id);
+      recordAuditLog({
+        userId: user.id,
+        username: user.username,
+        userFullName: user.fullName,
+        action: 'document.purge',
+        actionLabel: 'Suppression définitive',
+        category: 'document',
+        targetType: 'document',
+        targetId: row.id,
+        targetLabel: row.title,
+      });
+      count++;
+    }
+
+    res.json({ ok: true, count });
+  });
+
+  // Document Sharing (temporary expirable links)
+  app.get('/api/documents/:id/shares', requireAuth, requirePermission('share'), (req: AuthedRequest, res) => {
+    const row = db.prepare(`${DOC_SELECT_JOIN} WHERE d.id = ?`).get(req.params.id) as any;
+    if (!row || !canAccessSubCompany(req.user!, row.company_id, row.sub_company_id)) {
+      res.status(404).json({ error: 'Document introuvable.' });
+      return;
+    }
+
+    const links = db
+      .prepare(
+        `SELECT * FROM share_links WHERE document_id = ? AND revoked_at IS NULL ORDER BY created_at DESC`
+      )
+      .all(req.params.id) as any[];
+
+    res.json({
+      links: links.map((l) => ({
+        id: l.id,
+        token: l.token,
+        documentId: l.document_id,
+        createdByName: l.created_by_name,
+        expiresAt: l.expires_at,
+        revokedAt: l.revoked_at,
+        createdAt: l.created_at,
+      })),
+    });
+  });
+
+  app.post('/api/documents/:id/shares', requireAuth, requirePermission('share'), (req: AuthedRequest, res) => {
+    const row = db.prepare(`${DOC_SELECT_JOIN} WHERE d.id = ? AND d.deleted_at IS NULL`).get(req.params.id) as any;
+    if (!row || !canAccessSubCompany(req.user!, row.company_id, row.sub_company_id)) {
+      res.status(404).json({ error: 'Document introuvable.' });
+      return;
+    }
+
+    const expiresInHours = Number(req.body?.expiresInHours);
+    let expiresAt: string | null = null;
+    if (Number.isFinite(expiresInHours) && expiresInHours > 0) {
+      expiresAt = new Date(Date.now() + expiresInHours * 3600 * 1000).toISOString();
+    }
+
+    const id = createId('shr');
+    const token = crypto.randomBytes(24).toString('base64url');
+    const now = new Date().toISOString();
+
+    db.prepare(
+      `INSERT INTO share_links (id, token, document_id, created_by_id, created_by_name, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ).run(id, token, row.id, req.user!.id, req.user!.fullName, expiresAt, now);
+
+    recordAuditLog({
+      userId: req.user!.id,
+      username: req.user!.username,
+      userFullName: req.user!.fullName,
+      action: 'share.create',
+      actionLabel: 'Création lien de partage',
+      category: 'share',
+      targetType: 'document',
+      targetId: row.id,
+      targetLabel: row.title,
+      details: expiresAt ? `Expire le ${expiresAt.slice(0, 10)}` : 'Sans expiration',
+    });
+
+    res.status(201).json({
+      link: {
+        id,
+        token,
+        documentId: row.id,
+        createdByName: req.user!.fullName,
+        expiresAt,
+        revokedAt: null,
+        createdAt: now,
+      },
+    });
+  });
+
+  app.delete('/api/shares/:shareId', requireAuth, requirePermission('share'), (req: AuthedRequest, res) => {
+    const shareRow = db
+      .prepare(
+        `SELECT sl.id, d.id as doc_id, d.title as doc_title, c.id as company_id, sc.id as sub_company_id
+         FROM share_links sl
+         JOIN documents d ON d.id = sl.document_id
+         JOIN sub_companies sc ON sc.id = d.sub_company_id
+         JOIN companies c ON c.id = sc.company_id
+         WHERE sl.id = ?`
+      )
+      .get(req.params.shareId) as any;
+    if (!shareRow) {
+      res.status(404).json({ error: 'Lien de partage introuvable.' });
+      return;
+    }
+    if (!canAccessSubCompany(req.user!, shareRow.company_id, shareRow.sub_company_id)) {
+      res.status(403).json({ error: 'Accès refusé pour révoquer ce lien.' });
+      return;
+    }
+    db.prepare('UPDATE share_links SET revoked_at = ? WHERE id = ?').run(
+      new Date().toISOString(),
+      req.params.shareId
+    );
+    recordAuditLog({
+      userId: req.user!.id,
+      username: req.user!.username,
+      userFullName: req.user!.fullName,
+      action: 'share.revoke',
+      actionLabel: 'Révocation lien de partage',
+      category: 'share',
+      targetType: 'document',
+      targetId: shareRow.doc_id,
+      targetLabel: shareRow.doc_title,
+    });
+    res.json({ ok: true });
+  });
+
+  // Public Share View (no auth required; validated via unguessable token + expiry + revocation)
+  app.get('/api/share/public/:token', (req, res) => {
+    const share = db
+      .prepare('SELECT * FROM share_links WHERE token = ? AND revoked_at IS NULL')
+      .get(req.params.token) as any;
+    if (!share) {
+      res.status(404).json({ error: 'Ce lien de partage est invalide ou a été révoqué.' });
+      return;
+    }
+    if (share.expires_at && new Date(share.expires_at).getTime() < Date.now()) {
+      res.status(410).json({ error: 'Ce lien de partage a expiré.' });
+      return;
+    }
+
+    const docRow = db
+      .prepare(`${DOC_SELECT_JOIN} WHERE d.id = ? AND d.deleted_at IS NULL`)
+      .get(share.document_id) as any;
+    if (!docRow) {
+      res.status(404).json({ error: 'Le document partagé n’est plus disponible.' });
+      return;
+    }
+
+    res.json({
+      document: mapDocumentRow(docRow),
+      expiresAt: share.expires_at,
+      sharedBy: share.created_by_name,
+      brand: getBrandSettings(),
+    });
+  });
+
+  app.get('/api/share/public/:token/file', (req, res) => {
+    const share = db
+      .prepare('SELECT * FROM share_links WHERE token = ? AND revoked_at IS NULL')
+      .get(req.params.token) as any;
+    if (!share || (share.expires_at && new Date(share.expires_at).getTime() < Date.now())) {
+      res.status(404).json({ error: 'Lien invalide ou expiré.' });
+      return;
+    }
+    const docRow = db
+      .prepare('SELECT * FROM documents WHERE id = ? AND deleted_at IS NULL')
+      .get(share.document_id) as any;
+    if (!docRow) {
+      res.status(404).json({ error: 'Document introuvable.' });
+      return;
+    }
+
+    const filePath = resolveConfinedUploadPath(docRow.stored_filename);
+    if (!filePath || !fs.existsSync(filePath)) {
+      res.status(404).json({ error: 'Fichier introuvable.' });
+      return;
+    }
+    const isDownload = req.query.download === '1';
+    const ext = path.extname(docRow.original_filename || docRow.stored_filename).toLowerCase();
+    res.setHeader('Content-Type', getSafeContentType(ext, docRow.mime_type));
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader(
+      'Content-Disposition',
+      `${isDownload ? 'attachment' : 'inline'}; filename="${sanitizeDownloadFilename(docRow.original_filename)}"`
+    );
+    res.sendFile(filePath);
+  });
+
+  // ADMIN: Users & RBAC management
+  app.get('/api/admin/users', requireAuth, requireAdmin, (_req, res) => {
+    const rows = db.prepare('SELECT * FROM users ORDER BY is_admin DESC, created_at ASC').all() as any[];
+    res.json({ users: rows.map(parseUserRow) });
+  });
+
+  app.post('/api/admin/users', requireAuth, requireAdmin, (req, res) => {
+    const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+    const fullName = typeof req.body?.fullName === 'string' ? req.body.fullName.trim() : '';
+    const roleLabel =
+      typeof req.body?.roleLabel === 'string' && req.body.roleLabel.trim()
+        ? req.body.roleLabel.trim()
+        : 'Collaborateur';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const isAdmin = Boolean(req.body?.isAdmin);
+    const isActive = req.body?.isActive !== false;
+    const scopeMode = !isAdmin && req.body?.scopeMode === 'restricted' ? 'restricted' : 'all';
+    const allowedCompanyIds = Array.isArray(req.body?.allowedCompanyIds)
+      ? req.body.allowedCompanyIds.filter((v: unknown): v is string => typeof v === 'string')
+      : [];
+    const allowedSubCompanyIds = Array.isArray(req.body?.allowedSubCompanyIds)
+      ? req.body.allowedSubCompanyIds.filter((v: unknown): v is string => typeof v === 'string')
+      : [];
+
+    if (username.length < 3 || !/^[a-zA-Z0-9._-]+$/.test(username)) {
+      res.status(400).json({ error: 'Identifiant invalide (minimum 3 caractères alphanumériques).' });
+      return;
+    }
+    if (!fullName) {
+      res.status(400).json({ error: 'Le nom complet est requis.' });
+      return;
+    }
+    if (password.length < 4) {
+      res.status(400).json({ error: 'Le mot de passe doit contenir au moins 4 caractères.' });
+      return;
+    }
+
+    const dup = db.prepare('SELECT id FROM users WHERE lower(username) = lower(?)').get(username);
+    if (dup) {
+      res.status(409).json({ error: `L’identifiant « ${username} » est déjà utilisé.` });
+      return;
+    }
+
+    const rawPerms = req.body?.permissions || {};
+    const permissions: UserPermissions = isAdmin
+      ? { ...ALL_PERMISSIONS }
+      : {
+          read: Boolean(rawPerms.read),
+          uploadScan: Boolean(rawPerms.uploadScan),
+          download: Boolean(rawPerms.download),
+          share: Boolean(rawPerms.share),
+          print: Boolean(rawPerms.print),
+          moveCopy: Boolean(rawPerms.moveCopy),
+          trashManage: Boolean(rawPerms.trashManage),
+          manageStructure: Boolean(rawPerms.manageStructure),
+        };
+
+    const id = createId('usr');
+    const now = new Date().toISOString();
+
+    db.prepare(
+      `INSERT INTO users (
+        id, username, full_name, role_label, password_hash, is_admin, is_active,
+        permissions_json, scope_mode, allowed_company_ids_json, allowed_sub_company_ids_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      id,
+      username,
+      fullName,
+      roleLabel,
+      hashPassword(password),
+      isAdmin ? 1 : 0,
+      isActive ? 1 : 0,
+      JSON.stringify(permissions),
+      scopeMode,
+      JSON.stringify(allowedCompanyIds),
+      JSON.stringify(allowedSubCompanyIds),
+      now
+    );
+
+    const created = db.prepare('SELECT * FROM users WHERE id = ?').get(id) as any;
+    recordAuditLog({
+      userId: (req as AuthedRequest).user!.id,
+      username: (req as AuthedRequest).user!.username,
+      userFullName: (req as AuthedRequest).user!.fullName,
+      action: 'admin.user_create',
+      actionLabel: 'Création d’utilisateur',
+      category: 'admin',
+      targetType: 'user',
+      targetId: id,
+      targetLabel: `${fullName} (@${username})`,
+      details: `Rôle : ${roleLabel}`,
+    });
+    res.status(201).json({ user: parseUserRow(created) });
+  });
+
+  app.patch('/api/admin/users/:id', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+    const existing = db.prepare('SELECT * FROM users WHERE id = ?').get(req.params.id) as any;
+    if (!existing) {
+      res.status(404).json({ error: 'Utilisateur introuvable.' });
+      return;
+    }
+
+    const isAdmin = req.body?.isAdmin !== undefined ? Boolean(req.body.isAdmin) : Boolean(existing.is_admin);
+    const isActive = req.body?.isActive !== undefined ? Boolean(req.body.isActive) : Boolean(existing.is_active);
+
+    // Prevent removing admin/active status from the last active administrator
+    if (Boolean(existing.is_admin) && (!isAdmin || !isActive)) {
+      const otherAdmins = (
+        db
+          .prepare('SELECT COUNT(*) as c FROM users WHERE is_admin = 1 AND is_active = 1 AND id != ?')
+          .get(req.params.id) as any
+      ).c;
+      if (otherAdmins === 0) {
+        res.status(400).json({ error: 'Impossible de désactiver ou rétrograder le dernier administrateur actif.' });
+        return;
+      }
+    }
+
+    const nextUsername =
+      typeof req.body?.username === 'string' && req.body.username.trim()
+        ? req.body.username.trim()
+        : existing.username;
+    if (nextUsername.length < 3 || !/^[a-zA-Z0-9._-]+$/.test(nextUsername)) {
+      res.status(400).json({ error: 'Identifiant invalide (minimum 3 caractères alphanumériques).' });
+      return;
+    }
+    if (nextUsername.toLowerCase() !== String(existing.username).toLowerCase()) {
+      const dup = db
+        .prepare('SELECT id FROM users WHERE lower(username) = lower(?) AND id != ?')
+        .get(nextUsername, req.params.id);
+      if (dup) {
+        res.status(409).json({ error: `L’identifiant « ${nextUsername} » est déjà utilisé.` });
+        return;
+      }
+    }
+
+    const fullName =
+      typeof req.body?.fullName === 'string' && req.body.fullName.trim() ? req.body.fullName.trim() : existing.full_name;
+    const roleLabel =
+      typeof req.body?.roleLabel === 'string' && req.body.roleLabel.trim()
+        ? req.body.roleLabel.trim()
+        : existing.role_label;
+    const scopeMode = !isAdmin && req.body?.scopeMode === 'restricted' ? 'restricted' : 'all';
+    const allowedCompanyIds = Array.isArray(req.body?.allowedCompanyIds)
+      ? req.body.allowedCompanyIds.filter((v: unknown): v is string => typeof v === 'string')
+      : safeJsonArray(existing.allowed_company_ids_json);
+    const allowedSubCompanyIds = Array.isArray(req.body?.allowedSubCompanyIds)
+      ? req.body.allowedSubCompanyIds.filter((v: unknown): v is string => typeof v === 'string')
+      : safeJsonArray(existing.allowed_sub_company_ids_json);
+
+    const rawPerms = req.body?.permissions || parseUserRow(existing).permissions;
+    const permissions: UserPermissions = isAdmin
+      ? { ...ALL_PERMISSIONS }
+      : {
+          read: Boolean(rawPerms.read),
+          uploadScan: Boolean(rawPerms.uploadScan),
+          download: Boolean(rawPerms.download),
+          share: Boolean(rawPerms.share),
+          print: Boolean(rawPerms.print),
+          moveCopy: Boolean(rawPerms.moveCopy),
+          trashManage: Boolean(rawPerms.trashManage),
+          manageStructure: Boolean(rawPerms.manageStructure),
+        };
+
+    const newPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (newPassword.length > 0 && newPassword.length < 4) {
+      res.status(400).json({ error: 'Le mot de passe doit contenir au moins 4 caractères.' });
+      return;
+    }
+    const passwordHash = newPassword.length >= 4 ? hashPassword(newPassword) : existing.password_hash;
+
+    db.prepare(
+      `UPDATE users SET
+        username = ?, full_name = ?, role_label = ?, password_hash = ?, is_admin = ?, is_active = ?,
+        permissions_json = ?, scope_mode = ?, allowed_company_ids_json = ?, allowed_sub_company_ids_json = ?
+       WHERE id = ?`
+    ).run(
+      nextUsername,
+      fullName,
+      roleLabel,
+      passwordHash,
+      isAdmin ? 1 : 0,
+      isActive ? 1 : 0,
+      JSON.stringify(permissions),
+      scopeMode,
+      JSON.stringify(allowedCompanyIds),
+      JSON.stringify(allowedSubCompanyIds),
+      req.params.id
+    );
+
+    if (!isActive) {
+      db.prepare('DELETE FROM sessions WHERE user_id = ?').run(req.params.id);
+    }
+
+    const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(req.params.id) as any;
+    recordAuditLog({
+      userId: req.user!.id,
+      username: req.user!.username,
+      userFullName: req.user!.fullName,
+      action: 'admin.user_update',
+      actionLabel: 'Modification d’utilisateur',
+      category: 'admin',
+      targetType: 'user',
+      targetId: req.params.id,
+      targetLabel: `${fullName} (@${nextUsername})`,
+      details: `Statut : ${isActive ? 'Actif' : 'Désactivé'} · Rôle : ${roleLabel}`,
+    });
+    res.json({ user: parseUserRow(updated) });
+  });
+
+  app.delete('/api/admin/users/:id', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+    if (req.user!.id === req.params.id) {
+      res.status(400).json({ error: 'Vous ne pouvez pas supprimer votre propre compte connecté.' });
+      return;
+    }
+    const target = db.prepare('SELECT * FROM users WHERE id = ?').get(req.params.id) as any;
+    if (!target) {
+      res.status(404).json({ error: 'Utilisateur introuvable.' });
+      return;
+    }
+    if (target.is_admin) {
+      const otherAdmins = (
+        db.prepare('SELECT COUNT(*) as c FROM users WHERE is_admin = 1 AND id != ?').get(req.params.id) as any
+      ).c;
+      if (otherAdmins === 0) {
+        res.status(400).json({ error: 'Impossible de supprimer le dernier administrateur.' });
+        return;
+      }
+    }
+    db.prepare('DELETE FROM users WHERE id = ?').run(req.params.id);
+    recordAuditLog({
+      userId: req.user!.id,
+      username: req.user!.username,
+      userFullName: req.user!.fullName,
+      action: 'admin.user_delete',
+      actionLabel: 'Suppression d’utilisateur',
+      category: 'admin',
+      targetType: 'user',
+      targetId: req.params.id,
+      targetLabel: `${target.full_name} (@${target.username})`,
+    });
+    res.json({ ok: true });
+  });
+
+  // ADMIN: Full data reset with server-issued 10-character alphanumeric confirmation code
+  const RESET_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const resetChallenges = new Map<string, { code: string; expiresAt: number; attempts: number }>();
+
+  function generateResetCode(): string {
+    const bytes = crypto.randomBytes(10);
+    let out = '';
+    for (let i = 0; i < 10; i++) {
+      out += RESET_ALPHABET[bytes[i] % RESET_ALPHABET.length];
+    }
+    return out;
+  }
+
+  app.post('/api/admin/reset/challenge', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+    const key = `${req.user!.id}:${req.authToken || ''}`;
+    const code = generateResetCode();
+    const expiresAt = Date.now() + 10 * 60 * 1000;
+    resetChallenges.set(key, { code, expiresAt, attempts: 0 });
+    res.json({ code, expiresAt: new Date(expiresAt).toISOString() });
+  });
+
+  app.post('/api/admin/reset/cancel', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+    const key = `${req.user!.id}:${req.authToken || ''}`;
+    resetChallenges.delete(key);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/admin/reset', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+    const key = `${req.user!.id}:${req.authToken || ''}`;
+    const challenge = resetChallenges.get(key);
+    const submitted = typeof req.body?.code === 'string' ? req.body.code.trim().toUpperCase() : '';
+
+    if (!/^[A-Z0-9]{10}$/.test(submitted)) {
+      res.status(400).json({ error: 'Veuillez saisir un code alphanumérique valide de 10 caractères.' });
+      return;
+    }
+    if (!challenge || challenge.expiresAt < Date.now()) {
+      resetChallenges.delete(key);
+      res.status(400).json({ error: 'Le code de confirmation a expiré. Veuillez relancer la procédure.' });
+      return;
+    }
+
+    const expectedBuf = Buffer.from(challenge.code, 'utf8');
+    const submittedBuf = Buffer.from(submitted, 'utf8');
+    const matches =
+      expectedBuf.length === submittedBuf.length && crypto.timingSafeEqual(expectedBuf, submittedBuf);
+
+    if (!matches) {
+      challenge.attempts += 1;
+      if (challenge.attempts >= 5) {
+        resetChallenges.delete(key);
+        res.status(400).json({ error: 'Trop de tentatives invalides. Veuillez relancer la réinitialisation.' });
+        return;
+      }
+      res.status(400).json({ error: 'Code de confirmation incorrect.' });
+      return;
+    }
+
+    resetChallenges.delete(key);
+    resetAllApplicationData(
+      { id: req.user!.id, username: req.user!.username, fullName: req.user!.fullName },
+      req.authToken
+    );
+
+    res.json({
+      ok: true,
+      brand: getBrandSettings(),
+      documentTypes: getDocumentTypes(),
+    });
+  });
+
+  // ADMIN: White-label customization
+  app.put('/api/admin/brand', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+    const current = getBrandSettings();
+    const appName =
+      typeof req.body?.appName === 'string' && req.body.appName.trim() ? req.body.appName.trim().slice(0, 60) : current.appName;
+    const primaryColor = isValidHexColor(req.body?.primaryColor) ? req.body.primaryColor : current.primaryColor;
+    const secondaryColor = isValidHexColor(req.body?.secondaryColor) ? req.body.secondaryColor : current.secondaryColor;
+    const themeMode = req.body?.themeMode === 'dark' ? 'dark' : 'light';
+    const welcomeMessage =
+      typeof req.body?.welcomeMessage === 'string' ? req.body.welcomeMessage.trim().slice(0, 400) : current.welcomeMessage;
+    const footerLegalText =
+      typeof req.body?.footerLegalText === 'string' ? req.body.footerLegalText.trim().slice(0, 300) : current.footerLegalText;
+
+    db.prepare(
+      `UPDATE brand_settings SET
+        app_name = ?, primary_color = ?, secondary_color = ?, theme_mode = ?,
+        welcome_message = ?, footer_legal_text = ?
+       WHERE id = 1`
+    ).run(appName, primaryColor, secondaryColor, themeMode, welcomeMessage, footerLegalText);
+
+    recordAuditLog({
+      userId: req.user!.id,
+      username: req.user!.username,
+      userFullName: req.user!.fullName,
+      action: 'admin.brand_update',
+      actionLabel: 'Mise à jour marque blanche',
+      category: 'admin',
+      targetType: 'brand',
+      targetLabel: appName,
+      details: `Thème : ${themeMode === 'dark' ? 'Sombre' : 'Clair'}`,
+    });
+
+    res.json({ brand: getBrandSettings() });
+  });
+
+  app.post('/api/admin/brand/upload', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+    brandUpload.single('file')(req, res, (err) => {
+      if (err) {
+        res.status(400).json({ error: err.message || 'Erreur lors du téléversement du média.' });
+        return;
+      }
+      const file = req.file;
+      const kind = req.body?.kind === 'favicon' ? 'favicon' : 'logo';
+      if (!file) {
+        res.status(400).json({ error: 'Aucun fichier image fourni.' });
+        return;
+      }
+
+      const row = db.prepare('SELECT logo_filename, favicon_filename FROM brand_settings WHERE id = 1').get() as any;
+      const oldFilename = kind === 'favicon' ? row?.favicon_filename : row?.logo_filename;
+      if (oldFilename) {
+        const oldPath = resolveConfinedPath(BRAND_DIR, oldFilename);
+        if (oldPath && fs.existsSync(oldPath)) fs.unlinkSync(oldPath);
+      }
+
+      const col = kind === 'favicon' ? 'favicon_filename' : 'logo_filename';
+      db.prepare(`UPDATE brand_settings SET ${col} = ? WHERE id = 1`).run(file.filename);
+      recordAuditLog({
+        userId: req.user!.id,
+        username: req.user!.username,
+        userFullName: req.user!.fullName,
+        action: 'admin.brand_asset_upload',
+        actionLabel: kind === 'favicon' ? 'Mise à jour favicon' : 'Mise à jour logo',
+        category: 'admin',
+        targetType: 'brand',
+        targetLabel: kind === 'favicon' ? 'Favicon' : 'Logo',
+      });
+      res.json({ brand: getBrandSettings() });
+    });
+  });
+
+  app.delete('/api/admin/brand/asset/:kind', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+    const kind = req.params.kind === 'favicon' ? 'favicon' : 'logo';
+    const row = db.prepare('SELECT logo_filename, favicon_filename FROM brand_settings WHERE id = 1').get() as any;
+    const oldFilename = kind === 'favicon' ? row?.favicon_filename : row?.logo_filename;
+    if (oldFilename) {
+      const oldPath = resolveConfinedPath(BRAND_DIR, oldFilename);
+      if (oldPath && fs.existsSync(oldPath)) fs.unlinkSync(oldPath);
+    }
+    const col = kind === 'favicon' ? 'favicon_filename' : 'logo_filename';
+    db.prepare(`UPDATE brand_settings SET ${col} = NULL WHERE id = 1`).run();
+    recordAuditLog({
+      userId: req.user!.id,
+      username: req.user!.username,
+      userFullName: req.user!.fullName,
+      action: 'admin.brand_asset_delete',
+      actionLabel: kind === 'favicon' ? 'Réinitialisation favicon' : 'Réinitialisation logo',
+      category: 'admin',
+      targetType: 'brand',
+      targetLabel: kind === 'favicon' ? 'Favicon' : 'Logo',
+    });
+    res.json({ brand: getBrandSettings() });
+  });
+
+  // ADMIN: Customizable document types
+  app.post('/api/admin/document-types', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+    const label = typeof req.body?.label === 'string' ? req.body.label.trim() : '';
+    const color = isValidHexColor(req.body?.color) ? req.body.color : '#1D4ED8';
+    if (label.length < 2) {
+      res.status(400).json({ error: 'Le nom du type de document doit contenir au moins 2 caractères.' });
+      return;
+    }
+    const dup = db.prepare('SELECT id FROM document_types WHERE lower(label) = lower(?)').get(label);
+    if (dup) {
+      res.status(409).json({ error: `Le type « ${label} » existe déjà.` });
+      return;
+    }
+    const maxOrder = (db.prepare('SELECT COALESCE(MAX(sort_order), 0) as m FROM document_types').get() as any).m;
+    const id = createId('type');
+    db.prepare('INSERT INTO document_types (id, label, color, is_system, sort_order) VALUES (?, ?, ?, 0, ?)').run(
+      id,
+      label,
+      color,
+      Number(maxOrder) + 1
+    );
+    recordAuditLog({
+      userId: req.user!.id,
+      username: req.user!.username,
+      userFullName: req.user!.fullName,
+      action: 'admin.type_create',
+      actionLabel: 'Création type de document',
+      category: 'admin',
+      targetType: 'document_type',
+      targetId: id,
+      targetLabel: label,
+    });
+    res.status(201).json({ documentTypes: getDocumentTypes() });
+  });
+
+  app.patch('/api/admin/document-types/:id', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+    const label = typeof req.body?.label === 'string' ? req.body.label.trim() : '';
+    const color = isValidHexColor(req.body?.color) ? req.body.color : null;
+    if (label.length < 2) {
+      res.status(400).json({ error: 'Libellé invalide.' });
+      return;
+    }
+    const dup = db
+      .prepare('SELECT id FROM document_types WHERE lower(label) = lower(?) AND id != ?')
+      .get(label, req.params.id);
+    if (dup) {
+      res.status(409).json({ error: `Le type « ${label} » existe déjà.` });
+      return;
+    }
+    if (color) {
+      db.prepare('UPDATE document_types SET label = ?, color = ? WHERE id = ?').run(label, color, req.params.id);
+    } else {
+      db.prepare('UPDATE document_types SET label = ? WHERE id = ?').run(label, req.params.id);
+    }
+    recordAuditLog({
+      userId: req.user!.id,
+      username: req.user!.username,
+      userFullName: req.user!.fullName,
+      action: 'admin.type_update',
+      actionLabel: 'Modification type de document',
+      category: 'admin',
+      targetType: 'document_type',
+      targetId: req.params.id,
+      targetLabel: label,
+    });
+    res.json({ documentTypes: getDocumentTypes() });
+  });
+
+  app.delete('/api/admin/document-types/:id', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+    const existing = db.prepare('SELECT label FROM document_types WHERE id = ?').get(req.params.id) as
+      | { label: string }
+      | undefined;
+    const usage = (
+      db.prepare('SELECT COUNT(*) as c FROM documents WHERE document_type_id = ?').get(req.params.id) as any
+    ).c;
+    if (usage > 0) {
+      res.status(409).json({
+        error: `Ce type est utilisé par ${usage} document(s). Renommez-le ou réaffectez les documents avant suppression.`,
+      });
+      return;
+    }
+    const total = (db.prepare('SELECT COUNT(*) as c FROM document_types').get() as any).c;
+    if (total <= 1) {
+      res.status(400).json({ error: 'Au moins un type de document doit être conservé.' });
+      return;
+    }
+    db.prepare('DELETE FROM document_types WHERE id = ?').run(req.params.id);
+    recordAuditLog({
+      userId: req.user!.id,
+      username: req.user!.username,
+      userFullName: req.user!.fullName,
+      action: 'admin.type_delete',
+      actionLabel: 'Suppression type de document',
+      category: 'admin',
+      targetType: 'document_type',
+      targetId: req.params.id,
+      targetLabel: existing?.label || req.params.id,
+    });
+    res.json({ documentTypes: getDocumentTypes() });
+  });
+
+  // ADMIN: User activity audit trail (Traçabilité) with server-side pagination & filters
+  app.get('/api/admin/audit-logs', requireAuth, requireAdmin, (req, res) => {
+    const conditions: string[] = [];
+    const params: any[] = [];
+
+    const { q, category, userId, dateFrom, dateTo } = req.query;
+
+    if (typeof category === 'string' && ['auth', 'document', 'structure', 'share', 'admin'].includes(category)) {
+      conditions.push('category = ?');
+      params.push(category);
+    }
+    if (typeof userId === 'string' && userId.trim()) {
+      conditions.push('user_id = ?');
+      params.push(userId.trim());
+    }
+    if (typeof dateFrom === 'string' && dateFrom) {
+      conditions.push('substr(created_at, 1, 10) >= ?');
+      params.push(dateFrom);
+    }
+    if (typeof dateTo === 'string' && dateTo) {
+      conditions.push('substr(created_at, 1, 10) <= ?');
+      params.push(dateTo);
+    }
+    if (typeof q === 'string' && q.trim()) {
+      const like = `%${q.trim().toLowerCase()}%`;
+      conditions.push(
+        '(lower(user_full_name) LIKE ? OR lower(username) LIKE ? OR lower(action_label) LIKE ? OR lower(target_label) LIKE ? OR lower(details) LIKE ?)'
+      );
+      params.push(like, like, like, like, like);
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const totalRow = db
+      .prepare(`SELECT COUNT(*) AS total FROM audit_logs ${whereClause}`)
+      .get(...params) as { total: number };
+    const total = totalRow?.total ?? 0;
+
+    const rawPage = typeof req.query.page === 'string' ? Number.parseInt(req.query.page, 10) : 1;
+    const rawPageSize = typeof req.query.pageSize === 'string' ? Number.parseInt(req.query.pageSize, 10) : 25;
+    const pageSize = Math.min(100, Math.max(5, Number.isNaN(rawPageSize) ? 25 : rawPageSize));
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const page = Math.min(totalPages, Math.max(1, Number.isNaN(rawPage) ? 1 : rawPage));
+    const offset = (page - 1) * pageSize;
+
+    const rows = db
+      .prepare(`SELECT * FROM audit_logs ${whereClause} ORDER BY created_at DESC LIMIT ? OFFSET ?`)
+      .all(...params, pageSize, offset) as any[];
+
+    const userRows = db
+      .prepare('SELECT id, username, full_name FROM users ORDER BY full_name ASC')
+      .all() as Array<{ id: string; username: string; full_name: string }>;
+
+    res.json({
+      logs: rows.map((r) => ({
+        id: r.id,
+        userId: r.user_id || null,
+        username: r.username,
+        userFullName: r.user_full_name,
+        action: r.action,
+        actionLabel: r.action_label,
+        category: r.category,
+        targetType: r.target_type,
+        targetId: r.target_id || null,
+        targetLabel: r.target_label || '',
+        details: r.details || '',
+        createdAt: r.created_at,
+      })),
+      users: userRows.map((u) => ({ id: u.id, username: u.username, fullName: u.full_name })),
+      pagination: { page, pageSize, total, totalPages },
+    });
+  });
+
+  // Mount Vite middleware in dev or serve built SPA in prod
+  const isProd = process.env.NODE_ENV === 'production';
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  const PORT = 3000;
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Arch server listening on http://0.0.0.0:${PORT}`);
+    console.log(`Storage paths -> DATA_DIR: ${DATA_DIR} | UPLOADS_DIR: ${UPLOADS_DIR}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start Arch server:', err);
+  process.exit(1);
+});
