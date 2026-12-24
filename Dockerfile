@@ -1,24 +1,31 @@
-# --- Stage 1: Build Frontend SPA ---
+# --- Stage 1: Install & Build Frontend SPA ---
 FROM node:22-slim AS builder
 WORKDIR /app
 
-# Install native build tools required for better-sqlite3 and native bindings on Debian slim
-RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ && rm -rf /var/lib/apt/lists/*
+# Prefer IPv4 to avoid TLS ECONNRESET on Docker/Proxmox hosts without IPv6 routing
+ENV NODE_OPTIONS="--dns-result-order=ipv4first"
 
-COPY package.json package-lock.json* bun.lock* ./
-RUN npm install
+COPY package.json package-lock.json* ./
+
+# better-sqlite3 >= 13 ships prebuilt N-API binaries (prebuilds/linux-*.node).
+# --ignore-scripts prevents npm from triggering an unnecessary node-gyp rebuild
+# that tries to download Node headers from nodejs.org.
+RUN if [ -f package-lock.json ]; then \
+      npm ci --ignore-scripts --fetch-retries=5 --fetch-retry-mintimeout=20000 --fetch-retry-maxtimeout=120000; \
+    else \
+      npm install --ignore-scripts --fetch-retries=5 --fetch-retry-mintimeout=20000 --fetch-retry-maxtimeout=120000; \
+    fi
+
 COPY . .
 RUN npm run build
+RUN npm prune --omit=dev --ignore-scripts
 
 # --- Stage 2: Production Runtime ---
 FROM node:22-slim
 WORKDIR /app
 
-RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ && rm -rf /var/lib/apt/lists/*
-
-COPY package.json package-lock.json* ./
-RUN npm ci --omit=dev
-
+COPY --from=builder /app/package.json ./
+COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
 COPY server.ts ./
 COPY server/ ./server/
@@ -34,4 +41,5 @@ EXPOSE 3000
 
 VOLUME ["/app/data"]
 
-CMD ["npx", "tsx", "server.ts"]
+# Node 22 runs server.ts natively with built-in TypeScript stripping (no npx/tsx download at startup)
+CMD ["node", "server.ts"]
