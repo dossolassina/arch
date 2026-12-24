@@ -62,25 +62,20 @@ export function getTrashDaysRemaining(deletedAt: string, retentionDays = TRASH_R
   return Math.max(0, Math.ceil((expiresMs - Date.now()) / 86_400_000));
 }
 
-export function getSuggestedNextYear(
-  years: Array<{ label: string }>,
-  fallbackYears: Array<{ label: string }> = []
-): string {
-  const parseNumericYears = (list: Array<{ label: string }>) =>
-    list
-      .map((y) => {
-        const trimmed = y.label.trim();
-        return /^\d{4}$/.test(trimmed) ? Number.parseInt(trimmed, 10) : Number.NaN;
-      })
-      .filter((n) => !Number.isNaN(n));
+export function getSuggestedNextYear(years: Array<{ label: string }>): string {
+  const numericYears = years
+    .map((y) => {
+      const trimmed = y.label.trim();
+      if (/^\d{4}$/.test(trimmed)) {
+        return Number.parseInt(trimmed, 10);
+      }
+      const match = trimmed.match(/\b(19|20|21)\d{2}\b/);
+      return match ? Number.parseInt(match[0], 10) : Number.NaN;
+    })
+    .filter((n) => !Number.isNaN(n));
 
-  const primaryNums = parseNumericYears(years);
-  if (primaryNums.length > 0) {
-    return String(Math.max(...primaryNums) + 1);
-  }
-  const fallbackNums = parseNumericYears(fallbackYears);
-  if (fallbackNums.length > 0) {
-    return String(Math.max(...fallbackNums) + 1);
+  if (numericYears.length > 0) {
+    return String(Math.max(...numericYears) + 1);
   }
   return String(new Date().getFullYear());
 }

@@ -19,7 +19,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import type { BrandSettings, GedClassification, UserProfile } from '../types/ged.ts';
+import type { BrandSettings, GedClassification, MonthNode, UserProfile, YearNode } from '../types/ged.ts';
 import { BrandMark } from './BrandMark.tsx';
 
 export type ActiveNavView =
@@ -36,6 +36,28 @@ function normalizeSearchText(value: string): string {
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase();
+}
+
+function getRecentMonthsForYear(year: YearNode): MonthNode[] {
+  const sortedAsc = [...year.months].sort((a, b) => a.monthNumber - b.monthNumber);
+  if (sortedAsc.length <= 2) return sortedAsc;
+
+  const now = new Date();
+  const currentYear = now.getFullYear();
+  const currentMonth = now.getMonth() + 1;
+  const parsedYear = Number.parseInt(year.label, 10);
+
+  if (!Number.isNaN(parsedYear) && parsedYear === currentYear) {
+    const upToNow = sortedAsc.filter((m) => m.monthNumber <= currentMonth);
+    if (upToNow.length >= 2) return upToNow.slice(-2);
+    return sortedAsc.slice(0, 2);
+  }
+
+  if (!Number.isNaN(parsedYear) && parsedYear > currentYear) {
+    return sortedAsc.slice(0, 2);
+  }
+
+  return sortedAsc.slice(-2);
 }
 
 interface SidebarTreeProps {
@@ -87,10 +109,11 @@ export function SidebarTree({
         const firstYear = firstCls.years[0];
         if (firstYear) {
           next[firstYear.id] = true;
-          const firstMonth = firstYear.months[0];
-          if (firstMonth) {
-            next[firstMonth.id] = true;
-            const firstCompany = firstMonth.companies[0];
+          const recentMonths = getRecentMonthsForYear(firstYear);
+          const defaultMonth = recentMonths[recentMonths.length - 1];
+          if (defaultMonth) {
+            next[defaultMonth.id] = true;
+            const firstCompany = defaultMonth.companies[0];
             if (firstCompany) {
               next[firstCompany.id] = true;
             }
@@ -359,6 +382,11 @@ export function SidebarTree({
                 activeView.kind === 'explorer' &&
                 activeView.level === 'root' &&
                 (activeView.id === cls.id || (!activeView.id && cls.id === classifications[0]?.id));
+              const visibleYears = isFilteringTree
+                ? cls.years
+                : [...cls.years]
+                    .sort((a, b) => b.label.localeCompare(a.label, undefined, { numeric: true }))
+                    .slice(0, 2);
 
               return (
                 <div key={cls.id} className="space-y-0.5">
@@ -406,12 +434,12 @@ export function SidebarTree({
 
                   {clsOpen && (
                     <div className="ml-3 pl-2 border-l border-zinc-300 dark:border-zinc-700 space-y-0.5">
-                      {cls.years.length === 0 ? (
+                      {visibleYears.length === 0 ? (
                         <div className="px-2 py-1.5 text-xs font-medium text-zinc-600 dark:text-zinc-400">
                           Aucune année
                         </div>
                       ) : (
-                        cls.years.map((year) => {
+                        visibleYears.map((year) => {
                           const yearOpen = isFilteringTree || Boolean(expanded[year.id]);
                           const yearActive = isSelected('explorer', 'year', year.id);
                           return (
@@ -450,7 +478,7 @@ export function SidebarTree({
 
                               {yearOpen && (
                                 <div className="ml-3.5 pl-2 border-l border-zinc-300 dark:border-zinc-700 mt-0.5 space-y-0.5">
-                                  {year.months.map((month) => {
+                                  {(isFilteringTree ? year.months : getRecentMonthsForYear(year)).map((month) => {
                                     const monthOpen = isFilteringTree || Boolean(expanded[month.id]);
                                     const monthActive = isSelected('explorer', 'month', month.id);
                                     return (

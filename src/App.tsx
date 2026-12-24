@@ -395,7 +395,7 @@ function ArchApp() {
         onNavigate={(v) => setActiveView(v)}
         onQuickCreateYear={(classificationId, classificationName) => {
           const targetCls = classifications.find((c) => c.id === classificationId);
-          setQuickYearInput(getSuggestedNextYear(targetCls?.years || [], tree));
+          setQuickYearInput(getSuggestedNextYear(targetCls?.years || []));
           setQuickYearTarget({ classificationId, classificationName });
         }}
         onQuickCreateClassification={() => {
@@ -765,7 +765,9 @@ function ArchApp() {
               onKeyDown={(e) => {
                 if (e.key === 'Enter') handleCreateQuickYear();
               }}
-              placeholder="2027"
+              placeholder={getSuggestedNextYear(
+                classifications.find((c) => c.id === quickYearTarget.classificationId)?.years || []
+              )}
               className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm font-mono-tabular text-zinc-950 dark:text-zinc-50"
             />
             <div className="flex justify-end gap-2">

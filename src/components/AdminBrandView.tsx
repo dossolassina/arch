@@ -46,7 +46,6 @@ export function AdminBrandView({
   brand,
   documentTypes,
   classifications,
-  tree,
   onBrandUpdated,
   onDocumentTypesUpdated,
   onStructureUpdated,
@@ -137,6 +136,17 @@ export function AdminBrandView({
     () => activeYear?.months.find((m) => m.id === selectedMonthId) || null,
     [activeYear, selectedMonthId]
   );
+
+  const suggestedNextYear = useMemo(
+    () => getSuggestedNextYear(activeClassification?.years || []),
+    [activeClassification]
+  );
+
+  useEffect(() => {
+    if (addingPeriod) {
+      setNewYearLabel(suggestedNextYear);
+    }
+  }, [addingPeriod, suggestedNextYear]);
 
   const handleSaveBrand = async (e: FormEvent) => {
     e.preventDefault();
@@ -626,7 +636,7 @@ export function AdminBrandView({
             onClick={() =>
               setAddingPeriod((v) => {
                 if (!v) {
-                  setNewYearLabel(getSuggestedNextYear(activeClassification?.years || [], tree));
+                  setNewYearLabel(suggestedNextYear);
                 }
                 return !v;
               })
@@ -652,7 +662,7 @@ export function AdminBrandView({
                 pattern="\d{4}"
                 value={newYearLabel}
                 onChange={(e) => setNewYearLabel(e.target.value)}
-                placeholder="2027"
+                placeholder={suggestedNextYear}
                 className="w-28 px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm font-mono-tabular text-zinc-950 dark:text-zinc-50"
               />
             </div>

@@ -364,7 +364,7 @@ export function ExplorerView({
   // Structure create/rename handlers
   const openCreateChildDialog = () => {
     if (level === 'root') {
-      const nextYear = getSuggestedNextYear(resolved.classification?.years || [], tree);
+      const nextYear = getSuggestedNextYear(resolved.classification?.years || []);
       setFolderInput(nextYear);
       setFolderDialog({ kind: 'create', targetType: 'year', initialValue: nextYear });
     } else if (level === 'year' && resolved.year) {
@@ -1315,7 +1315,7 @@ export function ExplorerView({
                 }}
                 placeholder={
                   folderDialog.targetType === 'year'
-                    ? 'ex. 2027'
+                    ? `ex. ${folderDialog.initialValue || getSuggestedNextYear(resolved.classification?.years || [])}`
                     : folderDialog.targetType === 'company'
                       ? 'ex. Groupe Beta'
                       : 'ex. Agence Lyon'
