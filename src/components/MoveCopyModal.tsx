@@ -14,7 +14,8 @@ export function MoveCopyModal({ mode, count, tree, onClose, onConfirm }: MoveCop
   const destinations = useMemo(() => {
     const list: Array<{ id: string; label: string; path: string; sub: string }> = [];
     for (const y of tree) {
-      const clsPrefix = y.classificationName ? `${y.classificationName} / ` : '';
+      const sitePrefix = y.siteName ? `${y.siteName} / ` : '';
+      const clsPrefix = y.classificationName ? `${sitePrefix}${y.classificationName} / ` : sitePrefix;
       const isCentre = y.classificationType === 'centre';
       for (const m of y.months) {
         for (const c of m.companies) {

@@ -11,6 +11,8 @@ import type {
   PaginationMeta,
   SearchFilters,
   ShareLinkRecord,
+  TrashItem,
+  TrashItemKind,
   UserPermissions,
   UserProfile,
   YearNode,
@@ -209,6 +211,7 @@ export const api = {
   uploadDocuments: (payload: {
     subCompanyId: string;
     documentTypeId: string;
+    uploadSource?: 'upload' | 'scan';
     title?: string;
     tags?: Array<{ name: string; color: string }> | string;
     metadata?: Record<string, string>;
@@ -218,6 +221,7 @@ export const api = {
     const form = new FormData();
     form.append('subCompanyId', payload.subCompanyId);
     form.append('documentTypeId', payload.documentTypeId);
+    if (payload.uploadSource) form.append('uploadSource', payload.uploadSource);
     if (payload.title) form.append('title', payload.title);
     if (payload.tags) {
       if (typeof payload.tags === 'string') {
@@ -270,21 +274,34 @@ export const api = {
     }),
 
   getTrash: (page = 1, pageSize = 25) =>
-    apiRequest<{ documents: DocumentRecord[]; pagination: PaginationMeta; retentionDays: number }>(
-      `/api/trash?page=${page}&pageSize=${pageSize}`
-    ),
+    apiRequest<{
+      items: TrashItem[];
+      documents: DocumentRecord[];
+      pagination: PaginationMeta;
+      retentionDays: number;
+    }>(`/api/trash?page=${page}&pageSize=${pageSize}`),
 
-  restoreTrash: (documentIds: string[]) =>
-    apiRequest<{ ok: boolean; count: number }>('/api/trash/restore', {
+  restoreTrash: (items: Array<{ kind: TrashItemKind; id: string }> | string[]) => {
+    const body =
+      items.length > 0 && typeof items[0] === 'string'
+        ? { documentIds: items }
+        : { items };
+    return apiRequest<{ ok: boolean; count: number }>('/api/trash/restore', {
       method: 'POST',
-      body: JSON.stringify({ documentIds }),
-    }),
+      body: JSON.stringify(body),
+    });
+  },
 
-  purgeTrash: (documentIds: string[]) =>
-    apiRequest<{ ok: boolean; count: number }>('/api/trash/purge', {
+  purgeTrash: (items: Array<{ kind: TrashItemKind; id: string }> | string[]) => {
+    const body =
+      items.length > 0 && typeof items[0] === 'string'
+        ? { documentIds: items }
+        : { items };
+    return apiRequest<{ ok: boolean; count: number }>('/api/trash/purge', {
       method: 'POST',
-      body: JSON.stringify({ documentIds }),
-    }),
+      body: JSON.stringify(body),
+    });
+  },
 
   // Share links
   getDocumentShares: (documentId: string) =>

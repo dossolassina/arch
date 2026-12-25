@@ -85,6 +85,7 @@ export function AdminBrandView({
   // Classeurs CRUD state
   const [newClassificationName, setNewClassificationName] = useState('');
   const [newClassificationType, setNewClassificationType] = useState<ClassificationType>('assurance');
+  const [newClassificationSiteId, setNewClassificationSiteId] = useState<string>(() => sites[0]?.id || '');
   const [creatingClassification, setCreatingClassification] = useState(false);
   const [updatingClsTypeId, setUpdatingClsTypeId] = useState<string | null>(null);
   const [updatingClsSiteId, setUpdatingClsSiteId] = useState<string | null>(null);
@@ -116,6 +117,17 @@ export function AdminBrandView({
   const [addingPeriod, setAddingPeriod] = useState(false);
   const [newYearLabel, setNewYearLabel] = useState(String(new Date().getFullYear()));
   const [newMonthNum, setNewMonthNum] = useState(new Date().getMonth() + 1);
+
+  // Keep newClassificationSiteId synchronized with available sites
+  useEffect(() => {
+    if (sites.length === 0) {
+      if (newClassificationSiteId !== '') setNewClassificationSiteId('');
+      return;
+    }
+    if (!sites.some((s) => s.id === newClassificationSiteId)) {
+      setNewClassificationSiteId(sites[0].id);
+    }
+  }, [sites, newClassificationSiteId]);
 
   // Keep selectedClassificationId, selectedYearId & selectedMonthId synchronized
   useEffect(() => {
@@ -237,7 +249,7 @@ export function AdminBrandView({
     try {
       const res = await api.deleteDocumentType(id);
       onDocumentTypesUpdated(res.documentTypes);
-      onToast('info', 'Catégorie supprimée.');
+      onToast('info', 'Catégorie déplacée dans la corbeille.');
     } catch (err: any) {
       onToast('error', err?.message || 'Suppression impossible.');
     }
@@ -281,7 +293,7 @@ export function AdminBrandView({
     if (!confirmDeleteSite) return;
     try {
       await api.deleteSite(confirmDeleteSite.id);
-      onToast('info', `Site « ${confirmDeleteSite.name} » supprimé.`);
+      onToast('info', `Site « ${confirmDeleteSite.name} » déplacé dans la corbeille.`);
       setConfirmDeleteSite(null);
       onStructureUpdated();
     } catch (err: any) {
@@ -297,14 +309,24 @@ export function AdminBrandView({
       onToast('error', 'Le nom du classeur doit contenir au moins 2 caractères.');
       return;
     }
+    const targetSiteId = newClassificationSiteId || sites[0]?.id || undefined;
+    if (sites.length > 0 && !targetSiteId) {
+      onToast('error', 'Veuillez sélectionner un site.');
+      return;
+    }
     setCreatingClassification(true);
     try {
-      const targetSiteId = sites[0]?.id || undefined;
       const res = await api.createClassification(trimmed, newClassificationType, targetSiteId);
+      const targetSiteName = sites.find((s) => s.id === targetSiteId)?.name;
       setNewClassificationName('');
       setNewClassificationType('assurance');
       setSelectedClassificationId(res.classification.id);
-      onToast('success', `Classeur « ${res.classification.name} » créé.`);
+      onToast(
+        'success',
+        targetSiteName
+          ? `Classeur « ${res.classification.name} » créé dans « ${targetSiteName} ».`
+          : `Classeur « ${res.classification.name} » créé.`
+      );
       onStructureUpdated();
     } catch (err: any) {
       onToast('error', err?.message || 'Impossible de créer ce classeur.');
@@ -362,7 +384,7 @@ export function AdminBrandView({
     if (!confirmDeleteClassification) return;
     try {
       await api.deleteClassification(confirmDeleteClassification.id);
-      onToast('info', `Classeur « ${confirmDeleteClassification.name} » supprimé.`);
+      onToast('info', `Classeur « ${confirmDeleteClassification.name} » déplacé dans la corbeille.`);
       setConfirmDeleteClassification(null);
       onStructureUpdated();
     } catch (err: any) {
@@ -575,7 +597,7 @@ export function AdminBrandView({
   const handleDeleteCompany = async (companyId: string, name: string) => {
     try {
       await api.deleteCompany(companyId);
-      onToast('info', `Assurance « ${name} » supprimée.`);
+      onToast('info', `Assurance « ${name} » déplacée dans la corbeille.`);
       onStructureUpdated();
     } catch (err: any) {
       onToast('error', err?.message || 'Suppression impossible.');
@@ -618,7 +640,7 @@ export function AdminBrandView({
   const handleDeleteGroup = async (groupId: string, name: string) => {
     try {
       await api.deleteSubCompany(groupId);
-      onToast('info', `${activeClsIsCentre ? 'Centre' : 'Groupe'} « ${name} » supprimé.`);
+      onToast('info', `${activeClsIsCentre ? 'Centre' : 'Groupe'} « ${name} » déplacé dans la corbeille.`);
       onStructureUpdated();
     } catch (err: any) {
       onToast('error', err?.message || 'Suppression impossible.');
@@ -760,10 +782,14 @@ export function AdminBrandView({
         <form onSubmit={handleAddClassification} className="space-y-3">
           <div className="flex flex-col lg:flex-row items-stretch lg:items-end gap-3">
             <div className="flex-1 space-y-1">
-              <label className="block text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+              <label
+                htmlFor="new-classification-name"
+                className="block text-xs font-semibold text-zinc-800 dark:text-zinc-200"
+              >
                 Nouveau classeur *
               </label>
               <input
+                id="new-classification-name"
                 type="text"
                 required
                 value={newClassificationName}
@@ -772,6 +798,29 @@ export function AdminBrandView({
                 className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
               />
             </div>
+            {sites.length > 0 && (
+              <div className="lg:w-56 space-y-1">
+                <label
+                  htmlFor="new-classification-site"
+                  className="block text-xs font-semibold text-zinc-800 dark:text-zinc-200"
+                >
+                  Site *
+                </label>
+                <select
+                  id="new-classification-site"
+                  required
+                  value={newClassificationSiteId}
+                  onChange={(e) => setNewClassificationSiteId(e.target.value)}
+                  className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
+                >
+                  {sites.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
             <div className="space-y-1">
               <ClassificationTypeCheckboxes
                 value={newClassificationType}
@@ -1004,6 +1053,7 @@ export function AdminBrandView({
               {classifications.map((c) => (
                 <option key={c.id} value={c.id}>
                   {c.name}
+                  {c.siteName && sites.length > 1 ? ` (${c.siteName})` : ''}
                 </option>
               ))}
             </select>
@@ -1717,10 +1767,10 @@ export function AdminBrandView({
         >
           <div className="w-full max-w-md rounded-lg bg-white dark:bg-[#161920] border border-zinc-300 dark:border-zinc-700 p-6 space-y-4 shadow-xl">
             <h3 className="font-display text-base font-bold text-zinc-950 dark:text-zinc-50">
-              Supprimer « {confirmDeleteSite.name} » ?
+              Envoyer « {confirmDeleteSite.name} » à la corbeille ?
             </h3>
             <p className="text-sm font-medium text-zinc-700 dark:text-zinc-300">
-              Tous les classeurs et documents associés à ce site seront définitivement supprimés.
+              Ce site ainsi que tous ses classeurs et documents seront déplacés dans la corbeille (conservés 30 jours avant suppression définitive).
             </p>
             <div className="flex justify-end gap-2 pt-2">
               <button
@@ -1735,7 +1785,7 @@ export function AdminBrandView({
                 onClick={handleDeleteSite}
                 className="px-4 py-2 rounded-md text-sm font-semibold text-white bg-red-600 hover:bg-red-700 cursor-pointer"
               >
-                Supprimer définitivement
+                Mettre à la corbeille
               </button>
             </div>
           </div>
@@ -1751,10 +1801,10 @@ export function AdminBrandView({
         >
           <div className="w-full max-w-md rounded-lg bg-white dark:bg-[#161920] border border-zinc-300 dark:border-zinc-700 p-6 space-y-4 shadow-xl">
             <h3 className="font-display text-base font-bold text-zinc-950 dark:text-zinc-50">
-              Supprimer « {confirmDeleteClassification.name} » ?
+              Envoyer « {confirmDeleteClassification.name} » à la corbeille ?
             </h3>
             <p className="text-sm font-medium text-zinc-700 dark:text-zinc-300">
-              Toutes les années, entreprises, groupes et documents de ce classeur seront définitivement supprimés.
+              Ce classeur ainsi que toutes ses années, assurances, groupes et documents seront déplacés dans la corbeille (conservés 30 jours avant suppression définitive).
             </p>
             <div className="flex justify-end gap-2 pt-2">
               <button
@@ -1769,7 +1819,7 @@ export function AdminBrandView({
                 onClick={handleDeleteClassification}
                 className="px-4 py-2 rounded-md text-sm font-semibold text-white bg-red-600 hover:bg-red-700 cursor-pointer"
               >
-                Supprimer définitivement
+                Mettre à la corbeille
               </button>
             </div>
           </div>

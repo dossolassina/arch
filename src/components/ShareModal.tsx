@@ -1,16 +1,20 @@
 import { useEffect, useState } from 'react';
 import { Check, Copy, Link2, Share2, Trash2, X } from 'lucide-react';
-import type { DocumentRecord, ShareLinkRecord } from '../types/ged.ts';
+import type { DocumentRecord, ShareLinkRecord, UserProfile } from '../types/ged.ts';
 import { api } from '../lib/api.ts';
 import { formatDateTimeFr } from '../lib/format.ts';
+import { hasSubPermission } from '../lib/permissions.ts';
 
 interface ShareModalProps {
   doc: DocumentRecord;
+  user?: UserProfile;
   onClose: () => void;
   onToast: (type: 'success' | 'error' | 'info', message: string) => void;
 }
 
-export function ShareModal({ doc, onClose, onToast }: ShareModalProps) {
+export function ShareModal({ doc, user, onClose, onToast }: ShareModalProps) {
+  const canCreateShare = !user || hasSubPermission(user, 'share', 'shareCreate');
+  const canRevokeShare = !user || hasSubPermission(user, 'share', 'shareRevoke');
   const [links, setLinks] = useState<ShareLinkRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [expiryHours, setExpiryHours] = useState<string>('168'); // 7 days default
@@ -106,32 +110,34 @@ export function ShareModal({ doc, onClose, onToast }: ShareModalProps) {
         </div>
 
         <div className="p-6 space-y-5">
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-end gap-3">
-            <div className="flex-1 space-y-1">
-              <label className="text-xs font-medium text-slate-600 dark:text-slate-400">
-                Durée de validité du lien
-              </label>
-              <select
-                value={expiryHours}
-                onChange={(e) => setExpiryHours(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-slate-900 dark:text-slate-100"
+          {canCreateShare && (
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-end gap-3">
+              <div className="flex-1 space-y-1">
+                <label className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                  Durée de validité du lien
+                </label>
+                <select
+                  value={expiryHours}
+                  onChange={(e) => setExpiryHours(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-slate-900 dark:text-slate-100"
+                >
+                  <option value="24">24 heures</option>
+                  <option value="168">7 jours</option>
+                  <option value="720">30 jours</option>
+                  <option value="never">Sans expiration</option>
+                </select>
+              </div>
+              <button
+                type="button"
+                disabled={creating}
+                onClick={handleCreate}
+                className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg text-sm font-semibold text-white bg-brand disabled:opacity-60 cursor-pointer whitespace-nowrap"
               >
-                <option value="24">24 heures</option>
-                <option value="168">7 jours</option>
-                <option value="720">30 jours</option>
-                <option value="never">Sans expiration</option>
-              </select>
+                <Link2 className="w-4 h-4" />
+                <span>{creating ? 'Création...' : 'Générer un lien'}</span>
+              </button>
             </div>
-            <button
-              type="button"
-              disabled={creating}
-              onClick={handleCreate}
-              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg text-sm font-semibold text-white bg-brand disabled:opacity-60 cursor-pointer whitespace-nowrap"
-            >
-              <Link2 className="w-4 h-4" />
-              <span>{creating ? 'Création...' : 'Générer un lien'}</span>
-            </button>
-          </div>
+          )}
 
           <div className="space-y-2">
             <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">Liens actifs</p>
@@ -174,14 +180,16 @@ export function ShareModal({ doc, onClose, onToast }: ShareModalProps) {
                               <Share2 className="w-3.5 h-3.5" />
                             </button>
                           )}
-                          <button
-                            type="button"
-                            onClick={() => handleRevoke(link.id)}
-                            title="Révoquer ce lien"
-                            className="p-1.5 rounded-md border border-slate-200 dark:border-slate-700 text-red-600 dark:text-red-400 hover:text-red-700 hover:border-red-200 cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                          {canRevokeShare && (
+                            <button
+                              type="button"
+                              onClick={() => handleRevoke(link.id)}
+                              title="Révoquer ce lien"
+                              className="p-1.5 rounded-md border border-slate-200 dark:border-slate-700 text-red-600 dark:text-red-400 hover:text-red-700 hover:border-red-200 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                         </div>
                       </div>
                       <p className="text-[11px] text-slate-500 dark:text-slate-400">

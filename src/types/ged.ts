@@ -1,3 +1,30 @@
+export interface UserSubPermissions {
+  readBrowse: boolean;
+  readPreview: boolean;
+  uploadFiles: boolean;
+  scanDocuments: boolean;
+  editMetadata: boolean;
+  shareCreate: boolean;
+  shareRevoke: boolean;
+  copyDocuments: boolean;
+  moveDocuments: boolean;
+  trashPut: boolean;
+  trashRestore: boolean;
+  trashPurge: boolean;
+  siteCreate: boolean;
+  siteRename: boolean;
+  siteDelete: boolean;
+  classificationCreate: boolean;
+  classificationEdit: boolean;
+  classificationDelete: boolean;
+  periodCreate: boolean;
+  periodRename: boolean;
+  periodDelete: boolean;
+  entityCreate: boolean;
+  entityRename: boolean;
+  entityDelete: boolean;
+}
+
 export interface UserPermissions {
   read: boolean;
   uploadScan: boolean;
@@ -11,6 +38,7 @@ export interface UserPermissions {
   managePeriods: boolean;
   manageEntities: boolean;
   manageStructure: boolean;
+  sub?: UserSubPermissions;
 }
 
 export type ScopeMode = 'all' | 'restricted';
@@ -79,6 +107,7 @@ export interface MonthNode {
 export interface YearNode {
   id: string;
   classificationId: string;
+  siteName?: string;
   classificationName?: string;
   classificationType?: ClassificationType;
   label: string;
@@ -153,6 +182,31 @@ export interface ShareLinkRecord {
   createdAt: string;
 }
 
+export type TrashItemKind =
+  | 'document'
+  | 'site'
+  | 'classification'
+  | 'year'
+  | 'month'
+  | 'company'
+  | 'sub_company'
+  | 'user'
+  | 'document_type';
+
+export interface TrashItem {
+  key: string;
+  kind: TrashItemKind;
+  id: string;
+  title: string;
+  subtitle?: string;
+  color?: string;
+  originPath: string;
+  summary?: string;
+  deletedAt: string;
+  deletedByName: string | null;
+  document?: DocumentRecord;
+}
+
 export interface DashboardStats {
   totalDocuments: number;
   totalSizeBytes: number;
@@ -169,6 +223,12 @@ export interface DashboardStats {
   byFormat: Array<{
     format: DocumentFormat;
     count: number;
+  }>;
+  bySite: Array<{
+    siteId: string;
+    name: string;
+    count: number;
+    sizeBytes: number;
   }>;
   recentDocuments: DocumentRecord[];
 }
@@ -192,6 +252,7 @@ export interface PaginationMeta {
 
 export interface SearchFilters {
   q: string;
+  siteId?: string;
   classificationId?: string;
   yearId: string;
   monthId: string;

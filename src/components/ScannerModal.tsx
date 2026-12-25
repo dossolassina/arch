@@ -63,6 +63,7 @@ export function ScannerModal({
       await api.uploadDocuments({
         subCompanyId,
         documentTypeId,
+        uploadSource: 'scan',
         title: title.trim() || undefined,
         tags: tags.trim() || undefined,
         notes: notes.trim() || undefined,

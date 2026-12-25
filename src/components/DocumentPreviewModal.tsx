@@ -20,6 +20,7 @@ import type { DocumentRecord, DocumentTypeItem, UserProfile } from '../types/ged
 import { api, fetchAuthenticatedBlob } from '../lib/api.ts';
 import { downloadDocument, printDocument } from '../lib/documentActions.ts';
 import { formatBreadcrumbPath, formatBytes, formatDateTimeFr, formatLabel } from '../lib/format.ts';
+import { hasSubPermission } from '../lib/permissions.ts';
 import { PdfCanvasViewer } from './PdfCanvasViewer.tsx';
 
 interface DocumentPreviewModalProps {
@@ -83,9 +84,10 @@ export function DocumentPreviewModal({
   const canDownload = user.isAdmin || user.permissions.download;
   const canShare = user.isAdmin || user.permissions.share;
   const canPrint = user.isAdmin || user.permissions.print;
-  const canMoveCopy = user.isAdmin || user.permissions.moveCopy;
-  const canTrash = user.isAdmin || user.permissions.trashManage;
-  const canEdit = user.isAdmin || user.permissions.uploadScan;
+  const canCopy = hasSubPermission(user, 'moveCopy', 'copyDocuments');
+  const canMove = hasSubPermission(user, 'moveCopy', 'moveDocuments');
+  const canTrash = hasSubPermission(user, 'trashManage', 'trashPut');
+  const canEdit = hasSubPermission(user, 'uploadScan', 'editMetadata');
 
   useEffect(() => {
     setTitle(doc.title);
@@ -305,24 +307,28 @@ export function DocumentPreviewModal({
             </button>
           )}
 
-          {canMoveCopy && !doc.deletedAt && (
+          {(canCopy || canMove) && !doc.deletedAt && (
             <>
-              <button
-                type="button"
-                onClick={() => onCopy(doc)}
-                className="p-1.5 rounded-md text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
-                title="Copier"
-              >
-                <Copy className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => onCut(doc)}
-                className="p-1.5 rounded-md text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
-                title="Couper (Déplacer)"
-              >
-                <Scissors className="w-4 h-4" />
-              </button>
+              {canCopy && (
+                <button
+                  type="button"
+                  onClick={() => onCopy(doc)}
+                  className="p-1.5 rounded-md text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                  title="Copier"
+                >
+                  <Copy className="w-4 h-4" />
+                </button>
+              )}
+              {canMove && (
+                <button
+                  type="button"
+                  onClick={() => onCut(doc)}
+                  className="p-1.5 rounded-md text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                  title="Couper (Déplacer)"
+                >
+                  <Scissors className="w-4 h-4" />
+                </button>
+              )}
             </>
           )}
 

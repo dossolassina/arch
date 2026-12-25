@@ -21,6 +21,7 @@ import {
   X,
 } from 'lucide-react';
 import type { BrandSettings, GedClassification, GedSite, MonthNode, UserProfile, YearNode } from '../types/ged.ts';
+import { hasSubPermission } from '../lib/permissions.ts';
 import { BrandMark } from './BrandMark.tsx';
 
 export type ActiveNavView =
@@ -235,17 +236,16 @@ export function SidebarTree({
     return nextSites;
   }, [sites, isFilteringTree, normalizedTreeQuery]);
 
-  const canCreateSite = user.isAdmin || (user.permissions.manageSites && user.scopeMode === 'all');
+  const canCreateSite = hasSubPermission(user, 'manageSites', 'siteCreate') && (user.isAdmin || user.scopeMode === 'all');
   const canCreateClassificationInSite = (siteId: string) =>
-    user.isAdmin ||
-    (user.permissions.manageClassifications &&
-      (user.scopeMode === 'all' || (user.allowedSiteIds || []).includes(siteId)));
+    hasSubPermission(user, 'manageClassifications', 'classificationCreate') &&
+    (user.isAdmin || user.scopeMode === 'all' || (user.allowedSiteIds || []).includes(siteId));
   const canCreateYearInClassification = (siteId: string, clsId: string) =>
-    user.isAdmin ||
-    (user.permissions.managePeriods &&
-      (user.scopeMode === 'all' ||
-        (user.allowedSiteIds || []).includes(siteId) ||
-        (user.allowedClassificationIds || []).includes(clsId)));
+    hasSubPermission(user, 'managePeriods', 'periodCreate') &&
+    (user.isAdmin ||
+      user.scopeMode === 'all' ||
+      (user.allowedSiteIds || []).includes(siteId) ||
+      (user.allowedClassificationIds || []).includes(clsId));
   const adminActive =
     activeView.kind === 'admin_users' ||
     activeView.kind === 'admin_brand' ||

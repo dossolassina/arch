@@ -263,6 +263,7 @@ export function CameraScannerModal({
       await api.uploadDocuments({
         subCompanyId,
         documentTypeId,
+        uploadSource: 'scan',
         title: title.trim() || safeBase,
         tags,
         notes,

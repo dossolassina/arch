@@ -3,7 +3,7 @@ import Database from 'better-sqlite3';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { BrandSettings, UserPermissions, UserProfile } from '../src/types/ged.ts';
+import type { BrandSettings, UserPermissions, UserProfile, UserSubPermissions } from '../src/types/ged.ts';
 import { buildDemoPdfBuffer, buildDemoScanPngBuffer } from './demoFiles.ts';
 
 function resolveConfiguredDirectory(envValue: string | undefined, fallbackDir: string, varName: string): string {
@@ -83,6 +83,33 @@ export function createId(prefix = ''): string {
   return prefix ? `${prefix}_${crypto.randomUUID()}` : crypto.randomUUID();
 }
 
+export const ALL_SUB_PERMISSIONS: UserSubPermissions = {
+  readBrowse: true,
+  readPreview: true,
+  uploadFiles: true,
+  scanDocuments: true,
+  editMetadata: true,
+  shareCreate: true,
+  shareRevoke: true,
+  copyDocuments: true,
+  moveDocuments: true,
+  trashPut: true,
+  trashRestore: true,
+  trashPurge: true,
+  siteCreate: true,
+  siteRename: true,
+  siteDelete: true,
+  classificationCreate: true,
+  classificationEdit: true,
+  classificationDelete: true,
+  periodCreate: true,
+  periodRename: true,
+  periodDelete: true,
+  entityCreate: true,
+  entityRename: true,
+  entityDelete: true,
+};
+
 export const ALL_PERMISSIONS: UserPermissions = {
   read: true,
   uploadScan: true,
@@ -96,10 +123,33 @@ export const ALL_PERMISSIONS: UserPermissions = {
   managePeriods: true,
   manageEntities: true,
   manageStructure: true,
+  sub: { ...ALL_SUB_PERMISSIONS },
 };
+
+function resolveGroupSub<K extends keyof UserSubPermissions>(
+  rawSub: Record<string, unknown>,
+  parentEnabled: boolean,
+  keys: K[]
+): { parent: boolean; values: Pick<UserSubPermissions, K> } {
+  const hasAnyExplicit = keys.some((k) => rawSub[k] !== undefined);
+  const values = {} as Pick<UserSubPermissions, K>;
+  for (const k of keys) {
+    values[k] = hasAnyExplicit
+      ? rawSub[k] !== undefined
+        ? Boolean(rawSub[k])
+        : parentEnabled
+      : parentEnabled;
+  }
+  const parent = keys.some((k) => values[k]);
+  return { parent, values };
+}
 
 export function normalizeUserPermissions(raw: unknown): UserPermissions {
   const parsed = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const rawSub =
+    parsed.sub && typeof parsed.sub === 'object' && !Array.isArray(parsed.sub)
+      ? (parsed.sub as Record<string, unknown>)
+      : {};
   const legacyStructure = Boolean(parsed.manageStructure);
   const hasGranularStructure =
     parsed.manageSites !== undefined ||
@@ -107,29 +157,67 @@ export function normalizeUserPermissions(raw: unknown): UserPermissions {
     parsed.managePeriods !== undefined ||
     parsed.manageEntities !== undefined;
 
-  const manageSites = hasGranularStructure ? Boolean(parsed.manageSites) : legacyStructure;
-  const manageClassifications = hasGranularStructure ? Boolean(parsed.manageClassifications) : legacyStructure;
-  const managePeriods = hasGranularStructure ? Boolean(parsed.managePeriods) : legacyStructure;
-  const manageEntities = hasGranularStructure ? Boolean(parsed.manageEntities) : legacyStructure;
+  const baseManageSites = hasGranularStructure ? Boolean(parsed.manageSites) : legacyStructure;
+  const baseManageClassifications = hasGranularStructure ? Boolean(parsed.manageClassifications) : legacyStructure;
+  const baseManagePeriods = hasGranularStructure ? Boolean(parsed.managePeriods) : legacyStructure;
+  const baseManageEntities = hasGranularStructure ? Boolean(parsed.manageEntities) : legacyStructure;
+
+  const readGroup = resolveGroupSub(rawSub, Boolean(parsed.read), ['readBrowse', 'readPreview']);
+  const uploadGroup = resolveGroupSub(rawSub, Boolean(parsed.uploadScan), [
+    'uploadFiles',
+    'scanDocuments',
+    'editMetadata',
+  ]);
+  const shareGroup = resolveGroupSub(rawSub, Boolean(parsed.share), ['shareCreate', 'shareRevoke']);
+  const moveCopyGroup = resolveGroupSub(rawSub, Boolean(parsed.moveCopy), ['copyDocuments', 'moveDocuments']);
+  const trashGroup = resolveGroupSub(rawSub, Boolean(parsed.trashManage), [
+    'trashPut',
+    'trashRestore',
+    'trashPurge',
+  ]);
+  const sitesGroup = resolveGroupSub(rawSub, baseManageSites, ['siteCreate', 'siteRename', 'siteDelete']);
+  const clsGroup = resolveGroupSub(rawSub, baseManageClassifications, [
+    'classificationCreate',
+    'classificationEdit',
+    'classificationDelete',
+  ]);
+  const periodsGroup = resolveGroupSub(rawSub, baseManagePeriods, ['periodCreate', 'periodRename', 'periodDelete']);
+  const entitiesGroup = resolveGroupSub(rawSub, baseManageEntities, ['entityCreate', 'entityRename', 'entityDelete']);
+
+  const sub: UserSubPermissions = {
+    ...readGroup.values,
+    ...uploadGroup.values,
+    ...shareGroup.values,
+    ...moveCopyGroup.values,
+    ...trashGroup.values,
+    ...sitesGroup.values,
+    ...clsGroup.values,
+    ...periodsGroup.values,
+    ...entitiesGroup.values,
+  };
 
   return {
-    read: Boolean(parsed.read),
-    uploadScan: Boolean(parsed.uploadScan),
+    read: readGroup.parent,
+    uploadScan: uploadGroup.parent,
     download: Boolean(parsed.download),
-    share: Boolean(parsed.share),
+    share: shareGroup.parent,
     print: Boolean(parsed.print),
-    moveCopy: Boolean(parsed.moveCopy),
-    trashManage: Boolean(parsed.trashManage),
-    manageSites,
-    manageClassifications,
-    managePeriods,
-    manageEntities,
-    manageStructure: manageSites || manageClassifications || managePeriods || manageEntities,
+    moveCopy: moveCopyGroup.parent,
+    trashManage: trashGroup.parent,
+    manageSites: sitesGroup.parent,
+    manageClassifications: clsGroup.parent,
+    managePeriods: periodsGroup.parent,
+    manageEntities: entitiesGroup.parent,
+    manageStructure: sitesGroup.parent || clsGroup.parent || periodsGroup.parent || entitiesGroup.parent,
+    sub,
   };
 }
 
 export function parseUserRow(row: any): UserProfile {
-  let permissions: UserPermissions = { ...ALL_PERMISSIONS };
+  let permissions: UserPermissions = {
+    ...ALL_PERMISSIONS,
+    sub: { ...ALL_SUB_PERMISSIONS },
+  };
   try {
     const parsed = JSON.parse(row.permissions_json);
     permissions = normalizeUserPermissions(parsed);
@@ -138,7 +226,10 @@ export function parseUserRow(row: any): UserProfile {
   }
   const isAdmin = Boolean(row.is_admin);
   if (isAdmin) {
-    permissions = { ...ALL_PERMISSIONS };
+    permissions = {
+      ...ALL_PERMISSIONS,
+      sub: { ...ALL_SUB_PERMISSIONS },
+    };
   }
   return {
     id: row.id,
@@ -294,6 +385,7 @@ export function getSubCompanyFolderSegments(subCompanyId: string): string[] | nu
   const row = db
     .prepare(
       `SELECT
+        gs.name as site_name,
         gc.name as classification_name,
         gc.classification_type as classification_type,
         y.label as year_label,
@@ -305,10 +397,12 @@ export function getSubCompanyFolderSegments(subCompanyId: string): string[] | nu
        JOIN months m ON m.id = c.month_id
        JOIN years y ON y.id = m.year_id
        JOIN ged_classifications gc ON gc.id = y.classification_id
+       LEFT JOIN ged_sites gs ON gs.id = gc.site_id
        WHERE sc.id = ?`
     )
     .get(subCompanyId) as
     | {
+        site_name: string | null;
         classification_name: string;
         classification_type: string;
         year_label: string;
@@ -319,6 +413,7 @@ export function getSubCompanyFolderSegments(subCompanyId: string): string[] | nu
     | undefined;
   if (!row) return null;
   const baseSegments = [
+    sanitizeFsSegment(row.site_name || 'Site principal', 'Site'),
     sanitizeFsSegment(row.classification_name, 'Classeur'),
     sanitizeFsSegment(row.year_label, 'Annee'),
     sanitizeFsSegment(row.month_label, 'Mois'),
@@ -409,11 +504,20 @@ export function deleteUploadFileSafely(storedRelativePath: string): void {
 }
 
 export function deleteDocumentsForSubtree(
-  kind: 'classification' | 'year' | 'month' | 'company' | 'sub_company',
+  kind: 'site' | 'classification' | 'year' | 'month' | 'company' | 'sub_company',
   nodeId: string
 ): void {
   let sql = '';
   switch (kind) {
+    case 'site':
+      sql = `SELECT d.stored_filename FROM documents d
+             JOIN sub_companies sc ON sc.id = d.sub_company_id
+             JOIN companies c ON c.id = sc.company_id
+             JOIN months m ON m.id = c.month_id
+             JOIN years y ON y.id = m.year_id
+             JOIN ged_classifications gc ON gc.id = y.classification_id
+             WHERE gc.site_id = ?`;
+      break;
     case 'classification':
       sql = `SELECT d.stored_filename FROM documents d
              JOIN sub_companies sc ON sc.id = d.sub_company_id
@@ -480,20 +584,31 @@ export function syncUploadDirectoryTree(): void {
   };
 
   // 1. Ensure every level of the DB hierarchy exists in /data/uploads
+  const sites = db.prepare('SELECT id, name FROM ged_sites').all() as Array<{ id: string; name: string }>;
+  const siteSegMap = new Map<string, string>();
+  for (const s of sites) {
+    const seg = sanitizeFsSegment(s.name, 'Site');
+    siteSegMap.set(s.id, seg);
+    registerDir([seg]);
+  }
+  const fallbackSiteSeg = sites[0] ? siteSegMap.get(sites[0].id) || 'Site_principal' : 'Site_principal';
+
   const classifications = db
-    .prepare('SELECT id, name, classification_type FROM ged_classifications')
+    .prepare('SELECT id, site_id, name, classification_type FROM ged_classifications')
     .all() as Array<{
     id: string;
+    site_id: string;
     name: string;
     classification_type: string;
   }>;
-  const clsMap = new Map<string, string>();
+  const clsMap = new Map<string, string[]>();
   const clsTypeMap = new Map<string, string>();
   for (const cls of classifications) {
-    const seg = sanitizeFsSegment(cls.name, 'Classeur');
-    clsMap.set(cls.id, seg);
+    const siteSeg = siteSegMap.get(cls.site_id) || fallbackSiteSeg;
+    const clsSegs = [siteSeg, sanitizeFsSegment(cls.name, 'Classeur')];
+    clsMap.set(cls.id, clsSegs);
     clsTypeMap.set(cls.id, cls.classification_type === 'centre' ? 'centre' : 'assurance');
-    registerDir([seg]);
+    registerDir(clsSegs);
   }
 
   const years = db.prepare('SELECT id, classification_id, label FROM years').all() as Array<{
@@ -504,9 +619,9 @@ export function syncUploadDirectoryTree(): void {
   const yearSegMap = new Map<string, string[]>();
   const yearClsTypeMap = new Map<string, string>();
   for (const y of years) {
-    const clsSeg = clsMap.get(y.classification_id);
-    if (!clsSeg) continue;
-    const segs = [clsSeg, sanitizeFsSegment(y.label, 'Annee')];
+    const clsSegs = clsMap.get(y.classification_id);
+    if (!clsSegs) continue;
+    const segs = [...clsSegs, sanitizeFsSegment(y.label, 'Annee')];
     yearSegMap.set(y.id, segs);
     yearClsTypeMap.set(y.id, clsTypeMap.get(y.classification_id) || 'assurance');
     registerDir(segs);
@@ -653,18 +768,16 @@ export function purgeExpiredTrashDocuments(force = false): number {
   }
   lastTrashPurgeCheckAt = nowMs;
   const cutoffIso = new Date(nowMs - TRASH_RETENTION_DAYS * 86_400_000).toISOString();
-  const expiredRows = db
+  let purged = 0;
+  let structureChanged = false;
+
+  const expiredDocs = db
     .prepare('SELECT id, title, stored_filename FROM documents WHERE deleted_at IS NOT NULL AND deleted_at <= ?')
     .all(cutoffIso) as Array<{ id: string; title: string; stored_filename: string }>;
-
-  if (expiredRows.length === 0) return 0;
-
-  const delStmt = db.prepare('DELETE FROM documents WHERE id = ?');
-  let purged = 0;
-
-  for (const row of expiredRows) {
+  const delDocStmt = db.prepare('DELETE FROM documents WHERE id = ?');
+  for (const row of expiredDocs) {
     deleteUploadFileSafely(row.stored_filename || '');
-    delStmt.run(row.id);
+    delDocStmt.run(row.id);
     recordAuditLog({
       userId: null,
       username: 'system',
@@ -678,6 +791,94 @@ export function purgeExpiredTrashDocuments(force = false): number {
       details: `Conservation maximale de ${TRASH_RETENTION_DAYS} jours dépassée`,
     });
     purged++;
+  }
+
+  const structureConfigs: Array<{
+    kind: 'sub_company' | 'company' | 'month' | 'year' | 'classification' | 'site';
+    table: string;
+    labelCol: string;
+    auditAction: string;
+  }> = [
+    { kind: 'sub_company', table: 'sub_companies', labelCol: 'name', auditAction: 'structure.sub_company_auto_purge' },
+    { kind: 'company', table: 'companies', labelCol: 'name', auditAction: 'structure.company_auto_purge' },
+    { kind: 'month', table: 'months', labelCol: 'label', auditAction: 'structure.month_auto_purge' },
+    { kind: 'year', table: 'years', labelCol: 'label', auditAction: 'structure.year_auto_purge' },
+    { kind: 'classification', table: 'ged_classifications', labelCol: 'name', auditAction: 'structure.classification_auto_purge' },
+    { kind: 'site', table: 'ged_sites', labelCol: 'name', auditAction: 'structure.site_auto_purge' },
+  ];
+
+  for (const cfg of structureConfigs) {
+    const rows = db
+      .prepare(`SELECT id, ${cfg.labelCol} as label FROM ${cfg.table} WHERE deleted_at IS NOT NULL AND deleted_at <= ?`)
+      .all(cutoffIso) as Array<{ id: string; label: string }>;
+    const delStmt = db.prepare(`DELETE FROM ${cfg.table} WHERE id = ?`);
+    for (const row of rows) {
+      deleteDocumentsForSubtree(cfg.kind, row.id);
+      delStmt.run(row.id);
+      recordAuditLog({
+        userId: null,
+        username: 'system',
+        userFullName: `Système (Rétention ${TRASH_RETENTION_DAYS} j)`,
+        action: cfg.auditAction,
+        actionLabel: 'Purge automatique (corbeille)',
+        category: 'structure',
+        targetType: cfg.kind,
+        targetId: row.id,
+        targetLabel: row.label,
+        details: `Conservation maximale de ${TRASH_RETENTION_DAYS} jours dépassée`,
+      });
+      purged++;
+      structureChanged = true;
+    }
+  }
+
+  const expiredUsers = db
+    .prepare('SELECT id, username, full_name FROM users WHERE deleted_at IS NOT NULL AND deleted_at <= ?')
+    .all(cutoffIso) as Array<{ id: string; username: string; full_name: string }>;
+  const delUserStmt = db.prepare('DELETE FROM users WHERE id = ?');
+  for (const row of expiredUsers) {
+    delUserStmt.run(row.id);
+    recordAuditLog({
+      userId: null,
+      username: 'system',
+      userFullName: `Système (Rétention ${TRASH_RETENTION_DAYS} j)`,
+      action: 'admin.user_auto_purge',
+      actionLabel: 'Purge automatique (utilisateur)',
+      category: 'admin',
+      targetType: 'user',
+      targetId: row.id,
+      targetLabel: `${row.full_name} (@${row.username})`,
+      details: `Conservation maximale de ${TRASH_RETENTION_DAYS} jours dépassée`,
+    });
+    purged++;
+  }
+
+  const expiredTypes = db
+    .prepare('SELECT id, label FROM document_types WHERE deleted_at IS NOT NULL AND deleted_at <= ?')
+    .all(cutoffIso) as Array<{ id: string; label: string }>;
+  const countTypeRefsStmt = db.prepare('SELECT COUNT(*) as c FROM documents WHERE document_type_id = ?');
+  const delTypeStmt = db.prepare('DELETE FROM document_types WHERE id = ?');
+  for (const row of expiredTypes) {
+    const refs = (countTypeRefsStmt.get(row.id) as any)?.c ?? 0;
+    if (refs > 0) continue;
+    delTypeStmt.run(row.id);
+    recordAuditLog({
+      userId: null,
+      username: 'system',
+      userFullName: `Système (Rétention ${TRASH_RETENTION_DAYS} j)`,
+      action: 'admin.type_auto_purge',
+      actionLabel: 'Purge automatique (catégorie)',
+      category: 'admin',
+      targetType: 'document_type',
+      targetId: row.id,
+      targetLabel: row.label,
+      details: `Conservation maximale de ${TRASH_RETENTION_DAYS} jours dépassée`,
+    });
+    purged++;
+  }
+
+  if (structureChanged) {
+    syncUploadDirectoryTree();
   }
 
   return purged;
@@ -822,7 +1023,7 @@ export function initDatabase(): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
-      username TEXT UNIQUE NOT NULL,
+      username TEXT NOT NULL,
       full_name TEXT NOT NULL,
       role_label TEXT NOT NULL DEFAULT 'Collaborateur',
       password_hash TEXT NOT NULL,
@@ -834,7 +1035,9 @@ export function initDatabase(): void {
       allowed_classification_ids_json TEXT NOT NULL DEFAULT '[]',
       allowed_company_ids_json TEXT NOT NULL DEFAULT '[]',
       allowed_sub_company_ids_json TEXT NOT NULL DEFAULT '[]',
-      created_at TEXT NOT NULL
+      created_at TEXT NOT NULL,
+      deleted_at TEXT,
+      deleted_by_name TEXT
     );
 
     CREATE TABLE IF NOT EXISTS sessions (
@@ -858,26 +1061,32 @@ export function initDatabase(): void {
 
     CREATE TABLE IF NOT EXISTS document_types (
       id TEXT PRIMARY KEY,
-      label TEXT UNIQUE NOT NULL,
+      label TEXT NOT NULL,
       color TEXT NOT NULL DEFAULT '#1D4ED8',
       is_system INTEGER NOT NULL DEFAULT 0,
-      sort_order INTEGER NOT NULL DEFAULT 0
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      deleted_at TEXT,
+      deleted_by_name TEXT
     );
 
     CREATE TABLE IF NOT EXISTS ged_sites (
       id TEXT PRIMARY KEY,
-      name TEXT UNIQUE NOT NULL,
+      name TEXT NOT NULL,
       sort_order INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL
+      created_at TEXT NOT NULL,
+      deleted_at TEXT,
+      deleted_by_name TEXT
     );
 
     CREATE TABLE IF NOT EXISTS ged_classifications (
       id TEXT PRIMARY KEY,
       site_id TEXT NOT NULL DEFAULT 'site_default' REFERENCES ged_sites(id) ON DELETE CASCADE,
-      name TEXT UNIQUE NOT NULL,
+      name TEXT NOT NULL,
       classification_type TEXT NOT NULL DEFAULT 'assurance',
       sort_order INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL
+      created_at TEXT NOT NULL,
+      deleted_at TEXT,
+      deleted_by_name TEXT
     );
 
     CREATE TABLE IF NOT EXISTS years (
@@ -885,7 +1094,8 @@ export function initDatabase(): void {
       classification_id TEXT NOT NULL DEFAULT 'cls_default' REFERENCES ged_classifications(id) ON DELETE CASCADE,
       label TEXT NOT NULL,
       created_at TEXT NOT NULL,
-      UNIQUE(classification_id, label)
+      deleted_at TEXT,
+      deleted_by_name TEXT
     );
 
     CREATE TABLE IF NOT EXISTS months (
@@ -894,7 +1104,8 @@ export function initDatabase(): void {
       month_number INTEGER NOT NULL,
       label TEXT NOT NULL,
       created_at TEXT NOT NULL,
-      UNIQUE(year_id, month_number)
+      deleted_at TEXT,
+      deleted_by_name TEXT
     );
 
     CREATE TABLE IF NOT EXISTS companies (
@@ -902,7 +1113,8 @@ export function initDatabase(): void {
       month_id TEXT NOT NULL REFERENCES months(id) ON DELETE CASCADE,
       name TEXT NOT NULL,
       created_at TEXT NOT NULL,
-      UNIQUE(month_id, name)
+      deleted_at TEXT,
+      deleted_by_name TEXT
     );
 
     CREATE TABLE IF NOT EXISTS sub_companies (
@@ -910,7 +1122,8 @@ export function initDatabase(): void {
       company_id TEXT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
       name TEXT NOT NULL,
       created_at TEXT NOT NULL,
-      UNIQUE(company_id, name)
+      deleted_at TEXT,
+      deleted_by_name TEXT
     );
 
     CREATE TABLE IF NOT EXISTS documents (
@@ -1017,6 +1230,41 @@ export function initDatabase(): void {
      SET site_id = ?
      WHERE site_id IS NULL OR trim(site_id) = '' OR site_id NOT IN (SELECT id FROM ged_sites)`
   ).run(fallbackSiteId);
+
+  // Migrate legacy global UNIQUE(name) constraint on ged_classifications to UNIQUE(site_id, name)
+  const clsIndexes = db.prepare('PRAGMA index_list(ged_classifications)').all() as Array<{ name: string; unique: number }>;
+  const hasGlobalUniqueClsName = clsIndexes.some((idx) => {
+    if (!idx.unique) return false;
+    const cols = db
+      .prepare(`PRAGMA index_info("${idx.name.replace(/"/g, '""')}")`)
+      .all() as Array<{ name: string }>;
+    return cols.length === 1 && cols[0].name === 'name';
+  });
+  if (hasGlobalUniqueClsName) {
+    db.pragma('foreign_keys = OFF');
+    try {
+      const migrateClassifications = db.transaction(() => {
+        db.exec(`
+          CREATE TABLE ged_classifications_new (
+            id TEXT PRIMARY KEY,
+            site_id TEXT NOT NULL DEFAULT 'site_default' REFERENCES ged_sites(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            classification_type TEXT NOT NULL DEFAULT 'assurance',
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            UNIQUE(site_id, name)
+          );
+          INSERT INTO ged_classifications_new (id, site_id, name, classification_type, sort_order, created_at)
+          SELECT id, site_id, name, classification_type, sort_order, created_at FROM ged_classifications;
+          DROP TABLE ged_classifications;
+          ALTER TABLE ged_classifications_new RENAME TO ged_classifications;
+        `);
+      });
+      migrateClassifications();
+    } finally {
+      db.pragma('foreign_keys = ON');
+    }
+  }
   db.exec('CREATE INDEX IF NOT EXISTS idx_classifications_site ON ged_classifications(site_id);');
 
   // Seed default classeur if none exist yet, and migrate legacy default name
@@ -1127,6 +1375,179 @@ export function initDatabase(): void {
   if (!hasMetadataCol) {
     db.exec("ALTER TABLE documents ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}'");
   }
+
+  // Ensure soft-delete columns & partial unique indexes (WHERE deleted_at IS NULL) across all entity tables
+  const softDeleteTableMigrations: Array<{
+    table: string;
+    createNewSql: string;
+    columnsCsv: string;
+  }> = [
+    {
+      table: 'users',
+      createNewSql: `CREATE TABLE users_new (
+        id TEXT PRIMARY KEY,
+        username TEXT NOT NULL,
+        full_name TEXT NOT NULL,
+        role_label TEXT NOT NULL DEFAULT 'Collaborateur',
+        password_hash TEXT NOT NULL,
+        is_admin INTEGER NOT NULL DEFAULT 0,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        permissions_json TEXT NOT NULL,
+        scope_mode TEXT NOT NULL DEFAULT 'all',
+        allowed_site_ids_json TEXT NOT NULL DEFAULT '[]',
+        allowed_classification_ids_json TEXT NOT NULL DEFAULT '[]',
+        allowed_company_ids_json TEXT NOT NULL DEFAULT '[]',
+        allowed_sub_company_ids_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        deleted_at TEXT,
+        deleted_by_name TEXT
+      );`,
+      columnsCsv:
+        'id, username, full_name, role_label, password_hash, is_admin, is_active, permissions_json, scope_mode, allowed_site_ids_json, allowed_classification_ids_json, allowed_company_ids_json, allowed_sub_company_ids_json, created_at, deleted_at, deleted_by_name',
+    },
+    {
+      table: 'document_types',
+      createNewSql: `CREATE TABLE document_types_new (
+        id TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        color TEXT NOT NULL DEFAULT '#1D4ED8',
+        is_system INTEGER NOT NULL DEFAULT 0,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        deleted_at TEXT,
+        deleted_by_name TEXT
+      );`,
+      columnsCsv: 'id, label, color, is_system, sort_order, deleted_at, deleted_by_name',
+    },
+    {
+      table: 'ged_sites',
+      createNewSql: `CREATE TABLE ged_sites_new (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        deleted_at TEXT,
+        deleted_by_name TEXT
+      );`,
+      columnsCsv: 'id, name, sort_order, created_at, deleted_at, deleted_by_name',
+    },
+    {
+      table: 'ged_classifications',
+      createNewSql: `CREATE TABLE ged_classifications_new (
+        id TEXT PRIMARY KEY,
+        site_id TEXT NOT NULL DEFAULT 'site_default' REFERENCES ged_sites(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        classification_type TEXT NOT NULL DEFAULT 'assurance',
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        deleted_at TEXT,
+        deleted_by_name TEXT
+      );`,
+      columnsCsv: 'id, site_id, name, classification_type, sort_order, created_at, deleted_at, deleted_by_name',
+    },
+    {
+      table: 'years',
+      createNewSql: `CREATE TABLE years_new (
+        id TEXT PRIMARY KEY,
+        classification_id TEXT NOT NULL DEFAULT 'cls_default' REFERENCES ged_classifications(id) ON DELETE CASCADE,
+        label TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        deleted_at TEXT,
+        deleted_by_name TEXT
+      );`,
+      columnsCsv: 'id, classification_id, label, created_at, deleted_at, deleted_by_name',
+    },
+    {
+      table: 'months',
+      createNewSql: `CREATE TABLE months_new (
+        id TEXT PRIMARY KEY,
+        year_id TEXT NOT NULL REFERENCES years(id) ON DELETE CASCADE,
+        month_number INTEGER NOT NULL,
+        label TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        deleted_at TEXT,
+        deleted_by_name TEXT
+      );`,
+      columnsCsv: 'id, year_id, month_number, label, created_at, deleted_at, deleted_by_name',
+    },
+    {
+      table: 'companies',
+      createNewSql: `CREATE TABLE companies_new (
+        id TEXT PRIMARY KEY,
+        month_id TEXT NOT NULL REFERENCES months(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        deleted_at TEXT,
+        deleted_by_name TEXT
+      );`,
+      columnsCsv: 'id, month_id, name, created_at, deleted_at, deleted_by_name',
+    },
+    {
+      table: 'sub_companies',
+      createNewSql: `CREATE TABLE sub_companies_new (
+        id TEXT PRIMARY KEY,
+        company_id TEXT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        deleted_at TEXT,
+        deleted_by_name TEXT
+      );`,
+      columnsCsv: 'id, company_id, name, created_at, deleted_at, deleted_by_name',
+    },
+  ];
+
+  for (const spec of softDeleteTableMigrations) {
+    const cols = db.prepare(`PRAGMA table_info(${spec.table})`).all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === 'deleted_at')) {
+      db.exec(`ALTER TABLE ${spec.table} ADD COLUMN deleted_at TEXT`);
+    }
+    if (!cols.some((c) => c.name === 'deleted_by_name')) {
+      db.exec(`ALTER TABLE ${spec.table} ADD COLUMN deleted_by_name TEXT`);
+    }
+    const idxList = db.prepare(`PRAGMA index_list(${spec.table})`).all() as Array<{
+      name: string;
+      unique: number;
+      origin: string;
+    }>;
+    const hasInlineUnique = idxList.some((idx) => idx.unique && idx.origin === 'u');
+    if (hasInlineUnique) {
+      db.pragma('foreign_keys = OFF');
+      try {
+        const rebuildTable = db.transaction(() => {
+          db.exec(`
+            ${spec.createNewSql}
+            INSERT INTO ${spec.table}_new (${spec.columnsCsv})
+            SELECT ${spec.columnsCsv} FROM ${spec.table};
+            DROP TABLE ${spec.table};
+            ALTER TABLE ${spec.table}_new RENAME TO ${spec.table};
+          `);
+        });
+        rebuildTable();
+      } finally {
+        db.pragma('foreign_keys = ON');
+      }
+    }
+  }
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_classifications_site ON ged_classifications(site_id);
+    CREATE INDEX IF NOT EXISTS idx_years_classification ON years(classification_id);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_users_active_username ON users(username) WHERE deleted_at IS NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_doc_types_active_label ON document_types(label) WHERE deleted_at IS NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_ged_sites_active_name ON ged_sites(name) WHERE deleted_at IS NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_ged_cls_active_site_name ON ged_classifications(site_id, name) WHERE deleted_at IS NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_years_active_cls_label ON years(classification_id, label) WHERE deleted_at IS NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_months_active_year_num ON months(year_id, month_number) WHERE deleted_at IS NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_companies_active_month_name ON companies(month_id, name) WHERE deleted_at IS NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_sub_companies_active_comp_name ON sub_companies(company_id, name) WHERE deleted_at IS NULL;
+    CREATE INDEX IF NOT EXISTS idx_users_deleted ON users(deleted_at);
+    CREATE INDEX IF NOT EXISTS idx_doc_types_deleted ON document_types(deleted_at);
+    CREATE INDEX IF NOT EXISTS idx_ged_sites_deleted ON ged_sites(deleted_at);
+    CREATE INDEX IF NOT EXISTS idx_ged_cls_deleted ON ged_classifications(deleted_at);
+    CREATE INDEX IF NOT EXISTS idx_years_deleted ON years(deleted_at);
+    CREATE INDEX IF NOT EXISTS idx_months_deleted ON months(deleted_at);
+    CREATE INDEX IF NOT EXISTS idx_companies_deleted ON companies(deleted_at);
+    CREATE INDEX IF NOT EXISTS idx_sub_companies_deleted ON sub_companies(deleted_at);
+  `);
 
   // Seed white-label defaults
   const brandRow = db.prepare('SELECT id FROM brand_settings WHERE id = 1').get();

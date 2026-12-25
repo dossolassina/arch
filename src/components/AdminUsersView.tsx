@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { ChevronDown, ChevronRight, Edit2, Layers, MapPin, Shield, Trash2, UserPlus, X } from 'lucide-react';
-import type { GedSite, UserPermissions, UserProfile } from '../types/ged.ts';
+import type { GedSite, UserPermissions, UserProfile, UserSubPermissions } from '../types/ged.ts';
 import { api } from '../lib/api.ts';
 import { formatDateFr } from '../lib/format.ts';
 
@@ -8,50 +8,201 @@ interface AdminUsersViewProps {
   currentUser: UserProfile;
   sites: GedSite[];
   onCurrentUserUpdated?: (user: UserProfile) => void;
+  onTrashChanged?: () => void;
   onToast: (type: 'success' | 'error' | 'info', message: string) => void;
 }
 
-type EditablePermissionKey = Exclude<keyof UserPermissions, 'manageStructure'>;
+type EditablePermissionKey = Exclude<keyof UserPermissions, 'manageStructure' | 'sub'>;
+type SubPermissionKey = keyof UserSubPermissions;
 
-const DOCUMENT_PERMISSION_META: Array<{ key: EditablePermissionKey; short: string; label: string; desc: string }> = [
-  { key: 'read', short: 'Lecture', label: 'Lecture & Prévisualisation', desc: 'Consulter les dossiers et ouvrir la visionneuse' },
-  { key: 'uploadScan', short: 'Ajout/Scan', label: 'Téléversement & Scan', desc: 'Ajouter, numériser et éditer les métadonnées' },
-  { key: 'download', short: 'Téléch.', label: 'Téléchargement', desc: 'Sauvegarder les fichiers sur l’appareil' },
-  { key: 'share', short: 'Partage', label: 'Partage par lien', desc: 'Générer et révoquer des liens de partage' },
-  { key: 'print', short: 'Impression', label: 'Impression', desc: 'Imprimer directement les documents' },
-  { key: 'moveCopy', short: 'Copie/Dépl.', label: 'Copier / Couper / Déplacer', desc: 'Transférer des fichiers entre groupes et centres' },
-  { key: 'trashManage', short: 'Corbeille', label: 'Corbeille & Suppression', desc: 'Supprimer, restaurer ou purger définitivement' },
+interface PermissionMetaItem {
+  key: EditablePermissionKey;
+  short: string;
+  label: string;
+  desc: string;
+  subItems?: Array<{ key: SubPermissionKey; label: string }>;
+}
+
+const DOCUMENT_PERMISSION_META: PermissionMetaItem[] = [
+  {
+    key: 'read',
+    short: 'Lecture',
+    label: 'Lecture & Prévisualisation',
+    desc: 'Consulter les dossiers et ouvrir la visionneuse',
+    subItems: [
+      { key: 'readBrowse', label: 'Consulter dossiers & listes' },
+      { key: 'readPreview', label: 'Ouvrir la visionneuse' },
+    ],
+  },
+  {
+    key: 'uploadScan',
+    short: 'Ajout/Scan',
+    label: 'Téléversement & Scan',
+    desc: 'Ajouter, numériser et éditer les métadonnées',
+    subItems: [
+      { key: 'uploadFiles', label: 'Téléverser des fichiers' },
+      { key: 'scanDocuments', label: 'Numériser (Photo / Scanner)' },
+      { key: 'editMetadata', label: 'Éditer les métadonnées' },
+    ],
+  },
+  {
+    key: 'download',
+    short: 'Téléch.',
+    label: 'Téléchargement',
+    desc: 'Sauvegarder les fichiers sur l’appareil',
+  },
+  {
+    key: 'share',
+    short: 'Partage',
+    label: 'Partage par lien',
+    desc: 'Générer et révoquer des liens de partage',
+    subItems: [
+      { key: 'shareCreate', label: 'Générer des liens' },
+      { key: 'shareRevoke', label: 'Révoquer des liens' },
+    ],
+  },
+  {
+    key: 'print',
+    short: 'Impression',
+    label: 'Impression',
+    desc: 'Imprimer directement les documents',
+  },
+  {
+    key: 'moveCopy',
+    short: 'Copie/Dépl.',
+    label: 'Copier / Couper / Déplacer',
+    desc: 'Transférer des fichiers entre groupes et centres',
+    subItems: [
+      { key: 'copyDocuments', label: 'Copier' },
+      { key: 'moveDocuments', label: 'Couper / Déplacer' },
+    ],
+  },
+  {
+    key: 'trashManage',
+    short: 'Corbeille',
+    label: 'Corbeille & Suppression',
+    desc: 'Supprimer, restaurer ou purger définitivement',
+    subItems: [
+      { key: 'trashPut', label: 'Mettre à la corbeille' },
+      { key: 'trashRestore', label: 'Restaurer' },
+      { key: 'trashPurge', label: 'Purger définitivement' },
+    ],
+  },
 ];
 
-const STRUCTURE_PERMISSION_META: Array<{ key: EditablePermissionKey; short: string; label: string; desc: string }> = [
-  { key: 'manageSites', short: 'Sites', label: 'Gestion des sites', desc: 'Créer, renommer ou supprimer des sites' },
+const STRUCTURE_PERMISSION_META: PermissionMetaItem[] = [
+  {
+    key: 'manageSites',
+    short: 'Sites',
+    label: 'Gestion des sites',
+    desc: 'Créer, renommer ou supprimer des sites',
+    subItems: [
+      { key: 'siteCreate', label: 'Créer' },
+      { key: 'siteRename', label: 'Renommer' },
+      { key: 'siteDelete', label: 'Supprimer' },
+    ],
+  },
   {
     key: 'manageClassifications',
     short: 'Classeurs',
     label: 'Gestion des classeurs',
     desc: 'Créer, renommer, changer le type (Assurance / Centre) ou supprimer',
+    subItems: [
+      { key: 'classificationCreate', label: 'Créer' },
+      { key: 'classificationEdit', label: 'Renommer / modifier' },
+      { key: 'classificationDelete', label: 'Supprimer' },
+    ],
   },
   {
     key: 'managePeriods',
     short: 'Années/Mois',
     label: 'Gestion des années & mois',
     desc: 'Créer, renommer ou supprimer les années et mois',
+    subItems: [
+      { key: 'periodCreate', label: 'Créer' },
+      { key: 'periodRename', label: 'Renommer' },
+      { key: 'periodDelete', label: 'Supprimer' },
+    ],
   },
   {
     key: 'manageEntities',
     short: 'Ass./Grp./Ctr.',
     label: 'Gestion des assurances, groupes & centres',
     desc: 'Créer, renommer ou supprimer les assurances, groupes et centres',
+    subItems: [
+      { key: 'entityCreate', label: 'Créer' },
+      { key: 'entityRename', label: 'Renommer' },
+      { key: 'entityDelete', label: 'Supprimer' },
+    ],
   },
 ];
 
 const ALL_PERMISSION_META = [...DOCUMENT_PERMISSION_META, ...STRUCTURE_PERMISSION_META];
 
-function withDerivedStructure(perms: Omit<UserPermissions, 'manageStructure'>): UserPermissions {
+const ALL_TRUE_SUB_PERMS: UserSubPermissions = {
+  readBrowse: true,
+  readPreview: true,
+  uploadFiles: true,
+  scanDocuments: true,
+  editMetadata: true,
+  shareCreate: true,
+  shareRevoke: true,
+  copyDocuments: true,
+  moveDocuments: true,
+  trashPut: true,
+  trashRestore: true,
+  trashPurge: true,
+  siteCreate: true,
+  siteRename: true,
+  siteDelete: true,
+  classificationCreate: true,
+  classificationEdit: true,
+  classificationDelete: true,
+  periodCreate: true,
+  periodRename: true,
+  periodDelete: true,
+  entityCreate: true,
+  entityRename: true,
+  entityDelete: true,
+};
+
+function withDerivedStructure(
+  perms: Omit<UserPermissions, 'manageStructure'>
+): UserPermissions {
+  const existingSub = perms.sub;
+  const sub = {} as UserSubPermissions;
+
+  const resolvedParents = {
+    read: perms.read,
+    uploadScan: perms.uploadScan,
+    download: perms.download,
+    share: perms.share,
+    print: perms.print,
+    moveCopy: perms.moveCopy,
+    trashManage: perms.trashManage,
+    manageSites: perms.manageSites,
+    manageClassifications: perms.manageClassifications,
+    managePeriods: perms.managePeriods,
+    manageEntities: perms.manageEntities,
+  };
+
+  for (const meta of ALL_PERMISSION_META) {
+    if (!meta.subItems?.length) continue;
+    const hasAnyDefined = existingSub && meta.subItems.some((item) => existingSub[item.key] !== undefined);
+    for (const item of meta.subItems) {
+      sub[item.key] = hasAnyDefined ? Boolean(existingSub[item.key]) : Boolean(perms[meta.key]);
+    }
+    resolvedParents[meta.key] = meta.subItems.some((item) => sub[item.key]);
+  }
+
   return {
-    ...perms,
+    ...resolvedParents,
     manageStructure:
-      perms.manageSites || perms.manageClassifications || perms.managePeriods || perms.manageEntities,
+      resolvedParents.manageSites ||
+      resolvedParents.manageClassifications ||
+      resolvedParents.managePeriods ||
+      resolvedParents.manageEntities,
+    sub,
   };
 }
 
@@ -81,9 +232,16 @@ const ALL_TRUE_PERMS: UserPermissions = withDerivedStructure({
   manageClassifications: true,
   managePeriods: true,
   manageEntities: true,
+  sub: { ...ALL_TRUE_SUB_PERMS },
 });
 
-export function AdminUsersView({ currentUser, sites, onCurrentUserUpdated, onToast }: AdminUsersViewProps) {
+export function AdminUsersView({
+  currentUser,
+  sites,
+  onCurrentUserUpdated,
+  onTrashChanged,
+  onToast,
+}: AdminUsersViewProps) {
   const [users, setUsers] = useState<UserProfile[]>([]);
   const [loading, setLoading] = useState(true);
   const [modalOpen, setModalOpen] = useState(false);
@@ -167,8 +325,37 @@ export function AdminUsersView({ currentUser, sites, onCurrentUserUpdated, onToa
     setModalOpen(true);
   };
 
-  const togglePermission = (key: EditablePermissionKey, checked: boolean) => {
-    setPermissions((prev) => withDerivedStructure({ ...prev, [key]: checked }));
+  const togglePermission = (item: PermissionMetaItem, checked: boolean) => {
+    setPermissions((prev) => {
+      const nextSub: UserSubPermissions = {
+        ...(prev.sub || ALL_TRUE_SUB_PERMS),
+      };
+      if (item.subItems?.length) {
+        for (const subItem of item.subItems) {
+          nextSub[subItem.key] = checked;
+        }
+      }
+      return withDerivedStructure({
+        ...prev,
+        [item.key]: checked,
+        sub: nextSub,
+      });
+    });
+  };
+
+  const toggleSubPermission = (item: PermissionMetaItem, subKey: SubPermissionKey, checked: boolean) => {
+    setPermissions((prev) => {
+      const baseSub: UserSubPermissions = {
+        ...(withDerivedStructure(prev).sub as UserSubPermissions),
+      };
+      baseSub[subKey] = checked;
+      const anyChecked = item.subItems ? item.subItems.some((s) => baseSub[s.key]) : checked;
+      return withDerivedStructure({
+        ...prev,
+        [item.key]: anyChecked,
+        sub: baseSub,
+      });
+    });
   };
 
   const toggleScopeExpand = (id: string) => {
@@ -286,9 +473,10 @@ export function AdminUsersView({ currentUser, sites, onCurrentUserUpdated, onToa
     if (!confirmDeleteUser) return;
     try {
       await api.deleteUser(confirmDeleteUser.id);
-      onToast('info', `Compte « ${confirmDeleteUser.username} » supprimé.`);
+      onToast('info', `Compte « ${confirmDeleteUser.username} » déplacé dans la corbeille.`);
       setConfirmDeleteUser(null);
       loadUsers();
+      onTrashChanged?.();
     } catch (err: any) {
       onToast('error', err?.message || 'Suppression impossible.');
     }
@@ -296,7 +484,15 @@ export function AdminUsersView({ currentUser, sites, onCurrentUserUpdated, onToa
 
   const summarizePerms = (u: UserProfile) => {
     if (u.isAdmin) return 'Accès administrateur complet';
-    const enabled = ALL_PERMISSION_META.filter((m) => u.permissions[m.key]).map((m) => m.short);
+    const enabled = ALL_PERMISSION_META.filter((m) => u.permissions[m.key]).map((m) => {
+      if (m.subItems?.length && u.permissions.sub) {
+        const count = m.subItems.filter((s) => u.permissions.sub?.[s.key]).length;
+        if (count > 0 && count < m.subItems.length) {
+          return `${m.short} (${count}/${m.subItems.length})`;
+        }
+      }
+      return m.short;
+    });
     return enabled.length ? enabled.join(' · ') : 'Aucun droit actif';
   };
 
@@ -679,21 +875,13 @@ export function AdminUsersView({ currentUser, sites, onCurrentUserUpdated, onToa
                       </p>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                         {DOCUMENT_PERMISSION_META.map((item) => (
-                          <label
+                          <PermissionCard
                             key={item.key}
-                            className="flex items-start gap-2.5 p-3 rounded-md border border-zinc-300 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800/50 cursor-pointer"
-                          >
-                            <input
-                              type="checkbox"
-                              checked={permissions[item.key]}
-                              onChange={(e) => togglePermission(item.key, e.target.checked)}
-                              className="mt-0.5 rounded border-zinc-400"
-                            />
-                            <div>
-                              <p className="text-xs font-bold text-zinc-950 dark:text-zinc-50">{item.label}</p>
-                              <p className="text-[11px] font-medium text-zinc-700 dark:text-zinc-300">{item.desc}</p>
-                            </div>
-                          </label>
+                            item={item}
+                            permissions={permissions}
+                            onToggleParent={(checked) => togglePermission(item, checked)}
+                            onToggleSub={(subKey, checked) => toggleSubPermission(item, subKey, checked)}
+                          />
                         ))}
                       </div>
                     </div>
@@ -705,21 +893,13 @@ export function AdminUsersView({ currentUser, sites, onCurrentUserUpdated, onToa
                       </p>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                         {STRUCTURE_PERMISSION_META.map((item) => (
-                          <label
+                          <PermissionCard
                             key={item.key}
-                            className="flex items-start gap-2.5 p-3 rounded-md border border-zinc-300 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800/50 cursor-pointer"
-                          >
-                            <input
-                              type="checkbox"
-                              checked={permissions[item.key]}
-                              onChange={(e) => togglePermission(item.key, e.target.checked)}
-                              className="mt-0.5 rounded border-zinc-400"
-                            />
-                            <div>
-                              <p className="text-xs font-bold text-zinc-950 dark:text-zinc-50">{item.label}</p>
-                              <p className="text-[11px] font-medium text-zinc-700 dark:text-zinc-300">{item.desc}</p>
-                            </div>
-                          </label>
+                            item={item}
+                            permissions={permissions}
+                            onToggleParent={(checked) => togglePermission(item, checked)}
+                            onToggleSub={(subKey, checked) => toggleSubPermission(item, subKey, checked)}
+                          />
                         ))}
                       </div>
                     </div>
@@ -977,10 +1157,10 @@ export function AdminUsersView({ currentUser, sites, onCurrentUserUpdated, onToa
         >
           <div className="w-full max-w-md rounded-lg bg-white dark:bg-[#161920] border border-zinc-300 dark:border-zinc-700 p-6 space-y-4 shadow-xl">
             <h3 className="font-display text-base font-bold text-zinc-950 dark:text-zinc-50">
-              Supprimer l’utilisateur « {confirmDeleteUser.fullName} » ?
+              Envoyer « {confirmDeleteUser.fullName} » à la corbeille ?
             </h3>
             <p className="text-sm font-medium text-zinc-700 dark:text-zinc-300">
-              Ses sessions actives seront révoquées immédiatement. Les documents créés par cet utilisateur restent archivés.
+              Ses sessions actives seront révoquées immédiatement et son compte sera placé dans la corbeille (conservé 30 jours avant suppression définitive). Les documents créés par cet utilisateur restent archivés.
             </p>
             <div className="flex justify-end gap-2 pt-2">
               <button
@@ -995,7 +1175,7 @@ export function AdminUsersView({ currentUser, sites, onCurrentUserUpdated, onToa
                 onClick={handleDeleteUser}
                 className="px-4 py-2 rounded-md text-sm font-semibold text-white bg-red-600 hover:bg-red-700 cursor-pointer"
               >
-                Supprimer
+                Mettre à la corbeille
               </button>
             </div>
           </div>
@@ -1004,3 +1184,82 @@ export function AdminUsersView({ currentUser, sites, onCurrentUserUpdated, onToa
     </div>
   );
 }
+
+function PermissionCard({
+  item,
+  permissions,
+  onToggleParent,
+  onToggleSub,
+}: {
+  item: PermissionMetaItem;
+  permissions: UserPermissions;
+  onToggleParent: (checked: boolean) => void;
+  onToggleSub: (subKey: SubPermissionKey, checked: boolean) => void;
+}) {
+  const subItems = item.subItems || [];
+  const hasSubs = subItems.length > 0;
+  const subValues = permissions.sub || ALL_TRUE_SUB_PERMS;
+  const enabledSubCount = hasSubs
+    ? subItems.filter((s) => (permissions.sub ? Boolean(subValues[s.key]) : permissions[item.key])).length
+    : permissions[item.key]
+      ? 1
+      : 0;
+  const allChecked = hasSubs ? enabledSubCount === subItems.length : Boolean(permissions[item.key]);
+  const isPartial = hasSubs && enabledSubCount > 0 && enabledSubCount < subItems.length;
+
+  return (
+    <div
+      className={`p-3 rounded-md border transition-colors ${
+        allChecked || isPartial
+          ? 'border-zinc-400 dark:border-zinc-600 bg-zinc-50/70 dark:bg-zinc-900/50'
+          : 'border-zinc-300 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800/50'
+      }`}
+    >
+      <label className="flex items-start gap-2.5 cursor-pointer">
+        <input
+          type="checkbox"
+          ref={(el) => {
+            if (el) el.indeterminate = isPartial;
+          }}
+          checked={allChecked}
+          onChange={(e) => onToggleParent(e.target.checked)}
+          className="mt-0.5 rounded border-zinc-400"
+        />
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-bold text-zinc-950 dark:text-zinc-50">{item.label}</p>
+            {hasSubs && enabledSubCount > 0 && (
+              <span className="text-[10px] font-mono-tabular font-bold text-brand shrink-0">
+                {enabledSubCount}/{subItems.length}
+              </span>
+            )}
+          </div>
+          <p className="text-[11px] font-medium text-zinc-700 dark:text-zinc-300">{item.desc}</p>
+        </div>
+      </label>
+
+      {hasSubs && (
+        <div className="ml-6 mt-2 pt-2 border-t border-zinc-200 dark:border-zinc-800 flex flex-wrap gap-x-4 gap-y-1.5">
+          {subItems.map((sub) => {
+            const subChecked = permissions.sub ? Boolean(subValues[sub.key]) : Boolean(permissions[item.key]);
+            return (
+              <label
+                key={sub.key}
+                className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-zinc-800 dark:text-zinc-200 cursor-pointer"
+              >
+                <input
+                  type="checkbox"
+                  checked={subChecked}
+                  onChange={(e) => onToggleSub(sub.key, e.target.checked)}
+                  className="rounded border-zinc-400"
+                />
+                <span>{sub.label}</span>
+              </label>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+

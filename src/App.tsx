@@ -29,6 +29,7 @@ import type {
 import { api, setAuthToken } from './lib/api.ts';
 import { exportFullTreeZip } from './lib/documentActions.ts';
 import { formatFooterLegalText, getSuggestedNextYear, TRASH_RETENTION_DAYS } from './lib/format.ts';
+import { hasSubPermission } from './lib/permissions.ts';
 import { applyWhiteLabelTheme } from './lib/theme.ts';
 import { LoginView } from './components/LoginView.tsx';
 import { SidebarTree, type ActiveNavView } from './components/SidebarTree.tsx';
@@ -227,11 +228,18 @@ function ArchApp() {
   const refreshWorkspace = useCallback(async () => {
     setLoadingDash(true);
     try {
-      const [treeRes, dashRes] = await Promise.all([api.getTree(), api.getDashboard()]);
+      const [treeRes, dashRes, publicRes] = await Promise.all([
+        api.getTree(),
+        api.getDashboard(),
+        api.getPublicBrand(),
+      ]);
       setSites(treeRes.sites || []);
       setClassifications(treeRes.classifications || []);
       setTree(treeRes.tree);
       setStats(dashRes);
+      if (publicRes?.documentTypes) {
+        setDocumentTypes(publicRes.documentTypes);
+      }
       setRefreshTick((t) => t + 1);
     } catch (err: any) {
       addToast('error', err?.message || 'Erreur lors de l’actualisation des données.');
@@ -438,6 +446,13 @@ function ArchApp() {
 
   const isSuperAdmin = user.username === 'administrateur' || user.roleLabel === 'Super Administrateur';
   const canExportZip = isSuperAdmin;
+  const openPreviewDocument = (doc: DocumentRecord) => {
+    if (!hasSubPermission(user, 'read', 'readPreview')) {
+      addToast('error', 'Action non autorisée : votre compte ne dispose pas du droit de prévisualisation.');
+      return;
+    }
+    setPreviewDoc(doc);
+  };
 
   return (
     <div className="min-h-screen flex bg-[#F2F3F5] dark:bg-[#101216] text-zinc-950 dark:text-zinc-50">
@@ -594,8 +609,9 @@ function ArchApp() {
               tree={tree}
               refreshTick={refreshTick}
               brand={brand}
+              onOpenSite={(siteId) => setActiveView({ kind: 'explorer', level: 'site', id: siteId })}
               onOpenSubCompany={(subId) => setActiveView({ kind: 'explorer', level: 'sub_company', id: subId })}
-              onPreviewDocument={(doc) => setPreviewDoc(doc)}
+              onPreviewDocument={openPreviewDocument}
               onOpenTrash={() => setActiveView({ kind: 'trash' })}
               onOpenExplorerRoot={() => setActiveView({ kind: 'explorer', level: 'root' })}
             />
@@ -620,7 +636,7 @@ function ArchApp() {
               }
               onOpenScanner={(subCompanyId, pathLabel) => setScannerTarget({ subCompanyId, pathLabel })}
               onOpenPhysicalScanner={(subCompanyId, pathLabel) => setPhysicalScannerTarget({ subCompanyId, pathLabel })}
-              onPreviewDocument={(doc) => setPreviewDoc(doc)}
+              onPreviewDocument={openPreviewDocument}
               onShareDocument={(doc) => setShareDoc(doc)}
               onSetClipboard={setClipboard}
               onPasteHere={handlePasteHere}
@@ -632,12 +648,13 @@ function ArchApp() {
 
           {activeView.kind === 'search' && (
             <SearchView
+              sites={sites}
               tree={tree}
               documentTypes={documentTypes}
               user={user}
               globalQuery={globalQuery}
               onGlobalQueryChange={setGlobalQuery}
-              onPreviewDocument={(doc) => setPreviewDoc(doc)}
+              onPreviewDocument={openPreviewDocument}
               onOpenSubCompany={(subId) => setActiveView({ kind: 'explorer', level: 'sub_company', id: subId })}
               onToast={addToast}
             />
@@ -648,7 +665,7 @@ function ArchApp() {
               user={user}
               refreshTick={refreshTick}
               onRefreshAll={refreshWorkspace}
-              onPreviewDocument={(doc) => setPreviewDoc(doc)}
+              onPreviewDocument={openPreviewDocument}
               onToast={addToast}
             />
           )}
@@ -658,6 +675,7 @@ function ArchApp() {
               currentUser={user}
               sites={sites}
               onCurrentUserUpdated={(updated) => setUser(updated)}
+              onTrashChanged={refreshWorkspace}
               onToast={addToast}
             />
           )}
@@ -780,7 +798,7 @@ function ArchApp() {
         />
       )}
 
-      {shareDoc && <ShareModal doc={shareDoc} onClose={() => setShareDoc(null)} onToast={addToast} />}
+      {shareDoc && <ShareModal doc={shareDoc} user={user} onClose={() => setShareDoc(null)} onToast={addToast} />}
 
       {moveCopyDialog && (
         <MoveCopyModal

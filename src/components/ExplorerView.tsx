@@ -47,6 +47,7 @@ import {
 import { api, fetchAuthenticatedBlob } from '../lib/api.ts';
 import { downloadDocument, printDocument } from '../lib/documentActions.ts';
 import { formatDateFr, formatLabel, getSuggestedNextYear } from '../lib/format.ts';
+import { hasSubPermission } from '../lib/permissions.ts';
 import { PaginationBar } from './PaginationBar.tsx';
 
 function DocumentThumbnail({ doc }: { doc: DocumentRecord }) {
@@ -187,12 +188,15 @@ export function ExplorerView({
     name: string;
   } | null>(null);
 
-  const canUploadScan = user.isAdmin || user.permissions.uploadScan;
+  const canUploadFiles = hasSubPermission(user, 'uploadScan', 'uploadFiles');
+  const canScanDocs = hasSubPermission(user, 'uploadScan', 'scanDocuments');
+  const canPreview = hasSubPermission(user, 'read', 'readPreview');
   const canDownload = user.isAdmin || user.permissions.download;
   const canShare = user.isAdmin || user.permissions.share;
   const canPrint = user.isAdmin || user.permissions.print;
-  const canMoveCopy = user.isAdmin || user.permissions.moveCopy;
-  const canTrash = user.isAdmin || user.permissions.trashManage;
+  const canCopy = hasSubPermission(user, 'moveCopy', 'copyDocuments');
+  const canMove = hasSubPermission(user, 'moveCopy', 'moveDocuments');
+  const canTrash = hasSubPermission(user, 'trashManage', 'trashPut');
 
   // Resolve current node & full breadcrumb from sites & classifications
   const resolved = useMemo(() => {
@@ -277,17 +281,30 @@ export function ExplorerView({
     hasClassificationScope ||
     Boolean(resolved.company && (user.allowedCompanyIds || []).includes(resolved.company.id));
 
-  const canManageClassifications = user.isAdmin || (user.permissions.manageClassifications && (level === 'site' ? hasSiteScope : hasClassificationScope));
-  const canManagePeriods = user.isAdmin || (user.permissions.managePeriods && hasClassificationScope);
-  const canManageEntities =
-    user.isAdmin || (user.permissions.manageEntities && (level === 'company' ? hasCompanyScope : hasClassificationScope));
+  const hasClassificationScopeForLevel = level === 'site' ? hasSiteScope : hasClassificationScope;
+  const canCreateClassification =
+    hasSubPermission(user, 'manageClassifications', 'classificationCreate') && hasClassificationScopeForLevel;
+  const canRenameClassification =
+    hasSubPermission(user, 'manageClassifications', 'classificationEdit') && hasClassificationScopeForLevel;
+  const canDeleteClassification =
+    hasSubPermission(user, 'manageClassifications', 'classificationDelete') && hasClassificationScopeForLevel;
+
+  const canCreatePeriod = hasSubPermission(user, 'managePeriods', 'periodCreate') && hasClassificationScope;
+  const canRenamePeriod = hasSubPermission(user, 'managePeriods', 'periodRename') && hasClassificationScope;
+  const canDeletePeriod = hasSubPermission(user, 'managePeriods', 'periodDelete') && hasClassificationScope;
+
+  const hasEntityScopeForLevel = level === 'company' ? hasCompanyScope : hasClassificationScope;
+  const canCreateEntity = hasSubPermission(user, 'manageEntities', 'entityCreate') && hasEntityScopeForLevel;
+  const canRenameEntity = hasSubPermission(user, 'manageEntities', 'entityRename') && hasEntityScopeForLevel;
+  const canDeleteEntity = hasSubPermission(user, 'manageEntities', 'entityDelete') && hasEntityScopeForLevel;
+
   const canAddAtCurrentLevel =
     level === 'site'
-      ? canManageClassifications
+      ? canCreateClassification
       : level === 'root' || level === 'year'
-        ? canManagePeriods
+        ? canCreatePeriod
         : level === 'month' || level === 'company'
-          ? canManageEntities
+          ? canCreateEntity
           : false;
   const monthCentres = useMemo(
     () => (resolved.month ? resolved.month.companies.flatMap((c) => c.subCompanies) : []),
@@ -413,7 +430,7 @@ export function ExplorerView({
   const handleDragDropFiles = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setDraggingOver(false);
-    if (!isDocumentLeaf || !leafSubCompanyId || !canUploadScan) return;
+    if (!isDocumentLeaf || !leafSubCompanyId || !canUploadFiles) return;
     const dropped = Array.from(e.dataTransfer.files || []);
     if (dropped.length > 0) {
       onOpenUpload(leafSubCompanyId, pathLabel, dropped);
@@ -522,7 +539,7 @@ export function ExplorerView({
       else if (confirmDeleteFolder.targetType === 'month') await api.deleteMonth(confirmDeleteFolder.id);
       else if (confirmDeleteFolder.targetType === 'company') await api.deleteCompany(confirmDeleteFolder.id);
       else if (confirmDeleteFolder.targetType === 'sub_company') await api.deleteSubCompany(confirmDeleteFolder.id);
-      onToast('info', `Dossier « ${confirmDeleteFolder.name} » supprimé.`);
+      onToast('info', `Dossier « ${confirmDeleteFolder.name} » déplacé dans la corbeille.`);
       setConfirmDeleteFolder(null);
       onRefreshAll();
     } catch (err: any) {
@@ -549,7 +566,7 @@ export function ExplorerView({
     <div
       className="space-y-6 relative"
       onDragOver={(e) => {
-        if (isDocumentLeaf && leafSubCompanyId && canUploadScan) {
+        if (isDocumentLeaf && leafSubCompanyId && canUploadFiles) {
           e.preventDefault();
           setDraggingOver(true);
         }
@@ -692,20 +709,21 @@ export function ExplorerView({
 
           {isDocumentLeaf && leafSubCompanyId && (
             <>
-              {clipboard && canMoveCopy && (
-                <button
-                  type="button"
-                  onClick={() => onPasteHere(leafSubCompanyId)}
-                  className="inline-flex items-center gap-2 px-3.5 py-2 rounded-md text-sm font-semibold border border-brand text-brand bg-brand-soft cursor-pointer whitespace-nowrap"
-                >
-                  <ClipboardPaste className="w-4 h-4" />
-                  <span>
-                    Coller ici ({clipboard.documents.length} {clipboard.mode === 'copy' ? 'copie' : 'dépl.'})
-                  </span>
-                </button>
-              )}
+              {clipboard &&
+                ((clipboard.mode === 'copy' && canCopy) || (clipboard.mode === 'move' && canMove)) && (
+                  <button
+                    type="button"
+                    onClick={() => onPasteHere(leafSubCompanyId)}
+                    className="inline-flex items-center gap-2 px-3.5 py-2 rounded-md text-sm font-semibold border border-brand text-brand bg-brand-soft cursor-pointer whitespace-nowrap"
+                  >
+                    <ClipboardPaste className="w-4 h-4" />
+                    <span>
+                      Coller ici ({clipboard.documents.length} {clipboard.mode === 'copy' ? 'copie' : 'dépl.'})
+                    </span>
+                  </button>
+                )}
 
-              {canUploadScan && (
+              {canScanDocs && (
                 <>
                   <button
                     type="button"
@@ -726,15 +744,18 @@ export function ExplorerView({
                     <Printer className="w-4 h-4" />
                     <span>Scanner</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => onOpenUpload(leafSubCompanyId, pathLabel)}
-                    className="inline-flex items-center gap-2 px-4 py-2 rounded-md text-sm font-semibold text-white bg-brand cursor-pointer whitespace-nowrap"
-                  >
-                    <Upload className="w-4 h-4" />
-                    <span>Téléverser</span>
-                  </button>
                 </>
+              )}
+
+              {canUploadFiles && (
+                <button
+                  type="button"
+                  onClick={() => onOpenUpload(leafSubCompanyId, pathLabel)}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-md text-sm font-semibold text-white bg-brand cursor-pointer whitespace-nowrap"
+                >
+                  <Upload className="w-4 h-4" />
+                  <span>Téléverser</span>
+                </button>
               )}
             </>
           )}
@@ -752,7 +773,9 @@ export function ExplorerView({
           }))}
           emptyTitle={`Aucun classeur dans ${resolved.site.name}`}
           emptySubtitle="Créez un premier classeur dans ce site."
-          canManage={canManageClassifications}
+          canCreate={canCreateClassification}
+          canRename={canRenameClassification}
+          canDelete={canDeleteClassification}
           onOpen={(id) => onNavigateLevel('root', id)}
           onRename={(id, current) => {
             setFolderInput(current);
@@ -774,7 +797,9 @@ export function ExplorerView({
           }))}
           emptyTitle="Aucune année configurée"
           emptySubtitle="Créez une première année d’archivage pour structurer vos dossiers."
-          canManage={canManagePeriods}
+          canCreate={canCreatePeriod}
+          canRename={canRenamePeriod}
+          canDelete={canDeletePeriod}
           onOpen={(id) => onNavigateLevel('year', id)}
           onRename={(id, current) => {
             setFolderInput(current);
@@ -812,7 +837,9 @@ export function ExplorerView({
               ? 'Ajoutez un mois pour y classer vos centres.'
               : 'Ajoutez un mois pour y classer vos assurances.'
           }
-          canManage={canManagePeriods}
+          canCreate={canCreatePeriod}
+          canRename={canRenamePeriod}
+          canDelete={canDeletePeriod}
           onOpen={(id) => onNavigateLevel('month', id)}
           onRename={(id, current) => {
             setFolderInput(current);
@@ -834,7 +861,9 @@ export function ExplorerView({
           }))}
           emptyTitle={`Aucun centre en ${resolved.month.label}`}
           emptySubtitle="Créez un centre pour pouvoir téléverser ou numériser des documents."
-          canManage={canManageEntities}
+          canCreate={canCreateEntity}
+          canRename={canRenameEntity}
+          canDelete={canDeleteEntity}
           onOpen={(id) => onNavigateLevel('sub_company', id)}
           onRename={(id, current) => {
             setFolderInput(current);
@@ -856,7 +885,9 @@ export function ExplorerView({
           }))}
           emptyTitle={`Aucune assurance en ${resolved.month.label}`}
           emptySubtitle="Créez une assurance pour y classer vos groupes."
-          canManage={canManageEntities}
+          canCreate={canCreateEntity}
+          canRename={canRenameEntity}
+          canDelete={canDeleteEntity}
           onOpen={(id) => onNavigateLevel('company', id)}
           onRename={(id, current) => {
             setFolderInput(current);
@@ -878,7 +909,9 @@ export function ExplorerView({
           }))}
           emptyTitle={`Aucun groupe dans ${resolved.company.name}`}
           emptySubtitle="Créez un groupe pour pouvoir téléverser ou numériser des documents."
-          canManage={canManageEntities}
+          canCreate={canCreateEntity}
+          canRename={canRenameEntity}
+          canDelete={canDeleteEntity}
           onOpen={(id) => onNavigateLevel('sub_company', id)}
           onRename={(id, current) => {
             setFolderInput(current);
@@ -935,54 +968,60 @@ export function ExplorerView({
                   <span className="text-xs font-bold text-zinc-900 dark:text-zinc-100 font-mono-tabular">
                     {selectedDocs.length} sélectionné{selectedDocs.length > 1 ? 's' : ''}
                   </span>
-                  {canMoveCopy && (
+                  {(canCopy || canMove) && (
                     <>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onSetClipboard({
-                            mode: 'copy',
-                            documents: selectedDocs.map((d) => ({
-                              id: d.id,
-                              title: d.title,
-                              sourceSubCompanyId: d.subCompanyId,
-                              sourceLabel: d.subCompanyName,
-                            })),
-                          });
-                          onToast('info', `${selectedDocs.length} document(s) copié(s) dans le presse-papiers.`);
-                        }}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-semibold bg-zinc-200 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 hover:bg-zinc-300 dark:hover:bg-zinc-700 cursor-pointer"
-                      >
-                        <Copy className="w-3.5 h-3.5" />
-                        <span>Copier</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onSetClipboard({
-                            mode: 'move',
-                            documents: selectedDocs.map((d) => ({
-                              id: d.id,
-                              title: d.title,
-                              sourceSubCompanyId: d.subCompanyId,
-                              sourceLabel: d.subCompanyName,
-                            })),
-                          });
-                          onToast('info', `${selectedDocs.length} document(s) coupé(s). Naviguez vers la destination pour coller.`);
-                        }}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-semibold bg-zinc-200 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 hover:bg-zinc-300 dark:hover:bg-zinc-700 cursor-pointer"
-                      >
-                        <Scissors className="w-3.5 h-3.5" />
-                        <span>Couper</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onOpenMoveCopyModal('move', selectedDocs)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-semibold bg-zinc-200 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 hover:bg-zinc-300 dark:hover:bg-zinc-700 cursor-pointer"
-                      >
-                        <FolderInput className="w-3.5 h-3.5" />
-                        <span>Déplacer vers...</span>
-                      </button>
+                      {canCopy && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onSetClipboard({
+                              mode: 'copy',
+                              documents: selectedDocs.map((d) => ({
+                                id: d.id,
+                                title: d.title,
+                                sourceSubCompanyId: d.subCompanyId,
+                                sourceLabel: d.subCompanyName,
+                              })),
+                            });
+                            onToast('info', `${selectedDocs.length} document(s) copié(s) dans le presse-papiers.`);
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-semibold bg-zinc-200 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 hover:bg-zinc-300 dark:hover:bg-zinc-700 cursor-pointer"
+                        >
+                          <Copy className="w-3.5 h-3.5" />
+                          <span>Copier</span>
+                        </button>
+                      )}
+                      {canMove && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onSetClipboard({
+                                mode: 'move',
+                                documents: selectedDocs.map((d) => ({
+                                  id: d.id,
+                                  title: d.title,
+                                  sourceSubCompanyId: d.subCompanyId,
+                                  sourceLabel: d.subCompanyName,
+                                })),
+                              });
+                              onToast('info', `${selectedDocs.length} document(s) coupé(s). Naviguez vers la destination pour coller.`);
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-semibold bg-zinc-200 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 hover:bg-zinc-300 dark:hover:bg-zinc-700 cursor-pointer"
+                          >
+                            <Scissors className="w-3.5 h-3.5" />
+                            <span>Couper</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onOpenMoveCopyModal('move', selectedDocs)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-semibold bg-zinc-200 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 hover:bg-zinc-300 dark:hover:bg-zinc-700 cursor-pointer"
+                          >
+                            <FolderInput className="w-3.5 h-3.5" />
+                            <span>Déplacer vers...</span>
+                          </button>
+                        </>
+                      )}
                     </>
                   )}
                   {canTrash && (
@@ -1045,32 +1084,38 @@ export function ExplorerView({
                     : 'Aucun document ne correspond aux filtres actifs'}
                 </h2>
               </div>
-              {!typeFilter && !formatFilter && canUploadScan && leafSubCompanyId && (
+              {!typeFilter && !formatFilter && (canUploadFiles || canScanDocs) && leafSubCompanyId && (
                 <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => onOpenUpload(leafSubCompanyId, pathLabel)}
-                    className="inline-flex items-center gap-2 px-4 py-2 rounded-md text-sm font-semibold text-white bg-brand cursor-pointer"
-                  >
-                    <Upload className="w-4 h-4" />
-                    <span>Téléverser un document</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onOpenPhysicalScanner(leafSubCompanyId, pathLabel)}
-                    className="inline-flex items-center gap-2 px-4 py-2 rounded-md text-sm font-semibold border border-zinc-400 dark:border-zinc-600 text-zinc-900 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
-                  >
-                    <Printer className="w-4 h-4" />
-                    <span>Scanner</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onOpenScanner(leafSubCompanyId, pathLabel)}
-                    className="inline-flex items-center gap-2 px-4 py-2 rounded-md text-sm font-semibold border border-zinc-400 dark:border-zinc-600 text-zinc-900 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
-                  >
-                    <Camera className="w-4 h-4" />
-                    <span>Photo</span>
-                  </button>
+                  {canUploadFiles && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenUpload(leafSubCompanyId, pathLabel)}
+                      className="inline-flex items-center gap-2 px-4 py-2 rounded-md text-sm font-semibold text-white bg-brand cursor-pointer"
+                    >
+                      <Upload className="w-4 h-4" />
+                      <span>Téléverser un document</span>
+                    </button>
+                  )}
+                  {canScanDocs && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => onOpenPhysicalScanner(leafSubCompanyId, pathLabel)}
+                        className="inline-flex items-center gap-2 px-4 py-2 rounded-md text-sm font-semibold border border-zinc-400 dark:border-zinc-600 text-zinc-900 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                      >
+                        <Printer className="w-4 h-4" />
+                        <span>Scanner</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onOpenScanner(leafSubCompanyId, pathLabel)}
+                        className="inline-flex items-center gap-2 px-4 py-2 rounded-md text-sm font-semibold border border-zinc-400 dark:border-zinc-600 text-zinc-900 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                      >
+                        <Camera className="w-4 h-4" />
+                        <span>Photo</span>
+                      </button>
+                    </>
+                  )}
                 </div>
               )}
             </div>
@@ -1160,14 +1205,16 @@ export function ExplorerView({
                           </td>
                           <td className="py-3.5 px-4 text-right whitespace-nowrap">
                             <div className="inline-flex items-center gap-1">
-                              <button
-                                type="button"
-                                onClick={() => onPreviewDocument(doc)}
-                                title="Prévisualiser"
-                                className="p-1.5 rounded text-zinc-700 dark:text-zinc-200 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 cursor-pointer"
-                              >
-                                <Eye className="w-4 h-4" />
-                              </button>
+                              {canPreview && (
+                                <button
+                                  type="button"
+                                  onClick={() => onPreviewDocument(doc)}
+                                  title="Prévisualiser"
+                                  className="p-1.5 rounded text-zinc-700 dark:text-zinc-200 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 cursor-pointer"
+                                >
+                                  <Eye className="w-4 h-4" />
+                                </button>
+                              )}
                               {canDownload && (
                                 <button
                                   type="button"
@@ -1308,17 +1355,19 @@ export function ExplorerView({
           className="fixed z-50 w-52 py-1.5 rounded-lg bg-white dark:bg-[#161920] border border-zinc-300 dark:border-zinc-700 shadow-xl text-[13px] font-medium"
           role="menu"
         >
-          <button
-            type="button"
-            onClick={() => {
-              onPreviewDocument(contextMenu.doc);
-              setContextMenu(null);
-            }}
-            className="w-full px-3.5 py-2 text-left flex items-center gap-2.5 text-zinc-900 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
-          >
-            <Eye className="w-4 h-4 text-zinc-600 dark:text-zinc-400" />
-            <span>Prévisualiser</span>
-          </button>
+          {canPreview && (
+            <button
+              type="button"
+              onClick={() => {
+                onPreviewDocument(contextMenu.doc);
+                setContextMenu(null);
+              }}
+              className="w-full px-3.5 py-2 text-left flex items-center gap-2.5 text-zinc-900 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+            >
+              <Eye className="w-4 h-4 text-zinc-600 dark:text-zinc-400" />
+              <span>Prévisualiser</span>
+            </button>
+          )}
 
           {canDownload && (
             <button
@@ -1364,64 +1413,70 @@ export function ExplorerView({
             </button>
           )}
 
-          {canMoveCopy && (
+          {(canCopy || canMove) && (
             <>
               <div className="my-1 border-t border-zinc-200 dark:border-zinc-800" />
-              <button
-                type="button"
-                onClick={() => {
-                  onSetClipboard({
-                    mode: 'copy',
-                    documents: [
-                      {
-                        id: contextMenu.doc.id,
-                        title: contextMenu.doc.title,
-                        sourceSubCompanyId: contextMenu.doc.subCompanyId,
-                        sourceLabel: contextMenu.doc.subCompanyName,
-                      },
-                    ],
-                  });
-                  onToast('info', `« ${contextMenu.doc.title} » copié dans le presse-papiers.`);
-                  setContextMenu(null);
-                }}
-                className="w-full px-3.5 py-2 text-left flex items-center gap-2.5 text-zinc-900 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
-              >
-                <Copy className="w-4 h-4 text-zinc-600 dark:text-zinc-400" />
-                <span>Copier</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  onSetClipboard({
-                    mode: 'move',
-                    documents: [
-                      {
-                        id: contextMenu.doc.id,
-                        title: contextMenu.doc.title,
-                        sourceSubCompanyId: contextMenu.doc.subCompanyId,
-                        sourceLabel: contextMenu.doc.subCompanyName,
-                      },
-                    ],
-                  });
-                  onToast('info', `« ${contextMenu.doc.title} » coupé. Ouvrez un groupe pour coller.`);
-                  setContextMenu(null);
-                }}
-                className="w-full px-3.5 py-2 text-left flex items-center gap-2.5 text-zinc-900 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
-              >
-                <Scissors className="w-4 h-4 text-zinc-600 dark:text-zinc-400" />
-                <span>Couper</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  onOpenMoveCopyModal('move', [contextMenu.doc]);
-                  setContextMenu(null);
-                }}
-                className="w-full px-3.5 py-2 text-left flex items-center gap-2.5 text-zinc-900 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
-              >
-                <FolderInput className="w-4 h-4 text-zinc-600 dark:text-zinc-400" />
-                <span>Déplacer vers...</span>
-              </button>
+              {canCopy && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSetClipboard({
+                      mode: 'copy',
+                      documents: [
+                        {
+                          id: contextMenu.doc.id,
+                          title: contextMenu.doc.title,
+                          sourceSubCompanyId: contextMenu.doc.subCompanyId,
+                          sourceLabel: contextMenu.doc.subCompanyName,
+                        },
+                      ],
+                    });
+                    onToast('info', `« ${contextMenu.doc.title} » copié dans le presse-papiers.`);
+                    setContextMenu(null);
+                  }}
+                  className="w-full px-3.5 py-2 text-left flex items-center gap-2.5 text-zinc-900 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                >
+                  <Copy className="w-4 h-4 text-zinc-600 dark:text-zinc-400" />
+                  <span>Copier</span>
+                </button>
+              )}
+              {canMove && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSetClipboard({
+                        mode: 'move',
+                        documents: [
+                          {
+                            id: contextMenu.doc.id,
+                            title: contextMenu.doc.title,
+                            sourceSubCompanyId: contextMenu.doc.subCompanyId,
+                            sourceLabel: contextMenu.doc.subCompanyName,
+                          },
+                        ],
+                      });
+                      onToast('info', `« ${contextMenu.doc.title} » coupé. Ouvrez un groupe pour coller.`);
+                      setContextMenu(null);
+                    }}
+                    className="w-full px-3.5 py-2 text-left flex items-center gap-2.5 text-zinc-900 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                  >
+                    <Scissors className="w-4 h-4 text-zinc-600 dark:text-zinc-400" />
+                    <span>Couper</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onOpenMoveCopyModal('move', [contextMenu.doc]);
+                      setContextMenu(null);
+                    }}
+                    className="w-full px-3.5 py-2 text-left flex items-center gap-2.5 text-zinc-900 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                  >
+                    <FolderInput className="w-4 h-4 text-zinc-600 dark:text-zinc-400" />
+                    <span>Déplacer vers...</span>
+                  </button>
+                </>
+              )}
             </>
           )}
 
@@ -1530,10 +1585,10 @@ export function ExplorerView({
         >
           <div className="w-full max-w-md rounded-lg bg-white dark:bg-[#161920] border border-zinc-300 dark:border-zinc-700 p-6 space-y-4 shadow-xl">
             <h3 className="font-display text-base font-bold text-zinc-950 dark:text-zinc-50">
-              Supprimer « {confirmDeleteFolder.name} » ?
+              Envoyer « {confirmDeleteFolder.name} » à la corbeille ?
             </h3>
             <p className="text-sm font-medium text-zinc-700 dark:text-zinc-300">
-              Cette action supprimera ce dossier ainsi que les sous-dossiers et documents qu’il contient. Cette opération est irréversible.
+              Ce dossier ainsi que les sous-dossiers et documents qu’il contient seront déplacés dans la corbeille et conservés pendant 30 jours avant suppression définitive.
             </p>
             <div className="flex justify-end gap-2 pt-2">
               <button
@@ -1548,7 +1603,7 @@ export function ExplorerView({
                 onClick={handleDeleteFolder}
                 className="px-4 py-2 rounded-md text-sm font-semibold text-white bg-red-600 hover:bg-red-700 cursor-pointer"
               >
-                Supprimer définitivement
+                Mettre à la corbeille
               </button>
             </div>
           </div>
@@ -1594,7 +1649,9 @@ function FolderGrid({
   items,
   emptyTitle,
   emptySubtitle,
-  canManage,
+  canCreate,
+  canRename,
+  canDelete,
   onOpen,
   onRename,
   onDelete,
@@ -1609,7 +1666,9 @@ function FolderGrid({
   }>;
   emptyTitle: string;
   emptySubtitle: string;
-  canManage: boolean;
+  canCreate: boolean;
+  canRename: boolean;
+  canDelete: boolean;
   onOpen: (id: string) => void;
   onRename: (id: string, currentName: string) => void;
   onDelete: (id: string, name: string) => void;
@@ -1621,7 +1680,7 @@ function FolderGrid({
       <div className="p-12 rounded-lg bg-white dark:bg-[#161920] border border-dashed border-zinc-400 dark:border-zinc-600 text-center space-y-3">
         <Folder className="w-9 h-9 mx-auto text-zinc-600 dark:text-zinc-400" />
         <h2 className="font-display text-base font-bold text-zinc-950 dark:text-zinc-50">{emptyTitle}</h2>
-        {canManage && (
+        {canCreate && (
           <button
             type="button"
             onClick={onCreate}
@@ -1661,27 +1720,31 @@ function FolderGrid({
             </div>
           </div>
 
-          {canManage && (
+          {(canRename || canDelete) && (
             <div
               className="flex items-center gap-1 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity shrink-0"
               onClick={(e) => e.stopPropagation()}
             >
-              <button
-                type="button"
-                onClick={() => onRename(item.id, item.title)}
-                title="Renommer"
-                className="p-1.5 rounded text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
-              >
-                <Edit2 className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => onDelete(item.id, item.title)}
-                title="Supprimer"
-                className="p-1.5 rounded text-red-600 dark:text-red-400 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-              </button>
+              {canRename && (
+                <button
+                  type="button"
+                  onClick={() => onRename(item.id, item.title)}
+                  title="Renommer"
+                  className="p-1.5 rounded text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
+                >
+                  <Edit2 className="w-3.5 h-3.5" />
+                </button>
+              )}
+              {canDelete && (
+                <button
+                  type="button"
+                  onClick={() => onDelete(item.id, item.title)}
+                  title="Supprimer"
+                  className="p-1.5 rounded text-red-600 dark:text-red-400 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
           )}
         </div>

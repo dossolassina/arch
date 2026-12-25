@@ -46,8 +46,11 @@ import type {
   GedSite,
   MonthNode,
   SubCompanyNode,
+  TrashItem,
+  TrashItemKind,
   UserPermissions,
   UserProfile,
+  UserSubPermissions,
   YearNode,
 } from './src/types/ged.ts';
 
@@ -185,6 +188,9 @@ function formatDocumentAuditLocation(row: {
   return `${row.company_name || ''} / ${row.sub_company_name || ''}`;
 }
 
+const ACTIVE_HIERARCHY_WHERE =
+  'sc.deleted_at IS NULL AND c.deleted_at IS NULL AND m.deleted_at IS NULL AND y.deleted_at IS NULL AND gc.deleted_at IS NULL AND gs.deleted_at IS NULL';
+
 function getSubCompanyHierarchy(subCompanyId: string): {
   subCompanyId: string;
   companyId: string;
@@ -202,7 +208,8 @@ function getSubCompanyHierarchy(subCompanyId: string): {
        JOIN months m ON m.id = c.month_id
        JOIN years y ON y.id = m.year_id
        JOIN ged_classifications gc ON gc.id = y.classification_id
-       WHERE sc.id = ?`
+       JOIN ged_sites gs ON gs.id = gc.site_id
+       WHERE sc.id = ? AND ${ACTIVE_HIERARCHY_WHERE}`
     )
     .get(subCompanyId) as any;
   return row ?? null;
@@ -291,6 +298,7 @@ const DOC_SELECT_JOIN = `
     y.label as year_label,
     gc.id as classification_id,
     gc.site_id as site_id,
+    gs.name as site_name,
     gc.name as classification_name,
     gc.classification_type as classification_type
   FROM documents d
@@ -300,14 +308,26 @@ const DOC_SELECT_JOIN = `
   JOIN months m ON m.id = c.month_id
   JOIN years y ON y.id = m.year_id
   JOIN ged_classifications gc ON gc.id = y.classification_id
+  JOIN ged_sites gs ON gs.id = gc.site_id
 `;
 
 function getDocumentTypes(): DocumentTypeItem[] {
   const rows = db
     .prepare(
-      `SELECT dt.*, COUNT(d.id) as document_count
+      `SELECT dt.*, COUNT(active_d.id) as document_count
        FROM document_types dt
-       LEFT JOIN documents d ON d.document_type_id = dt.id AND d.deleted_at IS NULL
+       LEFT JOIN (
+         SELECT d.id, d.document_type_id
+         FROM documents d
+         JOIN sub_companies sc ON sc.id = d.sub_company_id
+         JOIN companies c ON c.id = sc.company_id
+         JOIN months m ON m.id = c.month_id
+         JOIN years y ON y.id = m.year_id
+         JOIN ged_classifications gc ON gc.id = y.classification_id
+         JOIN ged_sites gs ON gs.id = gc.site_id
+         WHERE d.deleted_at IS NULL AND ${ACTIVE_HIERARCHY_WHERE}
+       ) active_d ON active_d.document_type_id = dt.id
+       WHERE dt.deleted_at IS NULL
        GROUP BY dt.id
        ORDER BY dt.sort_order ASC, dt.label ASC`
     )
@@ -331,36 +351,42 @@ function getScopedClassifications(user: UserProfile): GedClassification[] {
   const allowedSubSet = new Set(user.allowedSubCompanyIds);
 
   const sites = db
-    .prepare('SELECT id, name FROM ged_sites ORDER BY sort_order ASC, created_at ASC, name ASC')
+    .prepare('SELECT id, name FROM ged_sites WHERE deleted_at IS NULL ORDER BY sort_order ASC, created_at ASC, name ASC')
     .all() as Array<{ id: string; name: string }>;
   const siteNameById = new Map<string, string>(sites.map((s) => [s.id, s.name]));
-  const fallbackSiteId = sites[0]?.id || 'site_default';
 
-  const classifications = db
-    .prepare('SELECT * FROM ged_classifications ORDER BY sort_order ASC, created_at ASC, name ASC')
+  const rawClassifications = db
+    .prepare('SELECT * FROM ged_classifications WHERE deleted_at IS NULL ORDER BY sort_order ASC, created_at ASC, name ASC')
     .all() as any[];
-  const years = db.prepare('SELECT * FROM years ORDER BY label DESC').all() as any[];
-  const months = db.prepare('SELECT * FROM months ORDER BY month_number ASC').all() as any[];
+  const classifications = rawClassifications.filter((c) => Boolean(c.site_id && siteNameById.has(c.site_id)));
 
   const clsSiteById = new Map<string, string>();
   const clsTypeById = new Map<string, ClassificationType>();
   const clsExplicitlyAllowed = new Set<string>();
   for (const c of classifications) {
-    const resolvedSiteId = c.site_id && siteNameById.has(c.site_id) ? c.site_id : fallbackSiteId;
-    clsSiteById.set(c.id, resolvedSiteId);
+    clsSiteById.set(c.id, c.site_id);
     clsTypeById.set(c.id, c.classification_type === 'centre' ? 'centre' : 'assurance');
-    if (unrestricted || allowedSiteSet.has(resolvedSiteId) || allowedClsSet.has(c.id)) {
+    if (unrestricted || allowedSiteSet.has(c.site_id) || allowedClsSet.has(c.id)) {
       clsExplicitlyAllowed.add(c.id);
     }
   }
 
-  const yearClsById = new Map<string, string>(years.map((y) => [y.id, y.classification_id || 'cls_default']));
-  const monthClsById = new Map<string, string>(
-    months.map((m) => [m.id, yearClsById.get(m.year_id) || 'cls_default'])
-  );
+  const rawYears = db.prepare('SELECT * FROM years WHERE deleted_at IS NULL ORDER BY label DESC').all() as any[];
+  const years = rawYears.filter((y) => clsTypeById.has(y.classification_id));
+  const yearClsById = new Map<string, string>(years.map((y) => [y.id, y.classification_id]));
 
-  const companies = db.prepare('SELECT * FROM companies ORDER BY name ASC').all() as any[];
-  const subCompanies = db.prepare('SELECT * FROM sub_companies ORDER BY name ASC').all() as any[];
+  const rawMonths = db.prepare('SELECT * FROM months WHERE deleted_at IS NULL ORDER BY month_number ASC').all() as any[];
+  const months = rawMonths.filter((m) => yearClsById.has(m.year_id));
+  const monthClsById = new Map<string, string>(months.map((m) => [m.id, yearClsById.get(m.year_id)!]));
+
+  const rawCompanies = db.prepare('SELECT * FROM companies WHERE deleted_at IS NULL ORDER BY name ASC').all() as any[];
+  const companies = rawCompanies.filter((c) => monthClsById.has(c.month_id));
+  const companyMonthById = new Map<string, string>(companies.map((c) => [c.id, c.month_id]));
+
+  const rawSubCompanies = db
+    .prepare('SELECT * FROM sub_companies WHERE deleted_at IS NULL ORDER BY name ASC')
+    .all() as any[];
+  const subCompanies = rawSubCompanies.filter((sc) => companyMonthById.has(sc.company_id));
 
   // Single grouped query for active document counts (avoids correlated subquery per sub_company)
   const docCountRows = db
@@ -368,7 +394,6 @@ function getScopedClassifications(user: UserProfile): GedClassification[] {
     .all() as Array<{ sub_company_id: string; c: number }>;
   const docCountBySubId = new Map<string, number>(docCountRows.map((r) => [r.sub_company_id, Number(r.c || 0)]));
 
-  const companyMonthById = new Map<string, string>(companies.map((c) => [c.id, c.month_id]));
   const subByCompany = new Map<string, SubCompanyNode[]>();
   const accessibleDocCountByMonth = new Map<string, number>();
 
@@ -463,13 +488,15 @@ function getScopedClassifications(user: UserProfile): GedClassification[] {
   const classificationNameById = new Map<string, string>(classifications.map((c) => [c.id, c.name]));
   const yearsByClassification = new Map<string, YearNode[]>();
   for (const y of years) {
-    const clsId = y.classification_id || 'cls_default';
+    const clsId = y.classification_id;
     const allowedMonths = monthByYear.get(y.id) || [];
     if (!clsExplicitlyAllowed.has(clsId) && allowedMonths.length === 0) continue;
     const list = yearsByClassification.get(clsId) || [];
+    const resolvedSiteId = clsSiteById.get(clsId) || '';
     list.push({
       id: y.id,
       classificationId: clsId,
+      siteName: siteNameById.get(resolvedSiteId) || 'Site principal',
       classificationName: classificationNameById.get(clsId) || 'Classeur principal',
       classificationType: clsTypeById.get(clsId) || 'assurance',
       label: y.label,
@@ -482,7 +509,7 @@ function getScopedClassifications(user: UserProfile): GedClassification[] {
   for (const cls of classifications) {
     const clsYears = yearsByClassification.get(cls.id) || [];
     if (!clsExplicitlyAllowed.has(cls.id) && clsYears.length === 0) continue;
-    const resolvedSiteId = clsSiteById.get(cls.id) || fallbackSiteId;
+    const resolvedSiteId = clsSiteById.get(cls.id) || '';
     result.push({
       id: cls.id,
       siteId: resolvedSiteId,
@@ -501,17 +528,16 @@ function getScopedSites(user: UserProfile, precomputed?: GedClassification[]): G
   const unrestricted = user.isAdmin || user.scopeMode === 'all';
   const allowedSiteSet = new Set(user.allowedSiteIds);
   const sites = db
-    .prepare('SELECT * FROM ged_sites ORDER BY sort_order ASC, created_at ASC, name ASC')
+    .prepare('SELECT * FROM ged_sites WHERE deleted_at IS NULL ORDER BY sort_order ASC, created_at ASC, name ASC')
     .all() as any[];
   const siteIdSet = new Set<string>(sites.map((s) => s.id));
   const classifications = precomputed ?? getScopedClassifications(user);
   const bySite = new Map<string, GedClassification[]>();
-  const fallbackSiteId = sites[0]?.id || 'site_default';
   for (const cls of classifications) {
-    const targetSiteId = siteIdSet.has(cls.siteId) ? cls.siteId : fallbackSiteId;
-    const list = bySite.get(targetSiteId) || [];
+    if (!siteIdSet.has(cls.siteId)) continue;
+    const list = bySite.get(cls.siteId) || [];
     list.push(cls);
-    bySite.set(targetSiteId, list);
+    bySite.set(cls.siteId, list);
   }
   const result: GedSite[] = [];
   for (const site of sites) {
@@ -664,7 +690,7 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
       `SELECT s.token, s.expires_at, u.*
        FROM sessions s
        JOIN users u ON u.id = s.user_id
-       WHERE s.token = ?`
+       WHERE s.token = ? AND u.deleted_at IS NULL`
     )
     .get(token) as any;
 
@@ -690,6 +716,17 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
   next();
 }
 
+function hasSubPermission(
+  user: UserProfile,
+  parent: keyof UserPermissions,
+  subKey: keyof UserSubPermissions
+): boolean {
+  if (user.isAdmin) return true;
+  if (!user.permissions[parent]) return false;
+  if (!user.permissions.sub) return true;
+  return Boolean(user.permissions.sub[subKey]);
+}
+
 function requirePermission(perm: keyof UserPermissions) {
   return (req: AuthedRequest, res: Response, next: NextFunction): void => {
     if (!req.user) {
@@ -697,6 +734,20 @@ function requirePermission(perm: keyof UserPermissions) {
       return;
     }
     if (req.user.isAdmin || req.user.permissions[perm]) {
+      next();
+      return;
+    }
+    res.status(403).json({ error: 'Vous ne disposez pas des droits nécessaires pour cette action.' });
+  };
+}
+
+function requireSubPermission(parent: keyof UserPermissions, subKey: keyof UserSubPermissions) {
+  return (req: AuthedRequest, res: Response, next: NextFunction): void => {
+    if (!req.user) {
+      res.status(401).json({ error: 'Authentification requise.' });
+      return;
+    }
+    if (hasSubPermission(req.user, parent, subKey)) {
       next();
       return;
     }
@@ -753,7 +804,9 @@ async function startServer() {
       return;
     }
 
-    const row = db.prepare('SELECT * FROM users WHERE lower(username) = lower(?)').get(username) as any;
+    const row = db
+      .prepare('SELECT * FROM users WHERE lower(username) = lower(?) AND deleted_at IS NULL')
+      .get(username) as any;
     if (!row || !verifyPassword(password, row.password_hash)) {
       res.status(401).json({ error: 'Identifiant ou mot de passe incorrect.' });
       return;
@@ -826,6 +879,370 @@ async function startServer() {
     });
   });
 
+  function listAccessibleTrashItems(user: UserProfile): TrashItem[] {
+    const items: TrashItem[] = [];
+
+    // 1. Soft-deleted Sites
+    const siteRows = db
+      .prepare('SELECT * FROM ged_sites WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC')
+      .all() as any[];
+    for (const s of siteRows) {
+      if (!canAccessSite(user, s.id)) continue;
+      const clsCount =
+        (
+          db
+            .prepare('SELECT COUNT(*) as c FROM ged_classifications WHERE site_id = ? AND deleted_at IS NULL')
+            .get(s.id) as any
+        )?.c ?? 0;
+      const docCount =
+        (
+          db
+            .prepare(
+              `SELECT COUNT(*) as c
+               FROM documents d
+               JOIN sub_companies sc ON sc.id = d.sub_company_id
+               JOIN companies c ON c.id = sc.company_id
+               JOIN months m ON m.id = c.month_id
+               JOIN years y ON y.id = m.year_id
+               JOIN ged_classifications gc ON gc.id = y.classification_id
+               WHERE gc.site_id = ?
+                 AND d.deleted_at IS NULL
+                 AND sc.deleted_at IS NULL
+                 AND c.deleted_at IS NULL
+                 AND m.deleted_at IS NULL
+                 AND y.deleted_at IS NULL
+                 AND gc.deleted_at IS NULL`
+            )
+            .get(s.id) as any
+        )?.c ?? 0;
+      items.push({
+        key: `site:${s.id}`,
+        kind: 'site',
+        id: s.id,
+        title: s.name,
+        subtitle: 'Site',
+        originPath: 'Racine',
+        summary: `${clsCount} classeur${clsCount > 1 ? 's' : ''} · ${docCount} document${docCount > 1 ? 's' : ''}`,
+        deletedAt: s.deleted_at,
+        deletedByName: s.deleted_by_name || null,
+      });
+    }
+
+    // 2. Soft-deleted Classifications (only when parent Site is active)
+    const clsRows = db
+      .prepare(
+        `SELECT gc.*, gs.name as site_name
+         FROM ged_classifications gc
+         JOIN ged_sites gs ON gs.id = gc.site_id
+         WHERE gc.deleted_at IS NOT NULL AND gs.deleted_at IS NULL
+         ORDER BY gc.deleted_at DESC`
+      )
+      .all() as any[];
+    for (const cls of clsRows) {
+      if (!canAccessClassification(user, cls.site_id, cls.id)) continue;
+      const yearCount =
+        (db.prepare('SELECT COUNT(*) as c FROM years WHERE classification_id = ? AND deleted_at IS NULL').get(cls.id) as any)
+          ?.c ?? 0;
+      const docCount =
+        (
+          db
+            .prepare(
+              `SELECT COUNT(*) as c
+               FROM documents d
+               JOIN sub_companies sc ON sc.id = d.sub_company_id
+               JOIN companies c ON c.id = sc.company_id
+               JOIN months m ON m.id = c.month_id
+               JOIN years y ON y.id = m.year_id
+               WHERE y.classification_id = ?
+                 AND d.deleted_at IS NULL
+                 AND sc.deleted_at IS NULL
+                 AND c.deleted_at IS NULL
+                 AND m.deleted_at IS NULL
+                 AND y.deleted_at IS NULL`
+            )
+            .get(cls.id) as any
+        )?.c ?? 0;
+      items.push({
+        key: `classification:${cls.id}`,
+        kind: 'classification',
+        id: cls.id,
+        title: cls.name,
+        subtitle: cls.classification_type === 'centre' ? 'Classeur (Centre)' : 'Classeur (Assurance)',
+        originPath: cls.site_name,
+        summary: `${yearCount} année${yearCount > 1 ? 's' : ''} · ${docCount} document${docCount > 1 ? 's' : ''}`,
+        deletedAt: cls.deleted_at,
+        deletedByName: cls.deleted_by_name || null,
+      });
+    }
+
+    // 3. Soft-deleted Years (when parent Classification & Site are active)
+    const yearRows = db
+      .prepare(
+        `SELECT y.*, gc.site_id, gc.name as classification_name, gs.name as site_name
+         FROM years y
+         JOIN ged_classifications gc ON gc.id = y.classification_id
+         JOIN ged_sites gs ON gs.id = gc.site_id
+         WHERE y.deleted_at IS NOT NULL AND gc.deleted_at IS NULL AND gs.deleted_at IS NULL
+         ORDER BY y.deleted_at DESC`
+      )
+      .all() as any[];
+    for (const y of yearRows) {
+      if (!canAccessClassification(user, y.site_id, y.classification_id)) continue;
+      const monthCount =
+        (db.prepare('SELECT COUNT(*) as c FROM months WHERE year_id = ? AND deleted_at IS NULL').get(y.id) as any)?.c ?? 0;
+      const docCount =
+        (
+          db
+            .prepare(
+              `SELECT COUNT(*) as c
+               FROM documents d
+               JOIN sub_companies sc ON sc.id = d.sub_company_id
+               JOIN companies c ON c.id = sc.company_id
+               JOIN months m ON m.id = c.month_id
+               WHERE m.year_id = ?
+                 AND d.deleted_at IS NULL
+                 AND sc.deleted_at IS NULL
+                 AND c.deleted_at IS NULL
+                 AND m.deleted_at IS NULL`
+            )
+            .get(y.id) as any
+        )?.c ?? 0;
+      items.push({
+        key: `year:${y.id}`,
+        kind: 'year',
+        id: y.id,
+        title: y.label,
+        subtitle: 'Année',
+        originPath: `${y.site_name} / ${y.classification_name}`,
+        summary: `${monthCount} mois · ${docCount} document${docCount > 1 ? 's' : ''}`,
+        deletedAt: y.deleted_at,
+        deletedByName: y.deleted_by_name || null,
+      });
+    }
+
+    // 4. Soft-deleted Months (when parent Year, Classification & Site are active)
+    const monthRows = db
+      .prepare(
+        `SELECT m.*, y.label as year_label, y.classification_id, gc.site_id, gc.name as classification_name, gs.name as site_name
+         FROM months m
+         JOIN years y ON y.id = m.year_id
+         JOIN ged_classifications gc ON gc.id = y.classification_id
+         JOIN ged_sites gs ON gs.id = gc.site_id
+         WHERE m.deleted_at IS NOT NULL AND y.deleted_at IS NULL AND gc.deleted_at IS NULL AND gs.deleted_at IS NULL
+         ORDER BY m.deleted_at DESC`
+      )
+      .all() as any[];
+    for (const m of monthRows) {
+      if (!canAccessClassification(user, m.site_id, m.classification_id)) continue;
+      const docCount =
+        (
+          db
+            .prepare(
+              `SELECT COUNT(*) as c
+               FROM documents d
+               JOIN sub_companies sc ON sc.id = d.sub_company_id
+               JOIN companies c ON c.id = sc.company_id
+               WHERE c.month_id = ?
+                 AND d.deleted_at IS NULL
+                 AND sc.deleted_at IS NULL
+                 AND c.deleted_at IS NULL`
+            )
+            .get(m.id) as any
+        )?.c ?? 0;
+      items.push({
+        key: `month:${m.id}`,
+        kind: 'month',
+        id: m.id,
+        title: m.label,
+        subtitle: 'Mois',
+        originPath: `${m.site_name} / ${m.classification_name} / ${m.year_label}`,
+        summary: `${docCount} document${docCount > 1 ? 's' : ''}`,
+        deletedAt: m.deleted_at,
+        deletedByName: m.deleted_by_name || null,
+      });
+    }
+
+    // 5. Soft-deleted Companies (Assurances)
+    const compRows = db
+      .prepare(
+        `SELECT c.*, m.label as month_label, y.label as year_label, y.classification_id,
+                gc.site_id, gc.name as classification_name, gs.name as site_name
+         FROM companies c
+         JOIN months m ON m.id = c.month_id
+         JOIN years y ON y.id = m.year_id
+         JOIN ged_classifications gc ON gc.id = y.classification_id
+         JOIN ged_sites gs ON gs.id = gc.site_id
+         WHERE c.deleted_at IS NOT NULL
+           AND m.deleted_at IS NULL
+           AND y.deleted_at IS NULL
+           AND gc.deleted_at IS NULL
+           AND gs.deleted_at IS NULL
+         ORDER BY c.deleted_at DESC`
+      )
+      .all() as any[];
+    for (const c of compRows) {
+      if (c.name === INTERNAL_COMPANY_NAME) continue;
+      if (
+        !canAccessHierarchy(user, {
+          siteId: c.site_id,
+          classificationId: c.classification_id,
+          companyId: c.id,
+        })
+      ) {
+        continue;
+      }
+      const subCount =
+        (db.prepare('SELECT COUNT(*) as c FROM sub_companies WHERE company_id = ? AND deleted_at IS NULL').get(c.id) as any)
+          ?.c ?? 0;
+      const docCount =
+        (
+          db
+            .prepare(
+              `SELECT COUNT(*) as c
+               FROM documents d
+               JOIN sub_companies sc ON sc.id = d.sub_company_id
+               WHERE sc.company_id = ? AND d.deleted_at IS NULL AND sc.deleted_at IS NULL`
+            )
+            .get(c.id) as any
+        )?.c ?? 0;
+      items.push({
+        key: `company:${c.id}`,
+        kind: 'company',
+        id: c.id,
+        title: c.name,
+        subtitle: 'Assurance',
+        originPath: `${c.site_name} / ${c.classification_name} / ${c.year_label} / ${c.month_label}`,
+        summary: `${subCount} groupe${subCount > 1 ? 's' : ''} · ${docCount} document${docCount > 1 ? 's' : ''}`,
+        deletedAt: c.deleted_at,
+        deletedByName: c.deleted_by_name || null,
+      });
+    }
+
+    // 6. Soft-deleted Sub-companies (Groupes / Centres)
+    const subRows = db
+      .prepare(
+        `SELECT sc.*, c.name as company_name, m.label as month_label, y.label as year_label,
+                y.classification_id, gc.site_id, gc.name as classification_name,
+                gc.classification_type, gs.name as site_name
+         FROM sub_companies sc
+         JOIN companies c ON c.id = sc.company_id
+         JOIN months m ON m.id = c.month_id
+         JOIN years y ON y.id = m.year_id
+         JOIN ged_classifications gc ON gc.id = y.classification_id
+         JOIN ged_sites gs ON gs.id = gc.site_id
+         WHERE sc.deleted_at IS NOT NULL
+           AND c.deleted_at IS NULL
+           AND m.deleted_at IS NULL
+           AND y.deleted_at IS NULL
+           AND gc.deleted_at IS NULL
+           AND gs.deleted_at IS NULL
+         ORDER BY sc.deleted_at DESC`
+      )
+      .all() as any[];
+    for (const sc of subRows) {
+      if (sc.name === CENTRE_LEAF_GROUP_NAME) continue;
+      if (
+        !canAccessHierarchy(user, {
+          siteId: sc.site_id,
+          classificationId: sc.classification_id,
+          companyId: sc.company_id,
+          subCompanyId: sc.id,
+        })
+      ) {
+        continue;
+      }
+      const isCentreCls = sc.classification_type === 'centre' || sc.company_name === INTERNAL_COMPANY_NAME;
+      const originParts = [sc.site_name, sc.classification_name, sc.year_label, sc.month_label];
+      if (!isCentreCls) originParts.push(sc.company_name);
+      const docCount =
+        (db.prepare('SELECT COUNT(*) as c FROM documents WHERE sub_company_id = ? AND deleted_at IS NULL').get(sc.id) as any)
+          ?.c ?? 0;
+      items.push({
+        key: `sub_company:${sc.id}`,
+        kind: 'sub_company',
+        id: sc.id,
+        title: sc.name,
+        subtitle: isCentreCls ? 'Centre' : 'Groupe',
+        originPath: originParts.filter(Boolean).join(' / '),
+        summary: `${docCount} document${docCount > 1 ? 's' : ''}`,
+        deletedAt: sc.deleted_at,
+        deletedByName: sc.deleted_by_name || null,
+      });
+    }
+
+    // 7. Soft-deleted Documents (whose ancestors are active)
+    const docParams: unknown[] = [];
+    const docScopeClause = buildDocumentScopeClause(user, docParams);
+    if (docScopeClause !== 'EMPTY') {
+      const docConditions = ['d.deleted_at IS NOT NULL', ACTIVE_HIERARCHY_WHERE];
+      if (docScopeClause) docConditions.push(docScopeClause);
+      const docRows = db
+        .prepare(`${DOC_SELECT_JOIN} WHERE ${docConditions.join(' AND ')} ORDER BY d.deleted_at DESC`)
+        .all(...docParams) as any[];
+      for (const r of docRows) {
+        const doc = mapDocumentRow(r);
+        const isCentreDoc = r.classification_type === 'centre' || r.company_name === INTERNAL_COMPANY_NAME;
+        const originParts = [r.site_name, r.classification_name, r.year_label, r.month_label];
+        if (!isCentreDoc) originParts.push(r.company_name);
+        originParts.push(r.sub_company_name);
+        items.push({
+          key: `document:${doc.id}`,
+          kind: 'document',
+          id: doc.id,
+          title: doc.title,
+          subtitle: doc.documentTypeLabel,
+          color: doc.documentTypeColor,
+          originPath: originParts.filter(Boolean).join(' / '),
+          deletedAt: doc.deletedAt || r.deleted_at,
+          deletedByName: doc.deletedByName,
+          document: doc,
+        });
+      }
+    }
+
+    // 8 & 9. Soft-deleted Users & Document Types (Administrators only)
+    if (user.isAdmin) {
+      const userRows = db
+        .prepare('SELECT * FROM users WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC')
+        .all() as any[];
+      for (const u of userRows) {
+        items.push({
+          key: `user:${u.id}`,
+          kind: 'user',
+          id: u.id,
+          title: `${u.full_name} (@${u.username})`,
+          subtitle: u.role_label || 'Utilisateur',
+          originPath: 'Administration / Utilisateurs',
+          deletedAt: u.deleted_at,
+          deletedByName: u.deleted_by_name || null,
+        });
+      }
+
+      const typeRows = db
+        .prepare('SELECT * FROM document_types WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC')
+        .all() as any[];
+      for (const dt of typeRows) {
+        const refCount =
+          (db.prepare('SELECT COUNT(*) as c FROM documents WHERE document_type_id = ?').get(dt.id) as any)?.c ?? 0;
+        items.push({
+          key: `document_type:${dt.id}`,
+          kind: 'document_type',
+          id: dt.id,
+          title: dt.label,
+          subtitle: 'Catégorie de document',
+          color: dt.color,
+          originPath: 'Administration / Catégories',
+          summary: refCount > 0 ? `${refCount} document${refCount > 1 ? 's' : ''} en corbeille` : undefined,
+          deletedAt: dt.deleted_at,
+          deletedByName: dt.deleted_by_name || null,
+        });
+      }
+    }
+
+    items.sort((a, b) => new Date(b.deletedAt).getTime() - new Date(a.deletedAt).getTime());
+    return items;
+  }
+
   // Dashboard statistics (scoped to user's permitted companies/sub-companies)
   app.get('/api/dashboard', requireAuth, (req: AuthedRequest, res) => {
     purgeExpiredTrashDocuments();
@@ -838,6 +1255,13 @@ async function startServer() {
     const formatCounts: Record<DocumentFormat, number> = { pdf: 0, image: 0, text: 0 };
 
     const classifications = getScopedClassifications(user);
+    const scopedSites = getScopedSites(user, classifications);
+    const bySiteMap = new Map<string, { siteId: string; name: string; count: number; sizeBytes: number }>();
+    for (const s of scopedSites) {
+      bySiteMap.set(s.id, { siteId: s.id, name: s.name, count: 0, sizeBytes: 0 });
+    }
+    const fallbackSiteId = scopedSites[0]?.id || 'site_default';
+
     const subCompanySet = new Set<string>();
     for (const cls of classifications) {
       for (const y of cls.years) {
@@ -851,6 +1275,7 @@ async function startServer() {
       }
     }
 
+    const totalTrashCount = listAccessibleTrashItems(user).length;
     const scopeParams: unknown[] = [];
     const scopeClause = buildDocumentScopeClause(user, scopeParams);
     if (scopeClause === 'EMPTY') {
@@ -859,13 +1284,14 @@ async function startServer() {
         totalSizeBytes: 0,
         totalCompanies: classifications.length,
         totalSubCompanies: subCompanySet.size,
-        trashCount: 0,
+        trashCount: totalTrashCount,
         byType: Array.from(byTypeMap.values()),
         byFormat: [
           { format: 'pdf', count: 0 },
           { format: 'image', count: 0 },
           { format: 'text', count: 0 },
         ],
+        bySite: Array.from(bySiteMap.values()),
         recentDocuments: [],
       });
       return;
@@ -878,17 +1304,15 @@ async function startServer() {
       JOIN months m ON m.id = c.month_id
       JOIN years y ON y.id = m.year_id
       JOIN ged_classifications gc ON gc.id = y.classification_id
+      JOIN ged_sites gs ON gs.id = gc.site_id
     `;
-    const activeWhere = scopeClause ? `WHERE d.deleted_at IS NULL AND ${scopeClause}` : 'WHERE d.deleted_at IS NULL';
-    const trashWhere = scopeClause ? `WHERE d.deleted_at IS NOT NULL AND ${scopeClause}` : 'WHERE d.deleted_at IS NOT NULL';
+    const activeWhere = scopeClause
+      ? `WHERE d.deleted_at IS NULL AND ${ACTIVE_HIERARCHY_WHERE} AND ${scopeClause}`
+      : `WHERE d.deleted_at IS NULL AND ${ACTIVE_HIERARCHY_WHERE}`;
 
     const totalsRow = db
       .prepare(`SELECT COUNT(*) as totalDocuments, COALESCE(SUM(d.size_bytes), 0) as totalSizeBytes ${baseJoin} ${activeWhere}`)
       .get(...scopeParams) as { totalDocuments: number; totalSizeBytes: number } | undefined;
-
-    const trashRow = db
-      .prepare(`SELECT COUNT(*) as trashCount ${baseJoin} ${trashWhere}`)
-      .get(...scopeParams) as { trashCount: number } | undefined;
 
     const typeRows = db
       .prepare(
@@ -903,6 +1327,23 @@ async function startServer() {
       if (bucket) {
         bucket.count = Number(tr.count || 0);
         bucket.sizeBytes = Number(tr.sizeBytes || 0);
+      }
+    }
+
+    const siteRows = db
+      .prepare(
+        `SELECT gc.site_id as siteId, COUNT(*) as count, COALESCE(SUM(d.size_bytes), 0) as sizeBytes
+         ${baseJoin} ${activeWhere}
+         GROUP BY gc.site_id`
+      )
+      .all(...scopeParams) as Array<{ siteId: string | null; count: number; sizeBytes: number }>;
+
+    for (const sr of siteRows) {
+      const targetId = sr.siteId && bySiteMap.has(sr.siteId) ? sr.siteId : fallbackSiteId;
+      const bucket = bySiteMap.get(targetId);
+      if (bucket) {
+        bucket.count += Number(sr.count || 0);
+        bucket.sizeBytes += Number(sr.sizeBytes || 0);
       }
     }
 
@@ -925,13 +1366,14 @@ async function startServer() {
       totalSizeBytes: Number(totalsRow?.totalSizeBytes || 0),
       totalCompanies: classifications.length,
       totalSubCompanies: subCompanySet.size,
-      trashCount: Number(trashRow?.trashCount || 0),
+      trashCount: totalTrashCount,
       byType: Array.from(byTypeMap.values()),
       byFormat: [
         { format: 'pdf', count: formatCounts.pdf },
         { format: 'image', count: formatCounts.image },
         { format: 'text', count: formatCounts.text },
       ],
+      bySite: Array.from(bySiteMap.values()),
       recentDocuments: recentRows.map(mapDocumentRow),
     });
   });
@@ -965,7 +1407,11 @@ async function startServer() {
          FROM documents d
          JOIN sub_companies sc ON sc.id = d.sub_company_id
          JOIN companies c ON c.id = sc.company_id
-         WHERE d.deleted_at IS NULL
+         JOIN months m ON m.id = c.month_id
+         JOIN years y ON y.id = m.year_id
+         JOIN ged_classifications gc ON gc.id = y.classification_id
+         JOIN ged_sites gs ON gs.id = gc.site_id
+         WHERE d.deleted_at IS NULL AND ${ACTIVE_HIERARCHY_WHERE}
          ORDER BY d.created_at ASC`
       )
       .all() as Array<{
@@ -1065,32 +1511,34 @@ async function startServer() {
     };
 
     for (const cls of classifications) {
+      const siteSeg = sanitizeFsSegment(cls.siteName || 'Site principal', 'Site');
       const clsSeg = sanitizeFsSegment(cls.name, 'Classeur');
-      ensureZipDir([clsSeg]);
+      ensureZipDir([siteSeg]);
+      ensureZipDir([siteSeg, clsSeg]);
 
       for (const year of cls.years) {
         const yearSeg = sanitizeFsSegment(year.label, 'Annee');
-        ensureZipDir([clsSeg, yearSeg]);
+        ensureZipDir([siteSeg, clsSeg, yearSeg]);
 
         for (const month of year.months) {
           const monthSeg = sanitizeFsSegment(month.label, 'Mois');
-          ensureZipDir([clsSeg, yearSeg, monthSeg]);
+          ensureZipDir([siteSeg, clsSeg, yearSeg, monthSeg]);
 
           if (cls.type === 'centre') {
             for (const company of month.companies) {
               for (const sub of company.subCompanies) {
                 const subSeg = sanitizeFsSegment(sub.name, 'Centre');
-                const folderSegments = ensureZipDir([clsSeg, yearSeg, monthSeg, subSeg]);
+                const folderSegments = ensureZipDir([siteSeg, clsSeg, yearSeg, monthSeg, subSeg]);
                 addDocsToZipFolder(folderSegments, docsBySubCompany.get(sub.id) || []);
               }
             }
           } else {
             for (const company of month.companies) {
               const compSeg = sanitizeFsSegment(company.name, 'Assurance');
-              ensureZipDir([clsSeg, yearSeg, monthSeg, compSeg]);
+              ensureZipDir([siteSeg, clsSeg, yearSeg, monthSeg, compSeg]);
               for (const sub of company.subCompanies) {
                 const subSeg = sanitizeFsSegment(sub.name, 'Groupe');
-                const folderSegments = ensureZipDir([clsSeg, yearSeg, monthSeg, compSeg, subSeg]);
+                const folderSegments = ensureZipDir([siteSeg, clsSeg, yearSeg, monthSeg, compSeg, subSeg]);
                 addDocsToZipFolder(folderSegments, docsBySubCompany.get(sub.id) || []);
               }
             }
@@ -1118,7 +1566,7 @@ async function startServer() {
     res.json({ sites: getScopedSites(req.user!) });
   });
 
-  app.post('/api/sites', requireAuth, requirePermission('manageSites'), (req: AuthedRequest, res) => {
+  app.post('/api/sites', requireAuth, requireSubPermission('manageSites', 'siteCreate'), (req: AuthedRequest, res) => {
     if (!req.user!.isAdmin && req.user!.scopeMode === 'restricted') {
       res.status(403).json({ error: 'Les utilisateurs à périmètre restreint ne peuvent pas créer un nouveau site.' });
       return;
@@ -1128,12 +1576,12 @@ async function startServer() {
       res.status(400).json({ error: 'Le nom du site doit contenir entre 2 et 80 caractères.' });
       return;
     }
-    const dup = db.prepare('SELECT id FROM ged_sites WHERE lower(name) = lower(?)').get(name);
+    const dup = db.prepare('SELECT id FROM ged_sites WHERE lower(name) = lower(?) AND deleted_at IS NULL').get(name);
     if (dup) {
       res.status(409).json({ error: `Le site « ${name} » existe déjà.` });
       return;
     }
-    const maxOrder = (db.prepare('SELECT MAX(sort_order) as m FROM ged_sites').get() as any)?.m ?? 0;
+    const maxOrder = (db.prepare('SELECT MAX(sort_order) as m FROM ged_sites WHERE deleted_at IS NULL').get() as any)?.m ?? 0;
     const id = createId('site');
     const now = new Date().toISOString();
     db.prepare('INSERT INTO ged_sites (id, name, sort_order, created_at) VALUES (?, ?, ?, ?)').run(
@@ -1142,6 +1590,7 @@ async function startServer() {
       Number(maxOrder) + 1,
       now
     );
+    syncUploadDirectoryTree();
     recordAuditLog({
       userId: req.user!.id,
       username: req.user!.username,
@@ -1158,12 +1607,12 @@ async function startServer() {
     });
   });
 
-  app.patch('/api/sites/:id', requireAuth, requirePermission('manageSites'), (req: AuthedRequest, res) => {
+  app.patch('/api/sites/:id', requireAuth, requireSubPermission('manageSites', 'siteRename'), (req: AuthedRequest, res) => {
     if (!canAccessSite(req.user!, req.params.id)) {
       res.status(403).json({ error: 'Accès refusé pour modifier ce site.' });
       return;
     }
-    const prev = db.prepare('SELECT name FROM ged_sites WHERE id = ?').get(req.params.id) as
+    const prev = db.prepare('SELECT name FROM ged_sites WHERE id = ? AND deleted_at IS NULL').get(req.params.id) as
       | { name: string }
       | undefined;
     if (!prev) {
@@ -1175,12 +1624,15 @@ async function startServer() {
       res.status(400).json({ error: 'Le nom du site doit contenir entre 2 et 80 caractères.' });
       return;
     }
-    const dup = db.prepare('SELECT id FROM ged_sites WHERE lower(name) = lower(?) AND id != ?').get(name, req.params.id);
+    const dup = db
+      .prepare('SELECT id FROM ged_sites WHERE lower(name) = lower(?) AND deleted_at IS NULL AND id != ?')
+      .get(name, req.params.id);
     if (dup) {
       res.status(409).json({ error: `Le site « ${name} » existe déjà.` });
       return;
     }
     db.prepare('UPDATE ged_sites SET name = ? WHERE id = ?').run(name, req.params.id);
+    syncUploadDirectoryTree();
     recordAuditLog({
       userId: req.user!.id,
       username: req.user!.username,
@@ -1196,29 +1648,33 @@ async function startServer() {
     res.json({ id: req.params.id, name });
   });
 
-  app.delete('/api/sites/:id', requireAuth, requirePermission('manageSites'), (req: AuthedRequest, res) => {
+  app.delete('/api/sites/:id', requireAuth, requireSubPermission('manageSites', 'siteDelete'), (req: AuthedRequest, res) => {
     if (!canAccessSite(req.user!, req.params.id)) {
       res.status(403).json({ error: 'Accès refusé pour supprimer ce site.' });
       return;
     }
-    const totalSites = (db.prepare('SELECT COUNT(*) as c FROM ged_sites').get() as any)?.c ?? 0;
+    const totalSites = (db.prepare('SELECT COUNT(*) as c FROM ged_sites WHERE deleted_at IS NULL').get() as any)?.c ?? 0;
     if (totalSites <= 1) {
       res.status(400).json({ error: 'Vous devez conserver au moins un site.' });
       return;
     }
-    const existing = db.prepare('SELECT name FROM ged_sites WHERE id = ?').get(req.params.id) as
+    const existing = db.prepare('SELECT name FROM ged_sites WHERE id = ? AND deleted_at IS NULL').get(req.params.id) as
       | { name: string }
       | undefined;
     if (!existing) {
       res.status(404).json({ error: 'Site introuvable.' });
       return;
     }
-    const siteClassifications = db
-      .prepare('SELECT id FROM ged_classifications WHERE site_id = ?')
-      .all(req.params.id) as Array<{ id: string }>;
     const remainingClassifications =
       (
-        db.prepare('SELECT COUNT(*) as c FROM ged_classifications WHERE site_id != ?').get(req.params.id) as any
+        db
+          .prepare(
+            `SELECT COUNT(*) as c
+             FROM ged_classifications gc
+             JOIN ged_sites gs ON gs.id = gc.site_id
+             WHERE gc.site_id != ? AND gc.deleted_at IS NULL AND gs.deleted_at IS NULL`
+          )
+          .get(req.params.id) as any
       )?.c ?? 0;
     if (remainingClassifications < 1) {
       res.status(400).json({
@@ -1226,30 +1682,31 @@ async function startServer() {
       });
       return;
     }
-    for (const cls of siteClassifications) {
-      deleteDocumentsForSubtree('classification', cls.id);
-    }
-    db.prepare('DELETE FROM ged_sites WHERE id = ?').run(req.params.id);
-    syncUploadDirectoryTree();
+    const now = new Date().toISOString();
+    db.prepare('UPDATE ged_sites SET deleted_at = ?, deleted_by_name = ? WHERE id = ?').run(
+      now,
+      req.user!.fullName,
+      req.params.id
+    );
     recordAuditLog({
       userId: req.user!.id,
       username: req.user!.username,
       userFullName: req.user!.fullName,
-      action: 'structure.site_delete',
-      actionLabel: 'Suppression de site',
+      action: 'structure.site_trash',
+      actionLabel: 'Mise à la corbeille de site',
       category: 'structure',
       targetType: 'site',
       targetId: req.params.id,
       targetLabel: existing.name,
     });
-    res.json({ ok: true });
+    res.json({ ok: true, retentionDays: TRASH_RETENTION_DAYS });
   });
 
   app.get('/api/classifications', requireAuth, (req: AuthedRequest, res) => {
     res.json({ classifications: getScopedClassifications(req.user!) });
   });
 
-  app.post('/api/classifications', requireAuth, requirePermission('manageClassifications'), (req: AuthedRequest, res) => {
+  app.post('/api/classifications', requireAuth, requireSubPermission('manageClassifications', 'classificationCreate'), (req: AuthedRequest, res) => {
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     const rawType = typeof req.body?.type === 'string' ? req.body.type.trim().toLowerCase() : 'assurance';
     const type: ClassificationType = rawType === 'centre' ? 'centre' : 'assurance';
@@ -1260,12 +1717,12 @@ async function startServer() {
     }
 
     const siteRow = requestedSiteId
-      ? (db.prepare('SELECT id, name FROM ged_sites WHERE id = ?').get(requestedSiteId) as
+      ? (db.prepare('SELECT id, name FROM ged_sites WHERE id = ? AND deleted_at IS NULL').get(requestedSiteId) as
           | { id: string; name: string }
           | undefined)
-      : (db.prepare('SELECT id, name FROM ged_sites ORDER BY sort_order ASC, created_at ASC LIMIT 1').get() as
-          | { id: string; name: string }
-          | undefined);
+      : (db
+          .prepare('SELECT id, name FROM ged_sites WHERE deleted_at IS NULL ORDER BY sort_order ASC, created_at ASC LIMIT 1')
+          .get() as { id: string; name: string } | undefined);
     if (!siteRow) {
       res.status(404).json({ error: 'Site introuvable.' });
       return;
@@ -1275,12 +1732,15 @@ async function startServer() {
       return;
     }
 
-    const dup = db.prepare('SELECT id FROM ged_classifications WHERE lower(name) = lower(?)').get(name);
+    const dup = db
+      .prepare('SELECT id FROM ged_classifications WHERE site_id = ? AND lower(name) = lower(?) AND deleted_at IS NULL')
+      .get(siteRow.id, name);
     if (dup) {
-      res.status(409).json({ error: `Le classeur « ${name} » existe déjà.` });
+      res.status(409).json({ error: `Le classeur « ${name} » existe déjà sur le site « ${siteRow.name} ».` });
       return;
     }
-    const maxOrder = (db.prepare('SELECT MAX(sort_order) as m FROM ged_classifications').get() as any)?.m ?? 0;
+    const maxOrder =
+      (db.prepare('SELECT MAX(sort_order) as m FROM ged_classifications WHERE deleted_at IS NULL').get() as any)?.m ?? 0;
     const id = createId('cls');
     const now = new Date().toISOString();
     db.prepare(
@@ -1313,9 +1773,14 @@ async function startServer() {
     });
   });
 
-  app.patch('/api/classifications/:id', requireAuth, requirePermission('manageClassifications'), (req: AuthedRequest, res) => {
+  app.patch('/api/classifications/:id', requireAuth, requireSubPermission('manageClassifications', 'classificationEdit'), (req: AuthedRequest, res) => {
     const prev = db
-      .prepare('SELECT name, classification_type, site_id FROM ged_classifications WHERE id = ?')
+      .prepare(
+        `SELECT gc.name, gc.classification_type, gc.site_id
+         FROM ged_classifications gc
+         JOIN ged_sites gs ON gs.id = gc.site_id
+         WHERE gc.id = ? AND gc.deleted_at IS NULL AND gs.deleted_at IS NULL`
+      )
       .get(req.params.id) as { name: string; classification_type: string; site_id: string } | undefined;
     if (!prev) {
       res.status(404).json({ error: 'Classeur introuvable.' });
@@ -1347,7 +1812,7 @@ async function startServer() {
     let nextSiteName: string | null = null;
     if (typeof req.body?.siteId === 'string' && req.body.siteId.trim()) {
       const candidateSite = db
-        .prepare('SELECT id, name FROM ged_sites WHERE id = ?')
+        .prepare('SELECT id, name FROM ged_sites WHERE id = ? AND deleted_at IS NULL')
         .get(req.body.siteId.trim()) as { id: string; name: string } | undefined;
       if (!candidateSite) {
         res.status(404).json({ error: 'Site introuvable.' });
@@ -1361,12 +1826,24 @@ async function startServer() {
       nextSiteName = candidateSite.name;
     }
 
-    if (hasName) {
+    if (hasName || nextSiteId !== prev.site_id) {
       const dup = db
-        .prepare('SELECT id FROM ged_classifications WHERE lower(name) = lower(?) AND id != ?')
-        .get(nextName, req.params.id);
+        .prepare(
+          'SELECT id FROM ged_classifications WHERE site_id = ? AND lower(name) = lower(?) AND deleted_at IS NULL AND id != ?'
+        )
+        .get(nextSiteId, nextName, req.params.id);
       if (dup) {
-        res.status(409).json({ error: `Le classeur « ${nextName} » existe déjà.` });
+        const targetSiteLabel =
+          nextSiteName ||
+          (
+            db.prepare('SELECT name FROM ged_sites WHERE id = ? AND deleted_at IS NULL').get(nextSiteId) as
+              | { name: string }
+              | undefined
+          )?.name ||
+          'ce site';
+        res.status(409).json({
+          error: `Le classeur « ${nextName} » existe déjà sur le site « ${targetSiteLabel} ».`,
+        });
         return;
       }
     }
@@ -1384,7 +1861,7 @@ async function startServer() {
           `SELECT c.id, c.month_id FROM companies c
            JOIN months m ON m.id = c.month_id
            JOIN years y ON y.id = m.year_id
-           WHERE y.classification_id = ? AND c.name = ?`
+           WHERE y.classification_id = ? AND c.name = ? AND c.deleted_at IS NULL`
         )
         .all(req.params.id, INTERNAL_COMPANY_NAME) as Array<{ id: string; month_id: string }>;
       for (const comp of internalCompanies) {
@@ -1397,7 +1874,9 @@ async function startServer() {
           let counter = 2;
           while (
             db
-              .prepare('SELECT id FROM companies WHERE month_id = ? AND lower(name) = lower(?) AND id != ?')
+              .prepare(
+                'SELECT id FROM companies WHERE month_id = ? AND lower(name) = lower(?) AND deleted_at IS NULL AND id != ?'
+              )
               .get(comp.month_id, candidate, comp.id)
           ) {
             candidate = `Assurance générale (${counter})`;
@@ -1438,15 +1917,30 @@ async function startServer() {
     res.json({ id: req.params.id, name: nextName, type: nextType, siteId: nextSiteId });
   });
 
-  app.delete('/api/classifications/:id', requireAuth, requirePermission('manageClassifications'), (req: AuthedRequest, res) => {
-    const total = (db.prepare('SELECT COUNT(*) as c FROM ged_classifications').get() as any)?.c ?? 0;
+  app.delete('/api/classifications/:id', requireAuth, requireSubPermission('manageClassifications', 'classificationDelete'), (req: AuthedRequest, res) => {
+    const total =
+      (
+        db
+          .prepare(
+            `SELECT COUNT(*) as c
+             FROM ged_classifications gc
+             JOIN ged_sites gs ON gs.id = gc.site_id
+             WHERE gc.deleted_at IS NULL AND gs.deleted_at IS NULL`
+          )
+          .get() as any
+      )?.c ?? 0;
     if (total <= 1) {
       res.status(400).json({ error: 'Vous devez conserver au moins un classeur.' });
       return;
     }
-    const existing = db.prepare('SELECT name, site_id FROM ged_classifications WHERE id = ?').get(req.params.id) as
-      | { name: string; site_id: string }
-      | undefined;
+    const existing = db
+      .prepare(
+        `SELECT gc.name, gc.site_id
+         FROM ged_classifications gc
+         JOIN ged_sites gs ON gs.id = gc.site_id
+         WHERE gc.id = ? AND gc.deleted_at IS NULL AND gs.deleted_at IS NULL`
+      )
+      .get(req.params.id) as { name: string; site_id: string } | undefined;
     if (!existing) {
       res.status(404).json({ error: 'Classeur introuvable.' });
       return;
@@ -1455,25 +1949,28 @@ async function startServer() {
       res.status(403).json({ error: 'Accès refusé pour supprimer ce classeur.' });
       return;
     }
-    deleteDocumentsForSubtree('classification', req.params.id);
-    db.prepare('DELETE FROM ged_classifications WHERE id = ?').run(req.params.id);
-    syncUploadDirectoryTree();
+    const now = new Date().toISOString();
+    db.prepare('UPDATE ged_classifications SET deleted_at = ?, deleted_by_name = ? WHERE id = ?').run(
+      now,
+      req.user!.fullName,
+      req.params.id
+    );
     recordAuditLog({
       userId: req.user!.id,
       username: req.user!.username,
       userFullName: req.user!.fullName,
-      action: 'structure.classification_delete',
-      actionLabel: 'Suppression de classeur',
+      action: 'structure.classification_trash',
+      actionLabel: 'Mise à la corbeille de classeur',
       category: 'structure',
       targetType: 'classification',
       targetId: req.params.id,
       targetLabel: existing.name,
     });
-    res.json({ ok: true });
+    res.json({ ok: true, retentionDays: TRASH_RETENTION_DAYS });
   });
 
   // Structure CRUD (Assurance: Classeur -> Année -> Mois -> Assurance -> Groupe | Centre: Classeur -> Année -> Mois -> Centre)
-  app.post('/api/structure/years', requireAuth, requirePermission('managePeriods'), (req: AuthedRequest, res) => {
+  app.post('/api/structure/years', requireAuth, requireSubPermission('managePeriods', 'periodCreate'), (req: AuthedRequest, res) => {
     const label = typeof req.body?.label === 'string' ? req.body.label.trim() : '';
     if (!/^\d{4}$/.test(label)) {
       res.status(400).json({ error: 'Veuillez saisir une année valide sur 4 chiffres (ex. 2027).' });
@@ -1484,7 +1981,12 @@ async function startServer() {
     let siteId = '';
     if (classificationId) {
       const clsExists = db
-        .prepare('SELECT id, name, site_id FROM ged_classifications WHERE id = ?')
+        .prepare(
+          `SELECT gc.id, gc.name, gc.site_id
+           FROM ged_classifications gc
+           JOIN ged_sites gs ON gs.id = gc.site_id
+           WHERE gc.id = ? AND gc.deleted_at IS NULL AND gs.deleted_at IS NULL`
+        )
         .get(classificationId) as { id: string; name: string; site_id: string } | undefined;
       if (!clsExists) {
         res.status(404).json({ error: 'Classeur introuvable.' });
@@ -1494,7 +1996,14 @@ async function startServer() {
       siteId = clsExists.site_id;
     } else {
       const firstCls = db
-        .prepare('SELECT id, name, site_id FROM ged_classifications ORDER BY sort_order ASC, created_at ASC LIMIT 1')
+        .prepare(
+          `SELECT gc.id, gc.name, gc.site_id
+           FROM ged_classifications gc
+           JOIN ged_sites gs ON gs.id = gc.site_id
+           WHERE gc.deleted_at IS NULL AND gs.deleted_at IS NULL
+           ORDER BY gc.sort_order ASC, gc.created_at ASC
+           LIMIT 1`
+        )
         .get() as { id: string; name: string; site_id: string } | undefined;
       if (!firstCls) {
         res.status(400).json({ error: 'Aucun classeur disponible.' });
@@ -1511,7 +2020,7 @@ async function startServer() {
     }
 
     const existing = db
-      .prepare('SELECT id FROM years WHERE classification_id = ? AND label = ?')
+      .prepare('SELECT id FROM years WHERE classification_id = ? AND label = ? AND deleted_at IS NULL')
       .get(classificationId, label);
     if (existing) {
       res.status(409).json({ error: `L’année ${label} existe déjà dans ce classeur.` });
@@ -1555,7 +2064,7 @@ async function startServer() {
     res.status(201).json({ id, classificationId, label, months: createdMonths });
   });
 
-  app.patch('/api/structure/years/:id', requireAuth, requirePermission('managePeriods'), (req: AuthedRequest, res) => {
+  app.patch('/api/structure/years/:id', requireAuth, requireSubPermission('managePeriods', 'periodRename'), (req: AuthedRequest, res) => {
     const label = typeof req.body?.label === 'string' ? req.body.label.trim() : '';
     if (!/^\d{4}$/.test(label)) {
       res.status(400).json({ error: 'Veuillez saisir une année valide sur 4 chiffres.' });
@@ -1566,7 +2075,8 @@ async function startServer() {
         `SELECT y.classification_id, y.label, gc.site_id
          FROM years y
          JOIN ged_classifications gc ON gc.id = y.classification_id
-         WHERE y.id = ?`
+         JOIN ged_sites gs ON gs.id = gc.site_id
+         WHERE y.id = ? AND y.deleted_at IS NULL AND gc.deleted_at IS NULL AND gs.deleted_at IS NULL`
       )
       .get(req.params.id) as { classification_id: string; label: string; site_id: string } | undefined;
     if (!current) {
@@ -1578,7 +2088,7 @@ async function startServer() {
       return;
     }
     const dup = db
-      .prepare('SELECT id FROM years WHERE classification_id = ? AND label = ? AND id != ?')
+      .prepare('SELECT id FROM years WHERE classification_id = ? AND label = ? AND deleted_at IS NULL AND id != ?')
       .get(current.classification_id, label, req.params.id);
     if (dup) {
       res.status(409).json({ error: `L’année ${label} existe déjà dans ce classeur.` });
@@ -1601,13 +2111,14 @@ async function startServer() {
     res.json({ id: req.params.id, label });
   });
 
-  app.delete('/api/structure/years/:id', requireAuth, requirePermission('managePeriods'), (req: AuthedRequest, res) => {
+  app.delete('/api/structure/years/:id', requireAuth, requireSubPermission('managePeriods', 'periodDelete'), (req: AuthedRequest, res) => {
     const existing = db
       .prepare(
         `SELECT y.label, y.classification_id, gc.site_id
          FROM years y
          JOIN ged_classifications gc ON gc.id = y.classification_id
-         WHERE y.id = ?`
+         JOIN ged_sites gs ON gs.id = gc.site_id
+         WHERE y.id = ? AND y.deleted_at IS NULL AND gc.deleted_at IS NULL AND gs.deleted_at IS NULL`
       )
       .get(req.params.id) as { label: string; classification_id: string; site_id: string } | undefined;
     if (!existing) {
@@ -1618,24 +2129,27 @@ async function startServer() {
       res.status(403).json({ error: 'Accès refusé pour supprimer cette année.' });
       return;
     }
-    deleteDocumentsForSubtree('year', req.params.id);
-    db.prepare('DELETE FROM years WHERE id = ?').run(req.params.id);
-    syncUploadDirectoryTree();
+    const now = new Date().toISOString();
+    db.prepare('UPDATE years SET deleted_at = ?, deleted_by_name = ? WHERE id = ?').run(
+      now,
+      req.user!.fullName,
+      req.params.id
+    );
     recordAuditLog({
       userId: req.user!.id,
       username: req.user!.username,
       userFullName: req.user!.fullName,
-      action: 'structure.year_delete',
-      actionLabel: 'Suppression d’année',
+      action: 'structure.year_trash',
+      actionLabel: 'Mise à la corbeille d’année',
       category: 'structure',
       targetType: 'year',
       targetId: req.params.id,
       targetLabel: existing.label,
     });
-    res.json({ ok: true });
+    res.json({ ok: true, retentionDays: TRASH_RETENTION_DAYS });
   });
 
-  app.post('/api/structure/months', requireAuth, requirePermission('managePeriods'), (req: AuthedRequest, res) => {
+  app.post('/api/structure/months', requireAuth, requireSubPermission('managePeriods', 'periodCreate'), (req: AuthedRequest, res) => {
     const yearId = typeof req.body?.yearId === 'string' ? req.body.yearId : '';
     const monthNumber = Number(req.body?.monthNumber);
     const label = typeof req.body?.label === 'string' ? req.body.label.trim() : '';
@@ -1648,7 +2162,8 @@ async function startServer() {
         `SELECT y.id, y.classification_id, gc.site_id
          FROM years y
          JOIN ged_classifications gc ON gc.id = y.classification_id
-         WHERE y.id = ?`
+         JOIN ged_sites gs ON gs.id = gc.site_id
+         WHERE y.id = ? AND y.deleted_at IS NULL AND gc.deleted_at IS NULL AND gs.deleted_at IS NULL`
       )
       .get(yearId) as { id: string; classification_id: string; site_id: string } | undefined;
     if (!yearRow) {
@@ -1659,7 +2174,9 @@ async function startServer() {
       res.status(403).json({ error: 'Accès refusé pour ajouter un mois dans cette année.' });
       return;
     }
-    const dup = db.prepare('SELECT id FROM months WHERE year_id = ? AND month_number = ?').get(yearId, monthNumber);
+    const dup = db
+      .prepare('SELECT id FROM months WHERE year_id = ? AND month_number = ? AND deleted_at IS NULL')
+      .get(yearId, monthNumber);
     if (dup) {
       res.status(409).json({ error: `Le mois ${label} existe déjà dans cette année.` });
       return;
@@ -1687,7 +2204,7 @@ async function startServer() {
     res.status(201).json({ id, yearId, monthNumber, label });
   });
 
-  app.patch('/api/structure/months/:id', requireAuth, requirePermission('managePeriods'), (req: AuthedRequest, res) => {
+  app.patch('/api/structure/months/:id', requireAuth, requireSubPermission('managePeriods', 'periodRename'), (req: AuthedRequest, res) => {
     const label = typeof req.body?.label === 'string' ? req.body.label.trim() : '';
     if (!label) {
       res.status(400).json({ error: 'Libellé de mois requis.' });
@@ -1699,7 +2216,8 @@ async function startServer() {
          FROM months m
          JOIN years y ON y.id = m.year_id
          JOIN ged_classifications gc ON gc.id = y.classification_id
-         WHERE m.id = ?`
+         JOIN ged_sites gs ON gs.id = gc.site_id
+         WHERE m.id = ? AND m.deleted_at IS NULL AND y.deleted_at IS NULL AND gc.deleted_at IS NULL AND gs.deleted_at IS NULL`
       )
       .get(req.params.id) as { id: string; classification_id: string; site_id: string } | undefined;
     if (!existing) {
@@ -1726,14 +2244,15 @@ async function startServer() {
     res.json({ id: req.params.id, label });
   });
 
-  app.delete('/api/structure/months/:id', requireAuth, requirePermission('managePeriods'), (req: AuthedRequest, res) => {
+  app.delete('/api/structure/months/:id', requireAuth, requireSubPermission('managePeriods', 'periodDelete'), (req: AuthedRequest, res) => {
     const existing = db
       .prepare(
         `SELECT m.label, y.classification_id, gc.site_id
          FROM months m
          JOIN years y ON y.id = m.year_id
          JOIN ged_classifications gc ON gc.id = y.classification_id
-         WHERE m.id = ?`
+         JOIN ged_sites gs ON gs.id = gc.site_id
+         WHERE m.id = ? AND m.deleted_at IS NULL AND y.deleted_at IS NULL AND gc.deleted_at IS NULL AND gs.deleted_at IS NULL`
       )
       .get(req.params.id) as { label: string; classification_id: string; site_id: string } | undefined;
     if (!existing) {
@@ -1744,24 +2263,27 @@ async function startServer() {
       res.status(403).json({ error: 'Accès refusé pour supprimer ce mois.' });
       return;
     }
-    deleteDocumentsForSubtree('month', req.params.id);
-    db.prepare('DELETE FROM months WHERE id = ?').run(req.params.id);
-    syncUploadDirectoryTree();
+    const now = new Date().toISOString();
+    db.prepare('UPDATE months SET deleted_at = ?, deleted_by_name = ? WHERE id = ?').run(
+      now,
+      req.user!.fullName,
+      req.params.id
+    );
     recordAuditLog({
       userId: req.user!.id,
       username: req.user!.username,
       userFullName: req.user!.fullName,
-      action: 'structure.month_delete',
-      actionLabel: 'Suppression de mois',
+      action: 'structure.month_trash',
+      actionLabel: 'Mise à la corbeille de mois',
       category: 'structure',
       targetType: 'month',
       targetId: req.params.id,
       targetLabel: existing.label,
     });
-    res.json({ ok: true });
+    res.json({ ok: true, retentionDays: TRASH_RETENTION_DAYS });
   });
 
-  app.post('/api/structure/companies', requireAuth, requirePermission('manageEntities'), (req: AuthedRequest, res) => {
+  app.post('/api/structure/companies', requireAuth, requireSubPermission('manageEntities', 'entityCreate'), (req: AuthedRequest, res) => {
     const monthId = typeof req.body?.monthId === 'string' ? req.body.monthId : '';
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     if (!monthId || name.length < 2) {
@@ -1778,7 +2300,8 @@ async function startServer() {
          FROM months m
          JOIN years y ON y.id = m.year_id
          JOIN ged_classifications gc ON gc.id = y.classification_id
-         WHERE m.id = ?`
+         JOIN ged_sites gs ON gs.id = gc.site_id
+         WHERE m.id = ? AND m.deleted_at IS NULL AND y.deleted_at IS NULL AND gc.deleted_at IS NULL AND gs.deleted_at IS NULL`
       )
       .get(monthId) as { id: string; classification_id: string; site_id: string; classification_type: string } | undefined;
     if (!monthInfo) {
@@ -1794,7 +2317,7 @@ async function startServer() {
       return;
     }
     const dup = db
-      .prepare('SELECT id FROM companies WHERE month_id = ? AND lower(name) = lower(?)')
+      .prepare('SELECT id FROM companies WHERE month_id = ? AND lower(name) = lower(?) AND deleted_at IS NULL')
       .get(monthId, name);
     if (dup) {
       res.status(409).json({ error: `L’assurance « ${name} » existe déjà dans ce mois.` });
@@ -1822,7 +2345,7 @@ async function startServer() {
     res.status(201).json({ id, monthId, name });
   });
 
-  app.patch('/api/structure/companies/:id', requireAuth, requirePermission('manageEntities'), (req: AuthedRequest, res) => {
+  app.patch('/api/structure/companies/:id', requireAuth, requireSubPermission('manageEntities', 'entityRename'), (req: AuthedRequest, res) => {
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     if (name.length < 2) {
       res.status(400).json({ error: 'Le nom de l’assurance doit contenir au moins 2 caractères.' });
@@ -1839,7 +2362,8 @@ async function startServer() {
          JOIN months m ON m.id = c.month_id
          JOIN years y ON y.id = m.year_id
          JOIN ged_classifications gc ON gc.id = y.classification_id
-         WHERE c.id = ?`
+         JOIN ged_sites gs ON gs.id = gc.site_id
+         WHERE c.id = ? AND c.deleted_at IS NULL AND m.deleted_at IS NULL AND y.deleted_at IS NULL AND gc.deleted_at IS NULL AND gs.deleted_at IS NULL`
       )
       .get(req.params.id) as { id: string; month_id: string; classification_id: string; site_id: string } | undefined;
     if (!current) {
@@ -1857,7 +2381,7 @@ async function startServer() {
       return;
     }
     const dup = db
-      .prepare('SELECT id FROM companies WHERE month_id = ? AND lower(name) = lower(?) AND id != ?')
+      .prepare('SELECT id FROM companies WHERE month_id = ? AND lower(name) = lower(?) AND deleted_at IS NULL AND id != ?')
       .get(current.month_id, name, req.params.id);
     if (dup) {
       res.status(409).json({ error: `L’assurance « ${name} » existe déjà dans ce mois.` });
@@ -1879,7 +2403,7 @@ async function startServer() {
     res.json({ id: req.params.id, name });
   });
 
-  app.delete('/api/structure/companies/:id', requireAuth, requirePermission('manageEntities'), (req: AuthedRequest, res) => {
+  app.delete('/api/structure/companies/:id', requireAuth, requireSubPermission('manageEntities', 'entityDelete'), (req: AuthedRequest, res) => {
     const existing = db
       .prepare(
         `SELECT c.id, c.name, gc.id as classification_id, gc.site_id
@@ -1887,7 +2411,8 @@ async function startServer() {
          JOIN months m ON m.id = c.month_id
          JOIN years y ON y.id = m.year_id
          JOIN ged_classifications gc ON gc.id = y.classification_id
-         WHERE c.id = ?`
+         JOIN ged_sites gs ON gs.id = gc.site_id
+         WHERE c.id = ? AND c.deleted_at IS NULL AND m.deleted_at IS NULL AND y.deleted_at IS NULL AND gc.deleted_at IS NULL AND gs.deleted_at IS NULL`
       )
       .get(req.params.id) as { id: string; name: string; classification_id: string; site_id: string } | undefined;
     if (!existing) {
@@ -1904,24 +2429,27 @@ async function startServer() {
       res.status(403).json({ error: 'Accès refusé pour supprimer cette assurance.' });
       return;
     }
-    deleteDocumentsForSubtree('company', req.params.id);
-    db.prepare('DELETE FROM companies WHERE id = ?').run(req.params.id);
-    syncUploadDirectoryTree();
+    const now = new Date().toISOString();
+    db.prepare('UPDATE companies SET deleted_at = ?, deleted_by_name = ? WHERE id = ?').run(
+      now,
+      req.user!.fullName,
+      req.params.id
+    );
     recordAuditLog({
       userId: req.user!.id,
       username: req.user!.username,
       userFullName: req.user!.fullName,
-      action: 'structure.company_delete',
-      actionLabel: 'Suppression d’assurance',
+      action: 'structure.company_trash',
+      actionLabel: 'Mise à la corbeille d’assurance',
       category: 'structure',
       targetType: 'company',
       targetId: req.params.id,
       targetLabel: existing.name,
     });
-    res.json({ ok: true });
+    res.json({ ok: true, retentionDays: TRASH_RETENTION_DAYS });
   });
 
-  app.post('/api/structure/sub-companies', requireAuth, requirePermission('manageEntities'), (req: AuthedRequest, res) => {
+  app.post('/api/structure/sub-companies', requireAuth, requireSubPermission('manageEntities', 'entityCreate'), (req: AuthedRequest, res) => {
     let companyId = typeof req.body?.companyId === 'string' ? req.body.companyId : '';
     const monthId = typeof req.body?.monthId === 'string' ? req.body.monthId : '';
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
@@ -1942,7 +2470,8 @@ async function startServer() {
            FROM months m
            JOIN years y ON y.id = m.year_id
            JOIN ged_classifications gc ON gc.id = y.classification_id
-           WHERE m.id = ?`
+           JOIN ged_sites gs ON gs.id = gc.site_id
+           WHERE m.id = ? AND m.deleted_at IS NULL AND y.deleted_at IS NULL AND gc.deleted_at IS NULL AND gs.deleted_at IS NULL`
         )
         .get(monthId) as { id: string; classification_id: string; site_id: string; classification_type: string } | undefined;
       if (!monthRow) {
@@ -1964,7 +2493,7 @@ async function startServer() {
         .prepare(
           `SELECT sc.id FROM sub_companies sc
            JOIN companies c ON c.id = sc.company_id
-           WHERE c.month_id = ? AND lower(sc.name) = lower(?)`
+           WHERE c.month_id = ? AND lower(sc.name) = lower(?) AND sc.deleted_at IS NULL AND c.deleted_at IS NULL`
         )
         .get(monthId, name);
       if (dupInMonth) {
@@ -1972,7 +2501,7 @@ async function startServer() {
         return;
       }
       let container = db
-        .prepare('SELECT id FROM companies WHERE month_id = ? AND name = ? LIMIT 1')
+        .prepare('SELECT id FROM companies WHERE month_id = ? AND name = ? AND deleted_at IS NULL LIMIT 1')
         .get(monthId, INTERNAL_COMPANY_NAME) as { id: string } | undefined;
       if (!container) {
         const newCoId = createId('co');
@@ -1993,7 +2522,8 @@ async function startServer() {
            JOIN months m ON m.id = c.month_id
            JOIN years y ON y.id = m.year_id
            JOIN ged_classifications gc ON gc.id = y.classification_id
-           WHERE c.id = ?`
+           JOIN ged_sites gs ON gs.id = gc.site_id
+           WHERE c.id = ? AND c.deleted_at IS NULL AND m.deleted_at IS NULL AND y.deleted_at IS NULL AND gc.deleted_at IS NULL AND gs.deleted_at IS NULL`
         )
         .get(companyId) as { id: string; classification_id: string; site_id: string; classification_type: string } | undefined;
       if (!compInfo) {
@@ -2012,7 +2542,7 @@ async function startServer() {
       }
       isCentre = compInfo.classification_type === 'centre';
       const dup = db
-        .prepare('SELECT id FROM sub_companies WHERE company_id = ? AND lower(name) = lower(?)')
+        .prepare('SELECT id FROM sub_companies WHERE company_id = ? AND lower(name) = lower(?) AND deleted_at IS NULL')
         .get(companyId, name);
       if (dup) {
         res.status(409).json({
@@ -2046,7 +2576,7 @@ async function startServer() {
     res.status(201).json({ id, companyId, name });
   });
 
-  app.patch('/api/structure/sub-companies/:id', requireAuth, requirePermission('manageEntities'), (req: AuthedRequest, res) => {
+  app.patch('/api/structure/sub-companies/:id', requireAuth, requireSubPermission('manageEntities', 'entityRename'), (req: AuthedRequest, res) => {
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     if (name.length < 2) {
       res.status(400).json({ error: 'Le nom doit contenir au moins 2 caractères.' });
@@ -2064,7 +2594,8 @@ async function startServer() {
          JOIN months m ON m.id = c.month_id
          JOIN years y ON y.id = m.year_id
          JOIN ged_classifications gc ON gc.id = y.classification_id
-         WHERE sc.id = ?`
+         JOIN ged_sites gs ON gs.id = gc.site_id
+         WHERE sc.id = ? AND ${ACTIVE_HIERARCHY_WHERE}`
       )
       .get(req.params.id) as
       | { id: string; company_id: string; month_id: string; classification_id: string; site_id: string; classification_type: string }
@@ -2090,11 +2621,11 @@ async function startServer() {
           .prepare(
             `SELECT sc.id FROM sub_companies sc
              JOIN companies c ON c.id = sc.company_id
-             WHERE c.month_id = ? AND lower(sc.name) = lower(?) AND sc.id != ?`
+             WHERE c.month_id = ? AND lower(sc.name) = lower(?) AND sc.deleted_at IS NULL AND c.deleted_at IS NULL AND sc.id != ?`
           )
           .get(existing.month_id, name, req.params.id)
       : db
-          .prepare('SELECT id FROM sub_companies WHERE company_id = ? AND lower(name) = lower(?) AND id != ?')
+          .prepare('SELECT id FROM sub_companies WHERE company_id = ? AND lower(name) = lower(?) AND deleted_at IS NULL AND id != ?')
           .get(existing.company_id, name, req.params.id);
     if (dup) {
       res.status(409).json({
@@ -2120,7 +2651,7 @@ async function startServer() {
     res.json({ id: req.params.id, name });
   });
 
-  app.delete('/api/structure/sub-companies/:id', requireAuth, requirePermission('manageEntities'), (req: AuthedRequest, res) => {
+  app.delete('/api/structure/sub-companies/:id', requireAuth, requireSubPermission('manageEntities', 'entityDelete'), (req: AuthedRequest, res) => {
     const existing = db
       .prepare(
         `SELECT sc.id, sc.company_id, sc.name, gc.id as classification_id, gc.site_id, gc.classification_type
@@ -2129,7 +2660,8 @@ async function startServer() {
          JOIN months m ON m.id = c.month_id
          JOIN years y ON y.id = m.year_id
          JOIN ged_classifications gc ON gc.id = y.classification_id
-         WHERE sc.id = ?`
+         JOIN ged_sites gs ON gs.id = gc.site_id
+         WHERE sc.id = ? AND ${ACTIVE_HIERARCHY_WHERE}`
       )
       .get(req.params.id) as
       | { id: string; company_id: string; name: string; classification_id: string; site_id: string; classification_type: string }
@@ -2150,31 +2682,35 @@ async function startServer() {
       return;
     }
     const isCentre = existing.classification_type === 'centre';
-    deleteDocumentsForSubtree('sub_company', req.params.id);
-    db.prepare('DELETE FROM sub_companies WHERE id = ?').run(req.params.id);
-    syncUploadDirectoryTree();
+    const now = new Date().toISOString();
+    db.prepare('UPDATE sub_companies SET deleted_at = ?, deleted_by_name = ? WHERE id = ?').run(
+      now,
+      req.user!.fullName,
+      req.params.id
+    );
     recordAuditLog({
       userId: req.user!.id,
       username: req.user!.username,
       userFullName: req.user!.fullName,
-      action: 'structure.sub_company_delete',
-      actionLabel: isCentre ? 'Suppression de centre' : 'Suppression de groupe',
+      action: 'structure.sub_company_trash',
+      actionLabel: isCentre ? 'Mise à la corbeille de centre' : 'Mise à la corbeille de groupe',
       category: 'structure',
       targetType: 'sub_company',
       targetId: req.params.id,
       targetLabel: existing.name,
     });
-    res.json({ ok: true });
+    res.json({ ok: true, retentionDays: TRASH_RETENTION_DAYS });
   });
 
   // Search & list documents with combinable filters + server-side pagination & sorting
-  app.get('/api/documents', requireAuth, requirePermission('read'), (req: AuthedRequest, res) => {
+  app.get('/api/documents', requireAuth, requireSubPermission('read', 'readBrowse'), (req: AuthedRequest, res) => {
     const user = req.user!;
-    const conditions: string[] = ['d.deleted_at IS NULL'];
+    const conditions: string[] = ['d.deleted_at IS NULL', ACTIVE_HIERARCHY_WHERE];
     const params: any[] = [];
 
     const {
       q,
+      siteId,
       classificationId,
       yearId,
       monthId,
@@ -2188,6 +2724,10 @@ async function startServer() {
       sortDir,
     } = req.query;
 
+    if (typeof siteId === 'string' && siteId) {
+      conditions.push('gc.site_id = ?');
+      params.push(siteId);
+    }
     if (typeof classificationId === 'string' && classificationId) {
       conditions.push('gc.id = ?');
       params.push(classificationId);
@@ -2268,6 +2808,7 @@ async function startServer() {
          JOIN months m ON m.id = c.month_id
          JOIN years y ON y.id = m.year_id
          JOIN ged_classifications gc ON gc.id = y.classification_id
+         JOIN ged_sites gs ON gs.id = gc.site_id
          JOIN document_types dt ON dt.id = d.document_type_id
          ${whereClause}`
       )
@@ -2317,6 +2858,18 @@ async function startServer() {
         }
       };
 
+      const uploadSource = req.body?.uploadSource === 'scan' ? 'scanDocuments' : 'uploadFiles';
+      if (!hasSubPermission(req.user!, 'uploadScan', uploadSource)) {
+        cleanupFiles();
+        res.status(403).json({
+          error:
+            uploadSource === 'scanDocuments'
+              ? 'Vous ne disposez pas du droit de numérisation.'
+              : 'Vous ne disposez pas du droit de téléversement de fichiers.',
+        });
+        return;
+      }
+
       const subCompanyId = typeof req.body?.subCompanyId === 'string' ? req.body.subCompanyId.trim() : '';
       const documentTypeId = typeof req.body?.documentTypeId === 'string' ? req.body.documentTypeId.trim() : '';
 
@@ -2347,7 +2900,7 @@ async function startServer() {
         return;
       }
 
-      const docType = db.prepare('SELECT id FROM document_types WHERE id = ?').get(documentTypeId);
+      const docType = db.prepare('SELECT id FROM document_types WHERE id = ? AND deleted_at IS NULL').get(documentTypeId);
       if (!docType) {
         cleanupFiles();
         res.status(400).json({ error: 'Le type de document est obligatoire.' });
@@ -2488,8 +3041,10 @@ async function startServer() {
   });
 
   // Update document metadata
-  app.patch('/api/documents/:id', requireAuth, requirePermission('uploadScan'), (req: AuthedRequest, res) => {
-    const existing = db.prepare(`${DOC_SELECT_JOIN} WHERE d.id = ?`).get(req.params.id) as any;
+  app.patch('/api/documents/:id', requireAuth, requireSubPermission('uploadScan', 'editMetadata'), (req: AuthedRequest, res) => {
+    const existing = db
+      .prepare(`${DOC_SELECT_JOIN} WHERE d.id = ? AND d.deleted_at IS NULL AND ${ACTIVE_HIERARCHY_WHERE}`)
+      .get(req.params.id) as any;
     if (!existing) {
       res.status(404).json({ error: 'Document introuvable.' });
       return;
@@ -2520,7 +3075,7 @@ async function startServer() {
       ? req.body.metadata
       : parseDocumentMetadata(existing.metadata_json);
 
-    const typeExists = db.prepare('SELECT id FROM document_types WHERE id = ?').get(documentTypeId);
+    const typeExists = db.prepare('SELECT id FROM document_types WHERE id = ? AND deleted_at IS NULL').get(documentTypeId);
     if (!typeExists) {
       res.status(400).json({ error: 'Type de document invalide.' });
       return;
@@ -2560,7 +3115,7 @@ async function startServer() {
       res.status(403).json({ error: 'Vous n’avez pas l’autorisation de télécharger ce document.' });
       return;
     }
-    if (!isDownload && !user.isAdmin && !user.permissions.read && !user.permissions.print) {
+    if (!isDownload && !hasSubPermission(user, 'read', 'readPreview') && !user.permissions.print) {
       res.status(403).json({ error: 'Vous n’avez pas l’autorisation de consulter ce document.' });
       return;
     }
@@ -2630,6 +3185,17 @@ async function startServer() {
       return;
     }
 
+    const requiredMoveCopySub = action === 'copy' ? 'copyDocuments' : 'moveDocuments';
+    if (!hasSubPermission(user, 'moveCopy', requiredMoveCopySub)) {
+      res.status(403).json({
+        error:
+          action === 'copy'
+            ? 'Vous ne disposez pas du droit de copier des documents.'
+            : 'Vous ne disposez pas du droit de déplacer des documents.',
+      });
+      return;
+    }
+
     const targetHierarchy = getSubCompanyHierarchy(targetSubCompanyId);
     if (!targetHierarchy) {
       res.status(404).json({ error: 'Groupe de destination introuvable.' });
@@ -2649,7 +3215,7 @@ async function startServer() {
 
     const placeholders = documentIds.map(() => '?').join(',');
     const sourceRows = db
-      .prepare(`${DOC_SELECT_JOIN} WHERE d.id IN (${placeholders}) AND d.deleted_at IS NULL`)
+      .prepare(`${DOC_SELECT_JOIN} WHERE d.id IN (${placeholders}) AND d.deleted_at IS NULL AND ${ACTIVE_HIERARCHY_WHERE}`)
       .all(...documentIds) as any[];
 
     if (sourceRows.length === 0) {
@@ -2750,7 +3316,7 @@ async function startServer() {
   });
 
   // Soft delete documents -> Trash (Corbeille)
-  app.post('/api/documents/trash', requireAuth, requirePermission('trashManage'), (req: AuthedRequest, res) => {
+  app.post('/api/documents/trash', requireAuth, requireSubPermission('trashManage', 'trashPut'), (req: AuthedRequest, res) => {
     const user = req.user!;
     const documentIds = Array.isArray(req.body?.documentIds)
       ? req.body.documentIds.filter((id: unknown): id is string => typeof id === 'string')
@@ -2762,7 +3328,7 @@ async function startServer() {
 
     const placeholders = documentIds.map(() => '?').join(',');
     const rows = db
-      .prepare(`${DOC_SELECT_JOIN} WHERE d.id IN (${placeholders}) AND d.deleted_at IS NULL`)
+      .prepare(`${DOC_SELECT_JOIN} WHERE d.id IN (${placeholders}) AND d.deleted_at IS NULL AND ${ACTIVE_HIERARCHY_WHERE}`)
       .all(...documentIds) as any[];
 
     const now = new Date().toISOString();
@@ -2799,40 +3365,12 @@ async function startServer() {
     res.json({ ok: true, count, retentionDays: TRASH_RETENTION_DAYS });
   });
 
-  // List Trash (server-side paginated)
+  // List Unified Trash (documents, sites, classeurs, years, months, companies, groups/centres, users, document types)
   app.get('/api/trash', requireAuth, (req: AuthedRequest, res) => {
     purgeExpiredTrashDocuments();
     const user = req.user!;
-    const conditions: string[] = ['d.deleted_at IS NOT NULL'];
-    const params: any[] = [];
-
-    const scopeClause = buildDocumentScopeClause(user, params);
-    if (scopeClause === 'EMPTY') {
-      res.json({
-        documents: [],
-        pagination: { page: 1, pageSize: 25, total: 0, totalPages: 1 },
-        retentionDays: TRASH_RETENTION_DAYS,
-      });
-      return;
-    }
-    if (scopeClause) {
-      conditions.push(scopeClause);
-    }
-
-    const whereClause = `WHERE ${conditions.join(' AND ')}`;
-    const totalRow = db
-      .prepare(
-        `SELECT COUNT(*) AS total
-         FROM documents d
-         JOIN sub_companies sc ON sc.id = d.sub_company_id
-         JOIN companies c ON c.id = sc.company_id
-         JOIN months m ON m.id = c.month_id
-         JOIN years y ON y.id = m.year_id
-         JOIN ged_classifications gc ON gc.id = y.classification_id
-         ${whereClause}`
-      )
-      .get(...params) as { total: number };
-    const total = totalRow?.total ?? 0;
+    const allItems = listAccessibleTrashItems(user);
+    const total = allItems.length;
 
     const rawPage = typeof req.query.page === 'string' ? Number.parseInt(req.query.page, 10) : 1;
     const rawPageSize = typeof req.query.pageSize === 'string' ? Number.parseInt(req.query.pageSize, 10) : 25;
@@ -2841,106 +3379,815 @@ async function startServer() {
     const page = Math.min(totalPages, Math.max(1, Number.isNaN(rawPage) ? 1 : rawPage));
     const offset = (page - 1) * pageSize;
 
-    const rows = db
-      .prepare(`${DOC_SELECT_JOIN} ${whereClause} ORDER BY d.deleted_at DESC LIMIT ? OFFSET ?`)
-      .all(...params, pageSize, offset) as any[];
+    const items = allItems.slice(offset, offset + pageSize);
+    const documents = items
+      .filter((item): item is TrashItem & { document: DocumentRecord } => item.kind === 'document' && Boolean(item.document))
+      .map((item) => item.document);
 
     res.json({
-      documents: rows.map(mapDocumentRow),
+      items,
+      documents,
       pagination: { page, pageSize, total, totalPages },
       retentionDays: TRASH_RETENTION_DAYS,
     });
   });
 
+  const VALID_TRASH_KINDS = new Set<TrashItemKind>([
+    'document',
+    'site',
+    'classification',
+    'year',
+    'month',
+    'company',
+    'sub_company',
+    'user',
+    'document_type',
+  ]);
+
+  function parseRequestedTrashItems(body: any): Array<{ kind: TrashItemKind; id: string }> {
+    const out: Array<{ kind: TrashItemKind; id: string }> = [];
+    const seen = new Set<string>();
+    const addEntry = (kind: unknown, id: unknown) => {
+      if (typeof kind !== 'string' || typeof id !== 'string') return;
+      const trimmedId = id.trim();
+      if (!trimmedId || !VALID_TRASH_KINDS.has(kind as TrashItemKind)) return;
+      const key = `${kind}:${trimmedId}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push({ kind: kind as TrashItemKind, id: trimmedId });
+    };
+
+    if (Array.isArray(body?.items)) {
+      for (const entry of body.items) {
+        addEntry(entry?.kind, entry?.id);
+      }
+    }
+    if (Array.isArray(body?.documentIds)) {
+      for (const id of body.documentIds) {
+        addEntry('document', id);
+      }
+    }
+    return out;
+  }
+
+  class TrashActionError extends Error {
+    status: number;
+    constructor(status: number, message: string) {
+      super(message);
+      this.status = status;
+    }
+  }
+
   // Restore from Trash
-  app.post('/api/trash/restore', requireAuth, requirePermission('trashManage'), (req: AuthedRequest, res) => {
+  app.post('/api/trash/restore', requireAuth, requireSubPermission('trashManage', 'trashRestore'), (req: AuthedRequest, res) => {
     const user = req.user!;
-    const documentIds = Array.isArray(req.body?.documentIds)
-      ? req.body.documentIds.filter((id: unknown): id is string => typeof id === 'string')
-      : [];
-    if (documentIds.length === 0) {
-      res.status(400).json({ error: 'Aucun document sélectionné.' });
+    const requested = parseRequestedTrashItems(req.body);
+    if (requested.length === 0) {
+      res.status(400).json({ error: 'Aucun élément sélectionné.' });
       return;
     }
 
-    const placeholders = documentIds.map(() => '?').join(',');
-    const rows = db
-      .prepare(`${DOC_SELECT_JOIN} WHERE d.id IN (${placeholders}) AND d.deleted_at IS NOT NULL`)
-      .all(...documentIds) as any[];
+    const restorePriority: Record<TrashItemKind, number> = {
+      site: 1,
+      classification: 2,
+      year: 3,
+      month: 4,
+      company: 5,
+      sub_company: 6,
+      document_type: 7,
+      document: 8,
+      user: 9,
+    };
+    const ordered = [...requested].sort((a, b) => restorePriority[a.kind] - restorePriority[b.kind]);
 
-    const stmt = db.prepare('UPDATE documents SET deleted_at = NULL, deleted_by_name = NULL WHERE id = ?');
+    let structureChanged = false;
+    const auditEntries: Array<Parameters<typeof recordAuditLog>[0]> = [];
     let count = 0;
-    for (const row of rows) {
-      if (
-        !canAccessHierarchy(user, {
-          siteId: row.site_id,
-          classificationId: row.classification_id,
-          companyId: row.company_id,
-          subCompanyId: row.sub_company_id,
-        })
-      ) {
-        continue;
-      }
-      stmt.run(row.id);
-      recordAuditLog({
-        userId: user.id,
-        username: user.username,
-        userFullName: user.fullName,
-        action: 'document.restore',
-        actionLabel: 'Restauration',
-        category: 'document',
-        targetType: 'document',
-        targetId: row.id,
-        targetLabel: row.title,
+
+    try {
+      const runRestore = db.transaction(() => {
+        for (const item of ordered) {
+          if (item.kind === 'site') {
+            const row = db
+              .prepare('SELECT id, name FROM ged_sites WHERE id = ? AND deleted_at IS NOT NULL')
+              .get(item.id) as { id: string; name: string } | undefined;
+            if (!row) continue;
+            if (!canAccessSite(user, row.id)) {
+              throw new TrashActionError(403, `Accès refusé pour restaurer le site « ${row.name} ».`);
+            }
+            const dup = db
+              .prepare('SELECT id FROM ged_sites WHERE lower(name) = lower(?) AND deleted_at IS NULL AND id != ?')
+              .get(row.name, row.id);
+            if (dup) {
+              throw new TrashActionError(409, `Un site actif nommé « ${row.name} » existe déjà.`);
+            }
+            db.prepare('UPDATE ged_sites SET deleted_at = NULL, deleted_by_name = NULL WHERE id = ?').run(row.id);
+            structureChanged = true;
+            auditEntries.push({
+              userId: user.id,
+              username: user.username,
+              userFullName: user.fullName,
+              action: 'structure.site_restore',
+              actionLabel: 'Restauration de site',
+              category: 'structure',
+              targetType: 'site',
+              targetId: row.id,
+              targetLabel: row.name,
+            });
+            count++;
+          } else if (item.kind === 'classification') {
+            const row = db
+              .prepare(
+                `SELECT gc.id, gc.site_id, gc.name, gs.deleted_at as site_deleted_at
+                 FROM ged_classifications gc
+                 JOIN ged_sites gs ON gs.id = gc.site_id
+                 WHERE gc.id = ? AND gc.deleted_at IS NOT NULL`
+              )
+              .get(item.id) as { id: string; site_id: string; name: string; site_deleted_at: string | null } | undefined;
+            if (!row) continue;
+            if (row.site_deleted_at) {
+              throw new TrashActionError(
+                409,
+                `Impossible de restaurer le classeur « ${row.name} » tant que son site parent est dans la corbeille.`
+              );
+            }
+            if (!canAccessClassification(user, row.site_id, row.id)) {
+              throw new TrashActionError(403, `Accès refusé pour restaurer le classeur « ${row.name} ».`);
+            }
+            const dup = db
+              .prepare(
+                'SELECT id FROM ged_classifications WHERE site_id = ? AND lower(name) = lower(?) AND deleted_at IS NULL AND id != ?'
+              )
+              .get(row.site_id, row.name, row.id);
+            if (dup) {
+              throw new TrashActionError(409, `Un classeur actif nommé « ${row.name} » existe déjà sur ce site.`);
+            }
+            db.prepare('UPDATE ged_classifications SET deleted_at = NULL, deleted_by_name = NULL WHERE id = ?').run(row.id);
+            structureChanged = true;
+            auditEntries.push({
+              userId: user.id,
+              username: user.username,
+              userFullName: user.fullName,
+              action: 'structure.classification_restore',
+              actionLabel: 'Restauration de classeur',
+              category: 'structure',
+              targetType: 'classification',
+              targetId: row.id,
+              targetLabel: row.name,
+            });
+            count++;
+          } else if (item.kind === 'year') {
+            const row = db
+              .prepare(
+                `SELECT y.id, y.classification_id, y.label, gc.site_id,
+                        gc.deleted_at as cls_deleted_at, gs.deleted_at as site_deleted_at
+                 FROM years y
+                 JOIN ged_classifications gc ON gc.id = y.classification_id
+                 JOIN ged_sites gs ON gs.id = gc.site_id
+                 WHERE y.id = ? AND y.deleted_at IS NOT NULL`
+              )
+              .get(item.id) as any;
+            if (!row) continue;
+            if (row.cls_deleted_at || row.site_deleted_at) {
+              throw new TrashActionError(
+                409,
+                `Impossible de restaurer l’année « ${row.label} » tant que son classeur parent est dans la corbeille.`
+              );
+            }
+            if (!canAccessClassification(user, row.site_id, row.classification_id)) {
+              throw new TrashActionError(403, `Accès refusé pour restaurer l’année « ${row.label} ».`);
+            }
+            const dup = db
+              .prepare('SELECT id FROM years WHERE classification_id = ? AND label = ? AND deleted_at IS NULL AND id != ?')
+              .get(row.classification_id, row.label, row.id);
+            if (dup) {
+              throw new TrashActionError(409, `L’année active « ${row.label} » existe déjà dans ce classeur.`);
+            }
+            db.prepare('UPDATE years SET deleted_at = NULL, deleted_by_name = NULL WHERE id = ?').run(row.id);
+            structureChanged = true;
+            auditEntries.push({
+              userId: user.id,
+              username: user.username,
+              userFullName: user.fullName,
+              action: 'structure.year_restore',
+              actionLabel: 'Restauration d’année',
+              category: 'structure',
+              targetType: 'year',
+              targetId: row.id,
+              targetLabel: row.label,
+            });
+            count++;
+          } else if (item.kind === 'month') {
+            const row = db
+              .prepare(
+                `SELECT m.id, m.year_id, m.month_number, m.label, y.classification_id, gc.site_id,
+                        y.deleted_at as year_deleted_at, gc.deleted_at as cls_deleted_at, gs.deleted_at as site_deleted_at
+                 FROM months m
+                 JOIN years y ON y.id = m.year_id
+                 JOIN ged_classifications gc ON gc.id = y.classification_id
+                 JOIN ged_sites gs ON gs.id = gc.site_id
+                 WHERE m.id = ? AND m.deleted_at IS NOT NULL`
+              )
+              .get(item.id) as any;
+            if (!row) continue;
+            if (row.year_deleted_at || row.cls_deleted_at || row.site_deleted_at) {
+              throw new TrashActionError(
+                409,
+                `Impossible de restaurer le mois « ${row.label} » tant qu’un dossier parent est dans la corbeille.`
+              );
+            }
+            if (!canAccessClassification(user, row.site_id, row.classification_id)) {
+              throw new TrashActionError(403, `Accès refusé pour restaurer le mois « ${row.label} ».`);
+            }
+            const dup = db
+              .prepare(
+                'SELECT id FROM months WHERE year_id = ? AND month_number = ? AND deleted_at IS NULL AND id != ?'
+              )
+              .get(row.year_id, row.month_number, row.id);
+            if (dup) {
+              throw new TrashActionError(409, `Le mois « ${row.label} » existe déjà dans cette année.`);
+            }
+            db.prepare('UPDATE months SET deleted_at = NULL, deleted_by_name = NULL WHERE id = ?').run(row.id);
+            structureChanged = true;
+            auditEntries.push({
+              userId: user.id,
+              username: user.username,
+              userFullName: user.fullName,
+              action: 'structure.month_restore',
+              actionLabel: 'Restauration de mois',
+              category: 'structure',
+              targetType: 'month',
+              targetId: row.id,
+              targetLabel: row.label,
+            });
+            count++;
+          } else if (item.kind === 'company') {
+            const row = db
+              .prepare(
+                `SELECT c.id, c.month_id, c.name, y.classification_id, gc.site_id,
+                        m.deleted_at as month_deleted_at, y.deleted_at as year_deleted_at,
+                        gc.deleted_at as cls_deleted_at, gs.deleted_at as site_deleted_at
+                 FROM companies c
+                 JOIN months m ON m.id = c.month_id
+                 JOIN years y ON y.id = m.year_id
+                 JOIN ged_classifications gc ON gc.id = y.classification_id
+                 JOIN ged_sites gs ON gs.id = gc.site_id
+                 WHERE c.id = ? AND c.deleted_at IS NOT NULL`
+              )
+              .get(item.id) as any;
+            if (!row) continue;
+            if (row.month_deleted_at || row.year_deleted_at || row.cls_deleted_at || row.site_deleted_at) {
+              throw new TrashActionError(
+                409,
+                `Impossible de restaurer l’assurance « ${row.name} » tant qu’un dossier parent est dans la corbeille.`
+              );
+            }
+            if (
+              !canAccessHierarchy(user, {
+                siteId: row.site_id,
+                classificationId: row.classification_id,
+                companyId: row.id,
+              })
+            ) {
+              throw new TrashActionError(403, `Accès refusé pour restaurer l’assurance « ${row.name} ».`);
+            }
+            const dup = db
+              .prepare(
+                'SELECT id FROM companies WHERE month_id = ? AND lower(name) = lower(?) AND deleted_at IS NULL AND id != ?'
+              )
+              .get(row.month_id, row.name, row.id);
+            if (dup) {
+              throw new TrashActionError(409, `L’assurance « ${row.name} » existe déjà dans ce mois.`);
+            }
+            db.prepare('UPDATE companies SET deleted_at = NULL, deleted_by_name = NULL WHERE id = ?').run(row.id);
+            structureChanged = true;
+            auditEntries.push({
+              userId: user.id,
+              username: user.username,
+              userFullName: user.fullName,
+              action: 'structure.company_restore',
+              actionLabel: 'Restauration d’assurance',
+              category: 'structure',
+              targetType: 'company',
+              targetId: row.id,
+              targetLabel: row.name,
+            });
+            count++;
+          } else if (item.kind === 'sub_company') {
+            const row = db
+              .prepare(
+                `SELECT sc.id, sc.company_id, sc.name, c.month_id, y.classification_id, gc.site_id,
+                        gc.classification_type,
+                        c.deleted_at as company_deleted_at, m.deleted_at as month_deleted_at,
+                        y.deleted_at as year_deleted_at, gc.deleted_at as cls_deleted_at,
+                        gs.deleted_at as site_deleted_at
+                 FROM sub_companies sc
+                 JOIN companies c ON c.id = sc.company_id
+                 JOIN months m ON m.id = c.month_id
+                 JOIN years y ON y.id = m.year_id
+                 JOIN ged_classifications gc ON gc.id = y.classification_id
+                 JOIN ged_sites gs ON gs.id = gc.site_id
+                 WHERE sc.id = ? AND sc.deleted_at IS NOT NULL`
+              )
+              .get(item.id) as any;
+            if (!row) continue;
+            if (
+              row.company_deleted_at ||
+              row.month_deleted_at ||
+              row.year_deleted_at ||
+              row.cls_deleted_at ||
+              row.site_deleted_at
+            ) {
+              throw new TrashActionError(
+                409,
+                `Impossible de restaurer « ${row.name} » tant qu’un dossier parent est dans la corbeille.`
+              );
+            }
+            if (
+              !canAccessHierarchy(user, {
+                siteId: row.site_id,
+                classificationId: row.classification_id,
+                companyId: row.company_id,
+                subCompanyId: row.id,
+              })
+            ) {
+              throw new TrashActionError(403, `Accès refusé pour restaurer « ${row.name} ».`);
+            }
+            const isCentre = row.classification_type === 'centre';
+            const dup = isCentre
+              ? db
+                  .prepare(
+                    `SELECT sc.id FROM sub_companies sc
+                     JOIN companies c ON c.id = sc.company_id
+                     WHERE c.month_id = ? AND lower(sc.name) = lower(?) AND sc.deleted_at IS NULL AND c.deleted_at IS NULL AND sc.id != ?`
+                  )
+                  .get(row.month_id, row.name, row.id)
+              : db
+                  .prepare(
+                    'SELECT id FROM sub_companies WHERE company_id = ? AND lower(name) = lower(?) AND deleted_at IS NULL AND id != ?'
+                  )
+                  .get(row.company_id, row.name, row.id);
+            if (dup) {
+              throw new TrashActionError(
+                409,
+                isCentre
+                  ? `Le centre « ${row.name} » existe déjà dans ce mois.`
+                  : `Le groupe « ${row.name} » existe déjà dans cette assurance.`
+              );
+            }
+            db.prepare('UPDATE sub_companies SET deleted_at = NULL, deleted_by_name = NULL WHERE id = ?').run(row.id);
+            structureChanged = true;
+            auditEntries.push({
+              userId: user.id,
+              username: user.username,
+              userFullName: user.fullName,
+              action: 'structure.sub_company_restore',
+              actionLabel: isCentre ? 'Restauration de centre' : 'Restauration de groupe',
+              category: 'structure',
+              targetType: 'sub_company',
+              targetId: row.id,
+              targetLabel: row.name,
+            });
+            count++;
+          } else if (item.kind === 'document_type') {
+            if (!user.isAdmin) {
+              throw new TrashActionError(403, 'Seul un administrateur peut restaurer une catégorie de document.');
+            }
+            const row = db
+              .prepare('SELECT id, label FROM document_types WHERE id = ? AND deleted_at IS NOT NULL')
+              .get(item.id) as { id: string; label: string } | undefined;
+            if (!row) continue;
+            const dup = db
+              .prepare('SELECT id FROM document_types WHERE lower(label) = lower(?) AND deleted_at IS NULL AND id != ?')
+              .get(row.label, row.id);
+            if (dup) {
+              throw new TrashActionError(409, `Une catégorie active nommée « ${row.label} » existe déjà.`);
+            }
+            db.prepare('UPDATE document_types SET deleted_at = NULL, deleted_by_name = NULL WHERE id = ?').run(row.id);
+            auditEntries.push({
+              userId: user.id,
+              username: user.username,
+              userFullName: user.fullName,
+              action: 'admin.type_restore',
+              actionLabel: 'Restauration de catégorie',
+              category: 'admin',
+              targetType: 'document_type',
+              targetId: row.id,
+              targetLabel: row.label,
+            });
+            count++;
+          } else if (item.kind === 'document') {
+            const row = db
+              .prepare(
+                `SELECT d.id, d.title, d.sub_company_id, c.id as company_id, gc.id as classification_id, gc.site_id,
+                        sc.deleted_at as sc_deleted_at, c.deleted_at as c_deleted_at, m.deleted_at as m_deleted_at,
+                        y.deleted_at as y_deleted_at, gc.deleted_at as gc_deleted_at, gs.deleted_at as gs_deleted_at,
+                        dt.deleted_at as dt_deleted_at
+                 FROM documents d
+                 JOIN document_types dt ON dt.id = d.document_type_id
+                 JOIN sub_companies sc ON sc.id = d.sub_company_id
+                 JOIN companies c ON c.id = sc.company_id
+                 JOIN months m ON m.id = c.month_id
+                 JOIN years y ON y.id = m.year_id
+                 JOIN ged_classifications gc ON gc.id = y.classification_id
+                 JOIN ged_sites gs ON gs.id = gc.site_id
+                 WHERE d.id = ? AND d.deleted_at IS NOT NULL`
+              )
+              .get(item.id) as any;
+            if (!row) continue;
+            if (
+              row.sc_deleted_at ||
+              row.c_deleted_at ||
+              row.m_deleted_at ||
+              row.y_deleted_at ||
+              row.gc_deleted_at ||
+              row.gs_deleted_at
+            ) {
+              throw new TrashActionError(
+                409,
+                `Impossible de restaurer le document « ${row.title} » tant que son dossier parent est dans la corbeille.`
+              );
+            }
+            if (row.dt_deleted_at) {
+              throw new TrashActionError(
+                409,
+                `Impossible de restaurer le document « ${row.title} » tant que sa catégorie est dans la corbeille.`
+              );
+            }
+            if (
+              !canAccessHierarchy(user, {
+                siteId: row.site_id,
+                classificationId: row.classification_id,
+                companyId: row.company_id,
+                subCompanyId: row.sub_company_id,
+              })
+            ) {
+              throw new TrashActionError(403, `Accès refusé pour restaurer « ${row.title} ».`);
+            }
+            db.prepare('UPDATE documents SET deleted_at = NULL, deleted_by_name = NULL WHERE id = ?').run(row.id);
+            auditEntries.push({
+              userId: user.id,
+              username: user.username,
+              userFullName: user.fullName,
+              action: 'document.restore',
+              actionLabel: 'Restauration',
+              category: 'document',
+              targetType: 'document',
+              targetId: row.id,
+              targetLabel: row.title,
+            });
+            count++;
+          } else if (item.kind === 'user') {
+            if (!user.isAdmin) {
+              throw new TrashActionError(403, 'Seul un administrateur peut restaurer un compte utilisateur.');
+            }
+            const row = db
+              .prepare('SELECT id, username, full_name FROM users WHERE id = ? AND deleted_at IS NOT NULL')
+              .get(item.id) as { id: string; username: string; full_name: string } | undefined;
+            if (!row) continue;
+            const dup = db
+              .prepare('SELECT id FROM users WHERE lower(username) = lower(?) AND deleted_at IS NULL AND id != ?')
+              .get(row.username, row.id);
+            if (dup) {
+              throw new TrashActionError(
+                409,
+                `Un compte actif utilise déjà l’identifiant « @${row.username} ».`
+              );
+            }
+            db.prepare('UPDATE users SET deleted_at = NULL, deleted_by_name = NULL, is_active = 1 WHERE id = ?').run(
+              row.id
+            );
+            auditEntries.push({
+              userId: user.id,
+              username: user.username,
+              userFullName: user.fullName,
+              action: 'admin.user_restore',
+              actionLabel: 'Restauration d’utilisateur',
+              category: 'admin',
+              targetType: 'user',
+              targetId: row.id,
+              targetLabel: `${row.full_name} (@${row.username})`,
+            });
+            count++;
+          }
+        }
       });
-      count++;
+
+      runRestore();
+    } catch (err) {
+      if (err instanceof TrashActionError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      throw err;
+    }
+
+    if (structureChanged) {
+      syncUploadDirectoryTree();
+    }
+    for (const entry of auditEntries) {
+      recordAuditLog(entry);
     }
     res.json({ ok: true, count });
   });
 
   // Permanent delete from Trash
-  app.post('/api/trash/purge', requireAuth, requirePermission('trashManage'), (req: AuthedRequest, res) => {
+  app.post('/api/trash/purge', requireAuth, requireSubPermission('trashManage', 'trashPurge'), (req: AuthedRequest, res) => {
     const user = req.user!;
-    const documentIds = Array.isArray(req.body?.documentIds)
-      ? req.body.documentIds.filter((id: unknown): id is string => typeof id === 'string')
-      : [];
-    if (documentIds.length === 0) {
-      res.status(400).json({ error: 'Aucun document sélectionné.' });
+    const requested = parseRequestedTrashItems(req.body);
+    if (requested.length === 0) {
+      res.status(400).json({ error: 'Aucun élément sélectionné.' });
       return;
     }
 
-    const placeholders = documentIds.map(() => '?').join(',');
-    const rows = db
-      .prepare(`${DOC_SELECT_JOIN} WHERE d.id IN (${placeholders}) AND d.deleted_at IS NOT NULL`)
-      .all(...documentIds) as any[];
+    const purgePriority: Record<TrashItemKind, number> = {
+      document: 1,
+      sub_company: 2,
+      company: 3,
+      month: 4,
+      year: 5,
+      classification: 6,
+      site: 7,
+      document_type: 8,
+      user: 9,
+    };
+    const ordered = [...requested].sort((a, b) => purgePriority[a.kind] - purgePriority[b.kind]);
+    const purgingDocIds = new Set(ordered.filter((i) => i.kind === 'document').map((i) => i.id));
 
-    const delStmt = db.prepare('DELETE FROM documents WHERE id = ?');
-    let count = 0;
-    for (const row of rows) {
-      if (
-        !canAccessHierarchy(user, {
-          siteId: row.site_id,
-          classificationId: row.classification_id,
-          companyId: row.company_id,
-          subCompanyId: row.sub_company_id,
-        })
-      ) {
-        continue;
+    // Pre-validate access & foreign-key safety before mutating files or DB rows
+    for (const item of ordered) {
+      if (item.kind === 'user') {
+        if (!user.isAdmin) {
+          res.status(403).json({ error: 'Seul un administrateur peut supprimer définitivement un compte utilisateur.' });
+          return;
+        }
+      } else if (item.kind === 'document_type') {
+        if (!user.isAdmin) {
+          res.status(403).json({ error: 'Seul un administrateur peut supprimer définitivement une catégorie.' });
+          return;
+        }
+        const dtRow = db
+          .prepare('SELECT id, label FROM document_types WHERE id = ? AND deleted_at IS NOT NULL')
+          .get(item.id) as { id: string; label: string } | undefined;
+        if (dtRow) {
+          const refDocs = db
+            .prepare('SELECT id FROM documents WHERE document_type_id = ?')
+            .all(dtRow.id) as Array<{ id: string }>;
+          const remainingRefs = refDocs.filter((d) => !purgingDocIds.has(d.id)).length;
+          if (remainingRefs > 0) {
+            res.status(409).json({
+              error: `Impossible de supprimer définitivement la catégorie « ${dtRow.label} » : ${remainingRefs} document(s) en corbeille y sont encore rattachés.`,
+            });
+            return;
+          }
+        }
       }
-      deleteUploadFileSafely(row.stored_filename);
-      delStmt.run(row.id);
-      recordAuditLog({
-        userId: user.id,
-        username: user.username,
-        userFullName: user.fullName,
-        action: 'document.purge',
-        actionLabel: 'Suppression définitive',
-        category: 'document',
-        targetType: 'document',
-        targetId: row.id,
-        targetLabel: row.title,
-      });
-      count++;
+    }
+
+    let structureChanged = false;
+    let count = 0;
+
+    for (const item of ordered) {
+      if (item.kind === 'document') {
+        const row = db
+          .prepare(`${DOC_SELECT_JOIN} WHERE d.id = ? AND d.deleted_at IS NOT NULL`)
+          .get(item.id) as any;
+        if (!row) continue;
+        if (
+          !canAccessHierarchy(user, {
+            siteId: row.site_id,
+            classificationId: row.classification_id,
+            companyId: row.company_id,
+            subCompanyId: row.sub_company_id,
+          })
+        ) {
+          continue;
+        }
+        deleteUploadFileSafely(row.stored_filename);
+        db.prepare('DELETE FROM documents WHERE id = ?').run(row.id);
+        recordAuditLog({
+          userId: user.id,
+          username: user.username,
+          userFullName: user.fullName,
+          action: 'document.purge',
+          actionLabel: 'Suppression définitive',
+          category: 'document',
+          targetType: 'document',
+          targetId: row.id,
+          targetLabel: row.title,
+        });
+        count++;
+      } else if (item.kind === 'sub_company') {
+        const row = db
+          .prepare(
+            `SELECT sc.id, sc.company_id, sc.name, gc.id as classification_id, gc.site_id, gc.classification_type
+             FROM sub_companies sc
+             JOIN companies c ON c.id = sc.company_id
+             JOIN months m ON m.id = c.month_id
+             JOIN years y ON y.id = m.year_id
+             JOIN ged_classifications gc ON gc.id = y.classification_id
+             WHERE sc.id = ? AND sc.deleted_at IS NOT NULL`
+          )
+          .get(item.id) as any;
+        if (!row) continue;
+        if (
+          !canAccessHierarchy(user, {
+            siteId: row.site_id,
+            classificationId: row.classification_id,
+            companyId: row.company_id,
+            subCompanyId: row.id,
+          })
+        ) {
+          continue;
+        }
+        deleteDocumentsForSubtree('sub_company', row.id);
+        db.prepare('DELETE FROM sub_companies WHERE id = ?').run(row.id);
+        structureChanged = true;
+        recordAuditLog({
+          userId: user.id,
+          username: user.username,
+          userFullName: user.fullName,
+          action: 'structure.sub_company_purge',
+          actionLabel: row.classification_type === 'centre' ? 'Suppression définitive de centre' : 'Suppression définitive de groupe',
+          category: 'structure',
+          targetType: 'sub_company',
+          targetId: row.id,
+          targetLabel: row.name,
+        });
+        count++;
+      } else if (item.kind === 'company') {
+        const row = db
+          .prepare(
+            `SELECT c.id, c.name, gc.id as classification_id, gc.site_id
+             FROM companies c
+             JOIN months m ON m.id = c.month_id
+             JOIN years y ON y.id = m.year_id
+             JOIN ged_classifications gc ON gc.id = y.classification_id
+             WHERE c.id = ? AND c.deleted_at IS NOT NULL`
+          )
+          .get(item.id) as any;
+        if (!row) continue;
+        if (
+          !canAccessHierarchy(user, {
+            siteId: row.site_id,
+            classificationId: row.classification_id,
+            companyId: row.id,
+          })
+        ) {
+          continue;
+        }
+        deleteDocumentsForSubtree('company', row.id);
+        db.prepare('DELETE FROM companies WHERE id = ?').run(row.id);
+        structureChanged = true;
+        recordAuditLog({
+          userId: user.id,
+          username: user.username,
+          userFullName: user.fullName,
+          action: 'structure.company_purge',
+          actionLabel: 'Suppression définitive d’assurance',
+          category: 'structure',
+          targetType: 'company',
+          targetId: row.id,
+          targetLabel: row.name,
+        });
+        count++;
+      } else if (item.kind === 'month') {
+        const row = db
+          .prepare(
+            `SELECT m.id, m.label, y.classification_id, gc.site_id
+             FROM months m
+             JOIN years y ON y.id = m.year_id
+             JOIN ged_classifications gc ON gc.id = y.classification_id
+             WHERE m.id = ? AND m.deleted_at IS NOT NULL`
+          )
+          .get(item.id) as any;
+        if (!row) continue;
+        if (!canAccessClassification(user, row.site_id, row.classification_id)) continue;
+        deleteDocumentsForSubtree('month', row.id);
+        db.prepare('DELETE FROM months WHERE id = ?').run(row.id);
+        structureChanged = true;
+        recordAuditLog({
+          userId: user.id,
+          username: user.username,
+          userFullName: user.fullName,
+          action: 'structure.month_purge',
+          actionLabel: 'Suppression définitive de mois',
+          category: 'structure',
+          targetType: 'month',
+          targetId: row.id,
+          targetLabel: row.label,
+        });
+        count++;
+      } else if (item.kind === 'year') {
+        const row = db
+          .prepare(
+            `SELECT y.id, y.label, y.classification_id, gc.site_id
+             FROM years y
+             JOIN ged_classifications gc ON gc.id = y.classification_id
+             WHERE y.id = ? AND y.deleted_at IS NOT NULL`
+          )
+          .get(item.id) as any;
+        if (!row) continue;
+        if (!canAccessClassification(user, row.site_id, row.classification_id)) continue;
+        deleteDocumentsForSubtree('year', row.id);
+        db.prepare('DELETE FROM years WHERE id = ?').run(row.id);
+        structureChanged = true;
+        recordAuditLog({
+          userId: user.id,
+          username: user.username,
+          userFullName: user.fullName,
+          action: 'structure.year_purge',
+          actionLabel: 'Suppression définitive d’année',
+          category: 'structure',
+          targetType: 'year',
+          targetId: row.id,
+          targetLabel: row.label,
+        });
+        count++;
+      } else if (item.kind === 'classification') {
+        const row = db
+          .prepare('SELECT id, name, site_id FROM ged_classifications WHERE id = ? AND deleted_at IS NOT NULL')
+          .get(item.id) as { id: string; name: string; site_id: string } | undefined;
+        if (!row) continue;
+        if (!canAccessClassification(user, row.site_id, row.id)) continue;
+        deleteDocumentsForSubtree('classification', row.id);
+        db.prepare('DELETE FROM ged_classifications WHERE id = ?').run(row.id);
+        structureChanged = true;
+        recordAuditLog({
+          userId: user.id,
+          username: user.username,
+          userFullName: user.fullName,
+          action: 'structure.classification_purge',
+          actionLabel: 'Suppression définitive de classeur',
+          category: 'structure',
+          targetType: 'classification',
+          targetId: row.id,
+          targetLabel: row.name,
+        });
+        count++;
+      } else if (item.kind === 'site') {
+        const row = db
+          .prepare('SELECT id, name FROM ged_sites WHERE id = ? AND deleted_at IS NOT NULL')
+          .get(item.id) as { id: string; name: string } | undefined;
+        if (!row) continue;
+        if (!canAccessSite(user, row.id)) continue;
+        deleteDocumentsForSubtree('site', row.id);
+        db.prepare('DELETE FROM ged_sites WHERE id = ?').run(row.id);
+        structureChanged = true;
+        recordAuditLog({
+          userId: user.id,
+          username: user.username,
+          userFullName: user.fullName,
+          action: 'structure.site_purge',
+          actionLabel: 'Suppression définitive de site',
+          category: 'structure',
+          targetType: 'site',
+          targetId: row.id,
+          targetLabel: row.name,
+        });
+        count++;
+      } else if (item.kind === 'document_type') {
+        const row = db
+          .prepare('SELECT id, label FROM document_types WHERE id = ? AND deleted_at IS NOT NULL')
+          .get(item.id) as { id: string; label: string } | undefined;
+        if (!row) continue;
+        db.prepare('DELETE FROM document_types WHERE id = ?').run(row.id);
+        recordAuditLog({
+          userId: user.id,
+          username: user.username,
+          userFullName: user.fullName,
+          action: 'admin.type_purge',
+          actionLabel: 'Suppression définitive de catégorie',
+          category: 'admin',
+          targetType: 'document_type',
+          targetId: row.id,
+          targetLabel: row.label,
+        });
+        count++;
+      } else if (item.kind === 'user') {
+        const row = db
+          .prepare('SELECT id, username, full_name FROM users WHERE id = ? AND deleted_at IS NOT NULL')
+          .get(item.id) as { id: string; username: string; full_name: string } | undefined;
+        if (!row) continue;
+        db.prepare('DELETE FROM sessions WHERE user_id = ?').run(row.id);
+        db.prepare('DELETE FROM users WHERE id = ?').run(row.id);
+        recordAuditLog({
+          userId: user.id,
+          username: user.username,
+          userFullName: user.fullName,
+          action: 'admin.user_purge',
+          actionLabel: 'Suppression définitive d’utilisateur',
+          category: 'admin',
+          targetType: 'user',
+          targetId: row.id,
+          targetLabel: `${row.full_name} (@${row.username})`,
+        });
+        count++;
+      }
+    }
+
+    if (structureChanged) {
+      syncUploadDirectoryTree();
     }
 
     res.json({ ok: true, count });
@@ -2981,8 +4228,10 @@ async function startServer() {
     });
   });
 
-  app.post('/api/documents/:id/shares', requireAuth, requirePermission('share'), (req: AuthedRequest, res) => {
-    const row = db.prepare(`${DOC_SELECT_JOIN} WHERE d.id = ? AND d.deleted_at IS NULL`).get(req.params.id) as any;
+  app.post('/api/documents/:id/shares', requireAuth, requireSubPermission('share', 'shareCreate'), (req: AuthedRequest, res) => {
+    const row = db
+      .prepare(`${DOC_SELECT_JOIN} WHERE d.id = ? AND d.deleted_at IS NULL AND ${ACTIVE_HIERARCHY_WHERE}`)
+      .get(req.params.id) as any;
     if (
       !row ||
       !canAccessHierarchy(req.user!, {
@@ -3037,7 +4286,7 @@ async function startServer() {
     });
   });
 
-  app.delete('/api/shares/:shareId', requireAuth, requirePermission('share'), (req: AuthedRequest, res) => {
+  app.delete('/api/shares/:shareId', requireAuth, requireSubPermission('share', 'shareRevoke'), (req: AuthedRequest, res) => {
     const shareRow = db
       .prepare(
         `SELECT sl.id, d.id as doc_id, d.title as doc_title, c.id as company_id, sc.id as sub_company_id,
@@ -3100,7 +4349,7 @@ async function startServer() {
     }
 
     const docRow = db
-      .prepare(`${DOC_SELECT_JOIN} WHERE d.id = ? AND d.deleted_at IS NULL`)
+      .prepare(`${DOC_SELECT_JOIN} WHERE d.id = ? AND d.deleted_at IS NULL AND ${ACTIVE_HIERARCHY_WHERE}`)
       .get(share.document_id) as any;
     if (!docRow) {
       res.status(404).json({ error: 'Le document partagé n’est plus disponible.' });
@@ -3124,7 +4373,17 @@ async function startServer() {
       return;
     }
     const docRow = db
-      .prepare('SELECT * FROM documents WHERE id = ? AND deleted_at IS NULL')
+      .prepare(
+        `SELECT d.*
+         FROM documents d
+         JOIN sub_companies sc ON sc.id = d.sub_company_id
+         JOIN companies c ON c.id = sc.company_id
+         JOIN months m ON m.id = c.month_id
+         JOIN years y ON y.id = m.year_id
+         JOIN ged_classifications gc ON gc.id = y.classification_id
+         JOIN ged_sites gs ON gs.id = gc.site_id
+         WHERE d.id = ? AND d.deleted_at IS NULL AND ${ACTIVE_HIERARCHY_WHERE}`
+      )
       .get(share.document_id) as any;
     if (!docRow) {
       res.status(404).json({ error: 'Document introuvable.' });
@@ -3149,7 +4408,7 @@ async function startServer() {
 
   // ADMIN: Users & RBAC management
   app.get('/api/admin/users', requireAuth, requireAdmin, (_req, res) => {
-    const rows = db.prepare('SELECT * FROM users ORDER BY is_admin DESC, created_at ASC').all() as any[];
+    const rows = db.prepare('SELECT * FROM users WHERE deleted_at IS NULL ORDER BY is_admin DESC, created_at ASC').all() as any[];
     res.json({ users: rows.map(parseUserRow) });
   });
 
@@ -3190,7 +4449,7 @@ async function startServer() {
       return;
     }
 
-    const dup = db.prepare('SELECT id FROM users WHERE lower(username) = lower(?)').get(username);
+    const dup = db.prepare('SELECT id FROM users WHERE lower(username) = lower(?) AND deleted_at IS NULL').get(username);
     if (dup) {
       res.status(409).json({ error: `L’identifiant « ${username} » est déjà utilisé.` });
       return;
@@ -3243,7 +4502,7 @@ async function startServer() {
   });
 
   app.patch('/api/admin/users/:id', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
-    const existing = db.prepare('SELECT * FROM users WHERE id = ?').get(req.params.id) as any;
+    const existing = db.prepare('SELECT * FROM users WHERE id = ? AND deleted_at IS NULL').get(req.params.id) as any;
     if (!existing) {
       res.status(404).json({ error: 'Utilisateur introuvable.' });
       return;
@@ -3256,7 +4515,7 @@ async function startServer() {
     if (Boolean(existing.is_admin) && (!isAdmin || !isActive)) {
       const otherAdmins = (
         db
-          .prepare('SELECT COUNT(*) as c FROM users WHERE is_admin = 1 AND is_active = 1 AND id != ?')
+          .prepare('SELECT COUNT(*) as c FROM users WHERE is_admin = 1 AND is_active = 1 AND deleted_at IS NULL AND id != ?')
           .get(req.params.id) as any
       ).c;
       if (otherAdmins === 0) {
@@ -3275,7 +4534,7 @@ async function startServer() {
     }
     if (nextUsername.toLowerCase() !== String(existing.username).toLowerCase()) {
       const dup = db
-        .prepare('SELECT id FROM users WHERE lower(username) = lower(?) AND id != ?')
+        .prepare('SELECT id FROM users WHERE lower(username) = lower(?) AND deleted_at IS NULL AND id != ?')
         .get(nextUsername, req.params.id);
       if (dup) {
         res.status(409).json({ error: `L’identifiant « ${nextUsername} » est déjà utilisé.` });
@@ -3361,33 +4620,41 @@ async function startServer() {
       res.status(400).json({ error: 'Vous ne pouvez pas supprimer votre propre compte connecté.' });
       return;
     }
-    const target = db.prepare('SELECT * FROM users WHERE id = ?').get(req.params.id) as any;
+    const target = db.prepare('SELECT * FROM users WHERE id = ? AND deleted_at IS NULL').get(req.params.id) as any;
     if (!target) {
       res.status(404).json({ error: 'Utilisateur introuvable.' });
       return;
     }
     if (target.is_admin) {
       const otherAdmins = (
-        db.prepare('SELECT COUNT(*) as c FROM users WHERE is_admin = 1 AND id != ?').get(req.params.id) as any
+        db
+          .prepare('SELECT COUNT(*) as c FROM users WHERE is_admin = 1 AND is_active = 1 AND deleted_at IS NULL AND id != ?')
+          .get(req.params.id) as any
       ).c;
       if (otherAdmins === 0) {
         res.status(400).json({ error: 'Impossible de supprimer le dernier administrateur.' });
         return;
       }
     }
-    db.prepare('DELETE FROM users WHERE id = ?').run(req.params.id);
+    const now = new Date().toISOString();
+    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(req.params.id);
+    db.prepare('UPDATE users SET deleted_at = ?, deleted_by_name = ?, is_active = 0 WHERE id = ?').run(
+      now,
+      req.user!.fullName,
+      req.params.id
+    );
     recordAuditLog({
       userId: req.user!.id,
       username: req.user!.username,
       userFullName: req.user!.fullName,
-      action: 'admin.user_delete',
-      actionLabel: 'Suppression d’utilisateur',
+      action: 'admin.user_trash',
+      actionLabel: 'Mise à la corbeille d’utilisateur',
       category: 'admin',
       targetType: 'user',
       targetId: req.params.id,
       targetLabel: `${target.full_name} (@${target.username})`,
     });
-    res.json({ ok: true });
+    res.json({ ok: true, retentionDays: TRASH_RETENTION_DAYS });
   });
 
   // ADMIN: Full data reset with server-issued 10-character alphanumeric confirmation code
@@ -3563,12 +4830,15 @@ async function startServer() {
       res.status(400).json({ error: 'Le nom du type de document doit contenir au moins 2 caractères.' });
       return;
     }
-    const dup = db.prepare('SELECT id FROM document_types WHERE lower(label) = lower(?)').get(label);
+    const dup = db
+      .prepare('SELECT id FROM document_types WHERE lower(label) = lower(?) AND deleted_at IS NULL')
+      .get(label);
     if (dup) {
       res.status(409).json({ error: `Le type « ${label} » existe déjà.` });
       return;
     }
-    const maxOrder = (db.prepare('SELECT COALESCE(MAX(sort_order), 0) as m FROM document_types').get() as any).m;
+    const maxOrder =
+      (db.prepare('SELECT COALESCE(MAX(sort_order), 0) as m FROM document_types WHERE deleted_at IS NULL').get() as any).m;
     const id = createId('type');
     db.prepare('INSERT INTO document_types (id, label, color, is_system, sort_order) VALUES (?, ?, ?, 0, ?)').run(
       id,
@@ -3591,6 +4861,13 @@ async function startServer() {
   });
 
   app.patch('/api/admin/document-types/:id', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+    const existing = db
+      .prepare('SELECT id FROM document_types WHERE id = ? AND deleted_at IS NULL')
+      .get(req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Type de document introuvable.' });
+      return;
+    }
     const label = typeof req.body?.label === 'string' ? req.body.label.trim() : '';
     const color = isValidHexColor(req.body?.color) ? req.body.color : null;
     if (label.length < 2) {
@@ -3598,7 +4875,7 @@ async function startServer() {
       return;
     }
     const dup = db
-      .prepare('SELECT id FROM document_types WHERE lower(label) = lower(?) AND id != ?')
+      .prepare('SELECT id FROM document_types WHERE lower(label) = lower(?) AND deleted_at IS NULL AND id != ?')
       .get(label, req.params.id);
     if (dup) {
       res.status(409).json({ error: `Le type « ${label} » existe déjà.` });
@@ -3624,36 +4901,57 @@ async function startServer() {
   });
 
   app.delete('/api/admin/document-types/:id', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
-    const existing = db.prepare('SELECT label FROM document_types WHERE id = ?').get(req.params.id) as
-      | { label: string }
-      | undefined;
+    const existing = db
+      .prepare('SELECT label FROM document_types WHERE id = ? AND deleted_at IS NULL')
+      .get(req.params.id) as { label: string } | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Type de document introuvable.' });
+      return;
+    }
     const usage = (
-      db.prepare('SELECT COUNT(*) as c FROM documents WHERE document_type_id = ?').get(req.params.id) as any
+      db
+        .prepare(
+          `SELECT COUNT(*) as c
+           FROM documents d
+           JOIN sub_companies sc ON sc.id = d.sub_company_id
+           JOIN companies c ON c.id = sc.company_id
+           JOIN months m ON m.id = c.month_id
+           JOIN years y ON y.id = m.year_id
+           JOIN ged_classifications gc ON gc.id = y.classification_id
+           JOIN ged_sites gs ON gs.id = gc.site_id
+           WHERE d.document_type_id = ? AND d.deleted_at IS NULL AND ${ACTIVE_HIERARCHY_WHERE}`
+        )
+        .get(req.params.id) as any
     ).c;
     if (usage > 0) {
       res.status(409).json({
-        error: `Ce type est utilisé par ${usage} document(s). Renommez-le ou réaffectez les documents avant suppression.`,
+        error: `Ce type est utilisé par ${usage} document(s) actif(s). Renommez-le ou réaffectez les documents avant suppression.`,
       });
       return;
     }
-    const total = (db.prepare('SELECT COUNT(*) as c FROM document_types').get() as any).c;
+    const total = (db.prepare('SELECT COUNT(*) as c FROM document_types WHERE deleted_at IS NULL').get() as any).c;
     if (total <= 1) {
       res.status(400).json({ error: 'Au moins un type de document doit être conservé.' });
       return;
     }
-    db.prepare('DELETE FROM document_types WHERE id = ?').run(req.params.id);
+    const now = new Date().toISOString();
+    db.prepare('UPDATE document_types SET deleted_at = ?, deleted_by_name = ? WHERE id = ?').run(
+      now,
+      req.user!.fullName,
+      req.params.id
+    );
     recordAuditLog({
       userId: req.user!.id,
       username: req.user!.username,
       userFullName: req.user!.fullName,
-      action: 'admin.type_delete',
-      actionLabel: 'Suppression type de document',
+      action: 'admin.type_trash',
+      actionLabel: 'Mise à la corbeille type de document',
       category: 'admin',
       targetType: 'document_type',
       targetId: req.params.id,
-      targetLabel: existing?.label || req.params.id,
+      targetLabel: existing.label,
     });
-    res.json({ documentTypes: getDocumentTypes() });
+    res.json({ documentTypes: getDocumentTypes(), retentionDays: TRASH_RETENTION_DAYS });
   });
 
   // ADMIN: User activity audit trail (Traçabilité) with server-side pagination & filters

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
   ArrowUpRight,
+  BarChart3,
   Database,
   FileImage,
   FileText,
@@ -8,8 +9,19 @@ import {
   FolderOpen,
   HardDrive,
   Layers,
+  MapPin,
   Trash2,
 } from 'lucide-react';
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Cell,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
 import type { BrandSettings, DashboardStats, DocumentRecord, PaginationMeta, YearNode } from '../types/ged.ts';
 import { api } from '../lib/api.ts';
 import { formatBreadcrumbPath, formatBytes, formatDateFr } from '../lib/format.ts';
@@ -21,6 +33,7 @@ interface DashboardViewProps {
   tree: YearNode[];
   refreshTick: number;
   brand: BrandSettings;
+  onOpenSite?: (siteId: string) => void;
   onOpenSubCompany: (subCompanyId: string) => void;
   onPreviewDocument: (doc: DocumentRecord) => void;
   onOpenTrash: () => void;
@@ -33,6 +46,7 @@ export function DashboardView({
   tree,
   refreshTick,
   brand,
+  onOpenSite,
   onOpenSubCompany,
   onPreviewDocument,
   onOpenTrash,
@@ -48,6 +62,19 @@ export function DashboardView({
     totalPages: 1,
   });
   const [loadingDocs, setLoadingDocs] = useState(false);
+  const [siteMetric, setSiteMetric] = useState<'count' | 'sizeBytes'>('count');
+  const [isDark, setIsDark] = useState<boolean>(() =>
+    typeof document !== 'undefined' && document.documentElement.classList.contains('dark')
+  );
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const syncTheme = () => setIsDark(document.documentElement.classList.contains('dark'));
+    syncTheme();
+    const observer = new MutationObserver(syncTheme);
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+    return () => observer.disconnect();
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -112,6 +139,11 @@ export function DashboardView({
   const maxTypeCount = Math.max(1, ...stats.byType.map((t) => t.count));
   const storageLimitBytes = 5 * 1024 * 1024 * 1024;
   const storageUsagePct = Math.min(100, Math.round((stats.totalSizeBytes / storageLimitBytes) * 100));
+  const siteStats = stats.bySite || [];
+  const primaryBrandColor = brand?.primaryColor || '#16428B';
+  const gridStroke = isDark ? '#27272a' : '#e4e4e7';
+  const tickColor = isDark ? '#a1a1aa' : '#52525b';
+  const cursorFill = isDark ? 'rgba(255, 255, 255, 0.04)' : 'rgba(24, 24, 27, 0.04)';
 
   return (
     <div className="space-y-6 pb-8">
@@ -314,6 +346,138 @@ export function DashboardView({
           )}
         </div>
       </div>
+
+      {/* Site Documentary Volume Summary (Recharts) */}
+      <section className="p-6 rounded-lg bg-white dark:bg-[#161920] border border-zinc-300 dark:border-zinc-700 space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-zinc-200 dark:border-zinc-800">
+          <div className="space-y-0.5">
+            <h2 className="font-display text-base font-bold text-zinc-950 dark:text-zinc-50 flex items-center gap-2">
+              <BarChart3 className="w-4 h-4 text-brand shrink-0" />
+              <span>Volume documentaire par site</span>
+            </h2>
+            <p className="text-xs font-medium text-zinc-600 dark:text-zinc-400">
+              <span className="font-mono-tabular">{siteStats.length}</span> site{siteStats.length > 1 ? 's' : ''} ·{' '}
+              <span className="font-mono-tabular">{stats.totalDocuments}</span> document{stats.totalDocuments > 1 ? 's' : ''} ·{' '}
+              <span className="font-mono-tabular">{formatBytes(stats.totalSizeBytes)}</span>
+            </p>
+          </div>
+
+          <div
+            role="group"
+            aria-label="Métrique du graphique par site"
+            className="inline-flex items-center gap-1 p-1 rounded-md bg-zinc-100 dark:bg-zinc-800/80 border border-zinc-200 dark:border-zinc-700 self-start sm:self-auto"
+          >
+            <button
+              type="button"
+              onClick={() => setSiteMetric('count')}
+              className={`px-3 py-1.5 rounded text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                siteMetric === 'count'
+                  ? 'bg-white dark:bg-[#161920] text-zinc-950 dark:text-zinc-50 shadow-xs'
+                  : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-950 dark:hover:text-zinc-100'
+              }`}
+            >
+              Documents
+            </button>
+            <button
+              type="button"
+              onClick={() => setSiteMetric('sizeBytes')}
+              className={`px-3 py-1.5 rounded text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                siteMetric === 'sizeBytes'
+                  ? 'bg-white dark:bg-[#161920] text-zinc-950 dark:text-zinc-50 shadow-xs'
+                  : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-950 dark:hover:text-zinc-100'
+              }`}
+            >
+              Stockage
+            </button>
+          </div>
+        </div>
+
+        {siteStats.length === 0 ? (
+          <div className="py-12 text-center space-y-3">
+            <MapPin className="w-6 h-6 mx-auto text-zinc-500 dark:text-zinc-400" />
+            <p className="text-sm font-medium text-zinc-600 dark:text-zinc-400">
+              Aucun site disponible dans votre périmètre.
+            </p>
+            <button
+              type="button"
+              onClick={onOpenExplorerRoot}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-md text-xs font-semibold text-white bg-brand cursor-pointer whitespace-nowrap"
+            >
+              <FolderOpen className="w-3.5 h-3.5" />
+              <span>Ouvrir l’explorateur</span>
+            </button>
+          </div>
+        ) : (
+          <div className="h-[260px] w-full">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart
+                data={siteStats}
+                margin={{ top: 8, right: 16, left: 4, bottom: 4 }}
+                onClick={(state: any) => {
+                  const clickedSiteId = state?.activePayload?.[0]?.payload?.siteId;
+                  if (clickedSiteId && onOpenSite) {
+                    onOpenSite(clickedSiteId);
+                  }
+                }}
+              >
+                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke={gridStroke} />
+                <XAxis
+                  dataKey="name"
+                  axisLine={{ stroke: gridStroke }}
+                  tickLine={false}
+                  tick={{ fill: tickColor, fontSize: 12, fontWeight: 600 }}
+                  interval={0}
+                  tickFormatter={(value: string) => (value.length > 22 ? `${value.slice(0, 20)}…` : value)}
+                />
+                <YAxis
+                  allowDecimals={false}
+                  axisLine={false}
+                  tickLine={false}
+                  width={siteMetric === 'sizeBytes' ? 76 : 46}
+                  tick={{ fill: tickColor, fontSize: 12, fontWeight: 500 }}
+                  tickFormatter={(value: number) =>
+                    siteMetric === 'sizeBytes' ? formatBytes(Number(value || 0)) : String(value)
+                  }
+                />
+                <Tooltip
+                  cursor={{ fill: cursorFill }}
+                  content={({ active, payload }) => {
+                    if (!active || !payload || payload.length === 0) return null;
+                    const item = payload[0].payload as {
+                      siteId: string;
+                      name: string;
+                      count: number;
+                      sizeBytes: number;
+                    };
+                    return (
+                      <div className="px-3.5 py-2.5 rounded-md bg-white dark:bg-[#161920] border border-zinc-300 dark:border-zinc-700 shadow-lg text-xs space-y-1">
+                        <p className="font-display font-bold text-zinc-950 dark:text-zinc-50">{item.name}</p>
+                        <p className="font-mono-tabular font-semibold text-zinc-700 dark:text-zinc-300">
+                          {item.count} document{item.count > 1 ? 's' : ''} · {formatBytes(item.sizeBytes)}
+                        </p>
+                      </div>
+                    );
+                  }}
+                />
+                <Bar
+                  dataKey={siteMetric}
+                  radius={[4, 4, 0, 0]}
+                  maxBarSize={56}
+                  className={onOpenSite ? 'cursor-pointer' : undefined}
+                >
+                  {siteStats.map((entry, idx) => (
+                    <Cell
+                      key={entry.siteId}
+                      fill={primaryBrandColor}
+                      fillOpacity={Math.max(0.65, 1 - idx * 0.08)}
+                    />
+                  ))}
+                </Bar>
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        )}
+      </section>
 
       {/* Recent documents stream */}
       <div className="rounded-lg bg-white dark:bg-[#161920] border border-zinc-300 dark:border-zinc-700 overflow-hidden">

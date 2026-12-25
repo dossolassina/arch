@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Download, Eye, FileImage, FileText, FolderOpen, RotateCcw, Search } from 'lucide-react';
+import { Download, Eye, FileImage, FileText, FolderOpen, MapPin, RotateCcw, Search } from 'lucide-react';
 import type {
   DocumentFormat,
   DocumentRecord,
   DocumentTypeItem,
+  GedSite,
   PaginationMeta,
   SearchFilters,
   UserProfile,
@@ -12,9 +13,11 @@ import type {
 import { api } from '../lib/api.ts';
 import { downloadDocument } from '../lib/documentActions.ts';
 import { formatBreadcrumbPath, formatDateFr } from '../lib/format.ts';
+import { hasSubPermission } from '../lib/permissions.ts';
 import { PaginationBar } from './PaginationBar.tsx';
 
 interface SearchViewProps {
+  sites: GedSite[];
   tree: YearNode[];
   documentTypes: DocumentTypeItem[];
   user: UserProfile;
@@ -26,6 +29,7 @@ interface SearchViewProps {
 }
 
 export function SearchView({
+  sites,
   tree,
   documentTypes,
   user,
@@ -36,6 +40,7 @@ export function SearchView({
   onToast,
 }: SearchViewProps) {
   const [filters, setFilters] = useState<Omit<SearchFilters, 'q' | 'page' | 'pageSize' | 'sortBy' | 'sortDir'>>({
+    siteId: '',
     classificationId: '',
     yearId: '',
     monthId: '',
@@ -62,8 +67,23 @@ export function SearchView({
     setPage(1);
   }, [filters, globalQuery]);
 
-  // Cascading dropdown lists derived from scoped tree
+  // Cascading dropdown lists derived from scoped sites & tree
+  const selectedSite = useMemo(
+    () => (filters.siteId ? sites.find((s) => s.id === filters.siteId) || null : null),
+    [sites, filters.siteId]
+  );
+
   const classificationOptions = useMemo(() => {
+    const sourceClassifications = selectedSite
+      ? selectedSite.classifications
+      : sites.flatMap((s) => s.classifications);
+    if (sourceClassifications.length > 0) {
+      return sourceClassifications.map((c) => ({
+        id: c.id,
+        name: c.name,
+        type: c.type === 'centre' ? ('centre' as const) : ('assurance' as const),
+      }));
+    }
     const map = new Map<string, { id: string; name: string; type: 'assurance' | 'centre' }>();
     for (const y of tree) {
       if (!map.has(y.classificationId)) {
@@ -75,14 +95,18 @@ export function SearchView({
       }
     }
     return Array.from(map.values());
-  }, [tree]);
+  }, [sites, selectedSite, tree]);
 
   const years = useMemo(() => {
     if (filters.classificationId) {
       return tree.filter((y) => y.classificationId === filters.classificationId);
     }
+    if (selectedSite) {
+      const clsIds = new Set(selectedSite.classifications.map((c) => c.id));
+      return tree.filter((y) => clsIds.has(y.classificationId));
+    }
     return tree;
-  }, [tree, filters.classificationId]);
+  }, [tree, selectedSite, filters.classificationId]);
 
   const months = useMemo(() => {
     if (filters.yearId) {
@@ -153,10 +177,23 @@ export function SearchView({
     };
   }, [filters, globalQuery, page, pageSize]);
 
+  const handleSelectSite = (nextSiteId: string) => {
+    setFilters((f) => ({
+      ...f,
+      siteId: nextSiteId,
+      classificationId: '',
+      yearId: '',
+      monthId: '',
+      companyId: '',
+      subCompanyId: '',
+    }));
+  };
+
   const resetAll = () => {
     onGlobalQueryChange('');
     setPage(1);
     setFilters({
+      siteId: '',
       classificationId: '',
       yearId: '',
       monthId: '',
@@ -170,6 +207,7 @@ export function SearchView({
   };
 
   const canDownload = user.isAdmin || user.permissions.download;
+  const canPreview = hasSubPermission(user, 'read', 'readPreview');
 
   return (
     <div className="space-y-6">
@@ -199,6 +237,50 @@ export function SearchView({
             className="w-full pl-10 pr-4 py-2.5 rounded-md border border-zinc-400 dark:border-zinc-600 bg-zinc-50 dark:bg-zinc-950 text-sm font-medium text-zinc-950 dark:text-zinc-50 placeholder:text-zinc-500"
           />
         </div>
+
+        {/* Quick filter by site / establishment */}
+        {sites.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-700 dark:text-zinc-300 mr-1 whitespace-nowrap">
+              <MapPin className="w-3.5 h-3.5 text-brand shrink-0" />
+              <span>Site :</span>
+            </span>
+            <div
+              role="group"
+              aria-label="Filtrer par site ou établissement"
+              className="flex flex-wrap items-center gap-1.5"
+            >
+              <button
+                type="button"
+                onClick={() => handleSelectSite('')}
+                className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer border ${
+                  !filters.siteId
+                    ? 'bg-brand text-white border-brand'
+                    : 'bg-zinc-100 dark:bg-zinc-800/80 text-zinc-800 dark:text-zinc-200 border-zinc-300 dark:border-zinc-700 hover:bg-zinc-200/70 dark:hover:bg-zinc-800'
+                }`}
+              >
+                Tous les sites
+              </button>
+              {sites.map((site) => {
+                const active = filters.siteId === site.id;
+                return (
+                  <button
+                    key={site.id}
+                    type="button"
+                    onClick={() => handleSelectSite(active ? '' : site.id)}
+                    className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer border ${
+                      active
+                        ? 'bg-brand text-white border-brand'
+                        : 'bg-zinc-100 dark:bg-zinc-800/80 text-zinc-800 dark:text-zinc-200 border-zinc-300 dark:border-zinc-700 hover:bg-zinc-200/70 dark:hover:bg-zinc-800'
+                    }`}
+                  >
+                    {site.name}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
           <div className="space-y-1">
@@ -429,14 +511,16 @@ export function SearchView({
                         onClick={(e) => e.stopPropagation()}
                       >
                         <div className="inline-flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => onPreviewDocument(doc)}
-                            title="Prévisualiser"
-                            className="p-1.5 rounded text-zinc-700 dark:text-zinc-200 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 cursor-pointer"
-                          >
-                            <Eye className="w-4 h-4" />
-                          </button>
+                          {canPreview && (
+                            <button
+                              type="button"
+                              onClick={() => onPreviewDocument(doc)}
+                              title="Prévisualiser"
+                              className="p-1.5 rounded text-zinc-700 dark:text-zinc-200 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 cursor-pointer"
+                            >
+                              <Eye className="w-4 h-4" />
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => onOpenSubCompany(doc.subCompanyId)}
