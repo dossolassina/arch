@@ -4,6 +4,7 @@ import {
   Database,
   FileImage,
   FileText,
+  Folder,
   FolderOpen,
   HardDrive,
   Layers,
@@ -289,13 +290,13 @@ export function DashboardView({
               Aucun groupe ou centre disponible.
             </div>
           ) : (
-            <div className="divide-y divide-zinc-200 dark:divide-zinc-800 flex-1 overflow-y-auto max-h-[340px]">
+            <div className="divide-y divide-zinc-200 dark:divide-zinc-800 flex-1 overflow-y-auto overflow-x-hidden no-scrollbar max-h-[340px]">
               {quickSubCompanies.slice(0, 6).map((sc) => (
                 <button
                   key={sc.id}
                   type="button"
                   onClick={() => onOpenSubCompany(sc.id)}
-                  className="w-full py-3 flex items-center justify-between gap-3 text-left hover:bg-zinc-50 dark:hover:bg-zinc-800/50 px-2 -mx-2 rounded-md transition-colors cursor-pointer group"
+                  className="w-full py-3 flex items-center justify-between gap-3 text-left hover:bg-zinc-50 dark:hover:bg-zinc-800/50 px-2 rounded-md transition-colors cursor-pointer group"
                 >
                   <div className="min-w-0">
                     <p className="text-sm font-semibold text-zinc-950 dark:text-zinc-50 group-hover:text-brand transition-colors truncate">
@@ -341,7 +342,7 @@ export function DashboardView({
                   <tr className="bg-zinc-100 dark:bg-zinc-800/80 border-b border-zinc-300 dark:border-zinc-700 text-xs font-bold text-zinc-900 dark:text-zinc-100">
                     <th className="py-3 px-6">Document</th>
                     <th className="py-3 px-4">Type</th>
-                    <th className="py-3 px-4">Emplacement</th>
+                    <th className="py-3 px-4 text-center">Emplacement</th>
                     <th className="py-3 px-6 text-right">Date d’ajout</th>
                   </tr>
                 </thead>
@@ -382,16 +383,18 @@ export function DashboardView({
                       <td className="py-3 px-4 whitespace-nowrap text-[13px] font-bold" style={{ color: doc.documentTypeColor }}>
                         {doc.documentTypeLabel}
                       </td>
-                      <td className="py-3 px-4 max-w-[300px]">
+                      <td className="py-3 px-4 text-center">
                         <button
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
                             onOpenSubCompany(doc.subCompanyId);
                           }}
-                          className="text-[13px] font-medium text-zinc-800 dark:text-zinc-200 hover:text-brand hover:underline truncate block max-w-full cursor-pointer"
+                          title={formatBreadcrumbPath(doc)}
+                          aria-label={`Ouvrir l’emplacement : ${formatBreadcrumbPath(doc)}`}
+                          className="inline-flex items-center justify-center p-1.5 rounded-md text-zinc-700 dark:text-zinc-300 hover:text-brand hover:bg-brand-soft transition-colors cursor-pointer"
                         >
-                          {formatBreadcrumbPath(doc)}
+                          <Folder className="w-4 h-4" />
                         </button>
                       </td>
                       <td className="py-3 px-6 text-right font-mono-tabular text-[13px] font-semibold text-zinc-800 dark:text-zinc-200 whitespace-nowrap">
