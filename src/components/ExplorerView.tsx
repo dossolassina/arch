@@ -19,18 +19,22 @@ import {
   FolderPlus,
   Grid2x2,
   Layers,
+  Link2,
   List,
   MoreHorizontal,
   Printer,
   QrCode,
   Scissors,
+  Search,
   Share2,
   Square,
+  Stethoscope,
   Trash2,
   Upload,
 } from 'lucide-react';
 import {
   FRENCH_MONTHS,
+  type CatalogEntity,
   type ClipboardState,
   type CompanyNode,
   type DocumentFormat,
@@ -99,6 +103,7 @@ interface ExplorerViewProps {
   sites: GedSite[];
   classifications: GedClassification[];
   tree: YearNode[];
+  catalogEntities?: CatalogEntity[];
   level: 'site' | 'root' | 'year' | 'month' | 'company' | 'sub_company';
   nodeId?: string;
   user: UserProfile;
@@ -106,6 +111,7 @@ interface ExplorerViewProps {
   clipboard: ClipboardState | null;
   refreshTick: number;
   onNavigateLevel: (level: 'site' | 'root' | 'year' | 'month' | 'company' | 'sub_company', id?: string) => void;
+  onQuickCreateSite?: () => void;
   onQuickCreateClassification?: (siteId?: string, siteName?: string) => void;
   onRefreshAll: () => void;
   onOpenUpload: (subCompanyId: string, pathLabel: string, droppedFiles?: File[]) => void;
@@ -126,6 +132,7 @@ export function ExplorerView({
   sites,
   classifications,
   tree,
+  catalogEntities = [],
   level,
   nodeId,
   user,
@@ -133,6 +140,7 @@ export function ExplorerView({
   clipboard,
   refreshTick,
   onNavigateLevel,
+  onQuickCreateSite,
   onQuickCreateClassification,
   onRefreshAll,
   onOpenUpload,
@@ -179,6 +187,10 @@ export function ExplorerView({
   } | null>(null);
   const [folderInput, setFolderInput] = useState('');
   const [monthChoice, setMonthChoice] = useState<number>(new Date().getMonth() + 1);
+  const [selectedCatalogIds, setSelectedCatalogIds] = useState<string[]>([]);
+  const [selectedCatalogGroupIds, setSelectedCatalogGroupIds] = useState<string[]>([]);
+  const [includeGroupsOnLink, setIncludeGroupsOnLink] = useState(true);
+  const [catalogSearchQuery, setCatalogSearchQuery] = useState('');
   const [savingFolder, setSavingFolder] = useState(false);
 
   // Confirm folder delete state
@@ -191,8 +203,8 @@ export function ExplorerView({
   const canUploadFiles = hasSubPermission(user, 'uploadScan', 'uploadFiles');
   const canScanDocs = hasSubPermission(user, 'uploadScan', 'scanDocuments');
   const canPreview = hasSubPermission(user, 'read', 'readPreview');
-  const canDownload = user.isAdmin || user.permissions.download;
-  const canShare = user.isAdmin || user.permissions.share;
+  const canDownload = hasSubPermission(user, 'download', 'downloadFiles');
+  const canShare = hasSubPermission(user, 'share', 'shareCreate');
   const canPrint = user.isAdmin || user.permissions.print;
   const canCopy = hasSubPermission(user, 'moveCopy', 'copyDocuments');
   const canMove = hasSubPermission(user, 'moveCopy', 'moveDocuments');
@@ -298,14 +310,21 @@ export function ExplorerView({
   const canRenameEntity = hasSubPermission(user, 'manageEntities', 'entityRename') && hasEntityScopeForLevel;
   const canDeleteEntity = hasSubPermission(user, 'manageEntities', 'entityDelete') && hasEntityScopeForLevel;
 
+  const canCreateSite =
+    hasSubPermission(user, 'manageSites', 'siteCreate') && (user.isAdmin || user.scopeMode === 'all');
+
   const canAddAtCurrentLevel =
-    level === 'site'
-      ? canCreateClassification
-      : level === 'root' || level === 'year'
-        ? canCreatePeriod
-        : level === 'month' || level === 'company'
-          ? canCreateEntity
-          : false;
+    sites.length === 0
+      ? false
+      : level === 'site'
+        ? Boolean(resolved.site) && canCreateClassification
+        : level === 'root'
+          ? Boolean(resolved.classification) && canCreatePeriod
+          : level === 'year'
+            ? canCreatePeriod
+            : level === 'month' || level === 'company'
+              ? canCreateEntity
+              : false;
   const monthCentres = useMemo(
     () => (resolved.month ? resolved.month.companies.flatMap((c) => c.subCompanies) : []),
     [resolved.month]
@@ -460,6 +479,10 @@ export function ExplorerView({
       });
     } else if (level === 'month' && resolved.month) {
       setFolderInput('');
+      setSelectedCatalogIds([]);
+      setSelectedCatalogGroupIds([]);
+      setIncludeGroupsOnLink(true);
+      setCatalogSearchQuery('');
       if (isCentre) {
         setFolderDialog({
           kind: 'create',
@@ -477,6 +500,9 @@ export function ExplorerView({
       }
     } else if (level === 'company' && resolved.company && !isCentre) {
       setFolderInput('');
+      setSelectedCatalogIds([]);
+      setSelectedCatalogGroupIds([]);
+      setCatalogSearchQuery('');
       setFolderDialog({
         kind: 'create',
         targetType: 'sub_company',
@@ -485,6 +511,74 @@ export function ExplorerView({
       });
     }
   };
+
+  const isCatalogCreateDialog =
+    folderDialog?.kind === 'create' &&
+    (folderDialog.targetType === 'company' || (folderDialog.targetType === 'sub_company' && isCentre));
+
+  const isGroupCatalogCreateDialog =
+    folderDialog?.kind === 'create' &&
+    folderDialog.targetType === 'sub_company' &&
+    !isCentre &&
+    Boolean(resolved.company);
+
+  const catalogEntityTypeForMonth = isCentre ? 'centre' : 'assurance';
+
+  const existingMonthEntityNames = useMemo(() => {
+    const names = new Set<string>();
+    if (!resolved.month) return names;
+    if (isCentre) {
+      for (const co of resolved.month.companies) {
+        for (const sc of co.subCompanies) {
+          names.add(sc.name.trim().toLowerCase());
+        }
+      }
+    } else {
+      for (const co of resolved.month.companies) {
+        names.add(co.name.trim().toLowerCase());
+      }
+    }
+    return names;
+  }, [resolved.month, isCentre]);
+
+  const matchingCatalogEntities = useMemo(() => {
+    const q = catalogSearchQuery.trim().toLowerCase();
+    return catalogEntities
+      .filter((item) => item.entityType === catalogEntityTypeForMonth)
+      .filter(
+        (item) =>
+          !q ||
+          item.name.toLowerCase().includes(q) ||
+          (item.notes && item.notes.toLowerCase().includes(q))
+      );
+  }, [catalogEntities, catalogEntityTypeForMonth, catalogSearchQuery]);
+
+  const matchedCatalogAssurance = useMemo(() => {
+    if (!resolved.company || isCentre) return undefined;
+    const key = resolved.company.name.trim().toLowerCase();
+    return catalogEntities.find(
+      (item) => item.entityType === 'assurance' && item.name.trim().toLowerCase() === key
+    );
+  }, [catalogEntities, resolved.company, isCentre]);
+
+  const existingCompanyGroupNames = useMemo(() => {
+    const names = new Set<string>();
+    if (!resolved.company) return names;
+    for (const sc of resolved.company.subCompanies) {
+      names.add(sc.name.trim().toLowerCase());
+    }
+    return names;
+  }, [resolved.company]);
+
+  const matchingCatalogGroups = useMemo(() => {
+    const q = catalogSearchQuery.trim().toLowerCase();
+    return (matchedCatalogAssurance?.groups || []).filter(
+      (grp) =>
+        !q ||
+        grp.name.toLowerCase().includes(q) ||
+        (grp.notes && grp.notes.toLowerCase().includes(q))
+    );
+  }, [matchedCatalogAssurance, catalogSearchQuery]);
 
   const handleSaveFolderDialog = async () => {
     if (!folderDialog) return;
@@ -498,17 +592,82 @@ export function ExplorerView({
           const found = FRENCH_MONTHS.find((m) => m.number === monthChoice);
           await api.createMonth(folderDialog.parentId, monthChoice, found?.label || `Mois ${monthChoice}`);
           onToast('success', `Mois ${found?.label} ajouté.`);
-        } else if (folderDialog.targetType === 'company' && folderDialog.parentId) {
-          await api.createCompany(folderDialog.parentId, folderInput.trim());
-          onToast('success', `Assurance « ${folderInput.trim()} » créée.`);
-        } else if (folderDialog.targetType === 'sub_company' && folderDialog.parentId) {
-          if (isCentre) {
-            await api.createSubCompanyForMonth(folderDialog.parentId, folderInput.trim());
-            onToast('success', `Centre « ${folderInput.trim()} » créé.`);
-          } else {
-            await api.createSubCompany(folderDialog.parentId, folderInput.trim());
-            onToast('success', `Groupe « ${folderInput.trim()} » créé.`);
+        } else if (
+          (folderDialog.targetType === 'company' || (folderDialog.targetType === 'sub_company' && isCentre)) &&
+          folderDialog.parentId
+        ) {
+          const typedName = folderInput.trim();
+          if (selectedCatalogIds.length === 0 && !typedName) {
+            onToast(
+              'error',
+              `Sélectionnez au moins un${isCentre ? ' centre' : 'e assurance'} dans la liste ou saisissez un nom.`
+            );
+            setSavingFolder(false);
+            return;
           }
+
+          let totalLinked = 0;
+          let groupsLinked = 0;
+          if (selectedCatalogIds.length > 0) {
+            const linkRes = await api.linkCatalogEntitiesToMonths({
+              entityType: isCentre ? 'centre' : 'assurance',
+              entityIds: selectedCatalogIds,
+              monthIds: [folderDialog.parentId],
+              includeGroups: !isCentre ? includeGroupsOnLink : false,
+            });
+            totalLinked += linkRes.linkedCount;
+            groupsLinked += linkRes.groupsLinkedCount || 0;
+          }
+
+          if (typedName) {
+            if (isCentre) {
+              await api.createSubCompanyForMonth(folderDialog.parentId, typedName);
+            } else {
+              await api.createCompany(folderDialog.parentId, typedName);
+            }
+            totalLinked += 1;
+          }
+
+          onToast(
+            'success',
+            totalLinked > 1
+              ? `${totalLinked} ${isCentre ? 'centres liés' : 'assurances liées'} au mois${
+                  groupsLinked > 0 ? ` (${groupsLinked} groupe${groupsLinked > 1 ? 's' : ''} inclus)` : ''
+                }.`
+              : `${isCentre ? 'Centre' : 'Assurance'} ajouté(e) au mois${
+                  groupsLinked > 0 ? ` avec ${groupsLinked} groupe${groupsLinked > 1 ? 's' : ''}` : ''
+                } et mémorisé(e) dans la liste.`
+          );
+        } else if (folderDialog.targetType === 'sub_company' && folderDialog.parentId) {
+          const typedName = folderInput.trim();
+          if (selectedCatalogGroupIds.length === 0 && !typedName) {
+            onToast('error', 'Sélectionnez au moins un groupe dans la liste ou saisissez un nom.');
+            setSavingFolder(false);
+            return;
+          }
+
+          let totalLinked = 0;
+          if (selectedCatalogGroupIds.length > 0 && matchedCatalogAssurance) {
+            const res = await api.linkCatalogGroupsToCompanies(matchedCatalogAssurance.id, {
+              groupIds: selectedCatalogGroupIds,
+              companyIds: [folderDialog.parentId],
+            });
+            totalLinked += res.linkedCount;
+          }
+
+          if (typedName) {
+            await api.createSubCompany(folderDialog.parentId, typedName);
+            totalLinked += 1;
+          }
+
+          onToast(
+            'success',
+            totalLinked > 1
+              ? `${totalLinked} groupes ajoutés et mémorisés pour cette assurance.`
+              : typedName
+                ? `Groupe « ${typedName} » créé et mémorisé pour cette assurance.`
+                : 'Groupe lié à l’assurance.'
+          );
         }
       } else if (folderDialog.kind === 'rename' && folderDialog.itemId) {
         if (folderDialog.targetType === 'classification')
@@ -522,6 +681,9 @@ export function ExplorerView({
         onToast('success', 'Dossier renommé.');
       }
       setFolderDialog(null);
+      setSelectedCatalogIds([]);
+      setSelectedCatalogGroupIds([]);
+      setCatalogSearchQuery('');
       onRefreshAll();
     } catch (err: any) {
       onToast('error', err?.message || 'Opération impossible.');
@@ -686,8 +848,10 @@ export function ExplorerView({
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div className="flex flex-wrap items-center gap-3">
           <h1 className="font-display text-2xl font-bold tracking-tight text-zinc-950 dark:text-zinc-50">
-            {level === 'site' && (resolved.site?.name || 'Site principal')}
-            {level === 'root' && (resolved.classification?.name || 'Classeur principal')}
+            {level === 'site' && (resolved.site?.name || (sites.length === 0 ? 'Aucun site configuré' : 'Site'))}
+            {level === 'root' &&
+              (resolved.classification?.name ||
+                (sites.length === 0 ? 'Aucun site configuré' : 'Aucun classeur configuré'))}
             {level === 'year' && `Exercice ${resolved.year?.label || ''}`}
             {level === 'month' && `${resolved.month?.label || ''} ${resolved.year?.label || ''}`}
             {level === 'company' && (resolved.company?.name || 'Assurance')}
@@ -737,7 +901,7 @@ export function ExplorerView({
                   <button
                     type="button"
                     onClick={() => onOpenPhysicalScanner(leafSubCompanyId, pathLabel)}
-                    title="Scanner (Bureau / TWAIN)"
+                    title="Ouvrir le scanner installé sur l’ordinateur"
                     aria-label="Scanner"
                     className="inline-flex items-center gap-2 px-3.5 py-2 rounded-md text-sm font-semibold border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer whitespace-nowrap"
                   >
@@ -763,6 +927,28 @@ export function ExplorerView({
       </div>
 
       {/* NON-LEAF FOLDER GRIDS (Site -> Classeur / Year / Month / Groupe cards) */}
+      {(level === 'site' || level === 'root') && sites.length === 0 && (
+        <div className="p-12 rounded-lg bg-white dark:bg-[#161920] border border-dashed border-zinc-400 dark:border-zinc-600 text-center space-y-3">
+          <Folder className="w-9 h-9 mx-auto text-zinc-600 dark:text-zinc-400" />
+          <h2 className="font-display text-base font-bold text-zinc-950 dark:text-zinc-50">
+            Aucun site configuré
+          </h2>
+          <p className="text-xs font-medium text-zinc-600 dark:text-zinc-400 max-w-md mx-auto">
+            Créez un premier site pour commencer à organiser vos classeurs, années et documents.
+          </p>
+          {canCreateSite && onQuickCreateSite && (
+            <button
+              type="button"
+              onClick={onQuickCreateSite}
+              className="mt-2 inline-flex items-center gap-2 px-4 py-2 rounded-md text-sm font-semibold text-white bg-brand cursor-pointer"
+            >
+              <FolderPlus className="w-4 h-4" />
+              <span>Créer un site</span>
+            </button>
+          )}
+        </div>
+      )}
+
       {level === 'site' && resolved.site && (
         <FolderGrid
           items={resolved.site.classifications.map((cls) => ({
@@ -787,9 +973,31 @@ export function ExplorerView({
         />
       )}
 
-      {level === 'root' && (
+      {level === 'root' && sites.length > 0 && !resolved.classification && (
+        <div className="p-12 rounded-lg bg-white dark:bg-[#161920] border border-dashed border-zinc-400 dark:border-zinc-600 text-center space-y-3">
+          <Layers className="w-9 h-9 mx-auto text-zinc-600 dark:text-zinc-400" />
+          <h2 className="font-display text-base font-bold text-zinc-950 dark:text-zinc-50">
+            Aucun classeur configuré
+          </h2>
+          <p className="text-xs font-medium text-zinc-600 dark:text-zinc-400 max-w-md mx-auto">
+            Créez un premier classeur dans « {sites[0]?.name} » pour structurer vos exercices et documents.
+          </p>
+          {hasSubPermission(user, 'manageClassifications', 'classificationCreate') && onQuickCreateClassification && (
+            <button
+              type="button"
+              onClick={() => onQuickCreateClassification(sites[0]?.id, sites[0]?.name)}
+              className="mt-2 inline-flex items-center gap-2 px-4 py-2 rounded-md text-sm font-semibold text-white bg-brand cursor-pointer"
+            >
+              <FolderPlus className="w-4 h-4" />
+              <span>Créer un classeur</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {level === 'root' && resolved.classification && (
         <FolderGrid
-          items={(resolved.classification?.years || []).map((y) => ({
+          items={resolved.classification.years.map((y) => ({
             id: y.id,
             title: y.label,
             subtitle: `${y.months.length} mois configuré${y.months.length > 1 ? 's' : ''}`,
@@ -1101,6 +1309,7 @@ export function ExplorerView({
                       <button
                         type="button"
                         onClick={() => onOpenPhysicalScanner(leafSubCompanyId, pathLabel)}
+                        title="Ouvrir le scanner installé sur l’ordinateur"
                         className="inline-flex items-center gap-2 px-4 py-2 rounded-md text-sm font-semibold border border-zinc-400 dark:border-zinc-600 text-zinc-900 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
                       >
                         <Printer className="w-4 h-4" />
@@ -1499,29 +1708,286 @@ export function ExplorerView({
         </div>
       )}
 
-      {/* Create / Rename folder dialog */}
+      {/* Create / Rename folder dialog (with reusable Assurances/Centres & Groups list linking) */}
       {folderDialog && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-zinc-950/65"
           role="dialog"
           aria-modal="true"
         >
-          <div className="w-full max-w-md rounded-lg bg-white dark:bg-[#161920] border border-zinc-300 dark:border-zinc-700 p-6 space-y-4 shadow-xl">
-            <h3 className="font-display text-base font-bold text-zinc-950 dark:text-zinc-50">
-              {folderDialog.kind === 'create'
-                ? folderDialog.targetType === 'year'
-                  ? 'Nouvelle année'
-                  : folderDialog.targetType === 'month'
-                    ? 'Ajouter un mois'
-                    : folderDialog.targetType === 'company'
-                      ? 'Nouvelle assurance'
-                      : isCentre
-                        ? 'Nouveau centre'
-                        : 'Nouveau groupe'
-                : 'Renommer le dossier'}
+          <div
+            className={`w-full ${
+              isCatalogCreateDialog || isGroupCatalogCreateDialog ? 'max-w-lg' : 'max-w-md'
+            } rounded-lg bg-white dark:bg-[#161920] border border-zinc-300 dark:border-zinc-700 p-6 space-y-4 shadow-xl max-h-[88vh] flex flex-col`}
+          >
+            <h3 className="font-display text-base font-bold text-zinc-950 dark:text-zinc-50 flex items-center gap-2 shrink-0">
+              {isCatalogCreateDialog &&
+                (isCentre ? (
+                  <Stethoscope className="w-4 h-4 text-brand shrink-0" />
+                ) : (
+                  <Building2 className="w-4 h-4 text-brand shrink-0" />
+                ))}
+              {isGroupCatalogCreateDialog && <Layers className="w-4 h-4 text-brand shrink-0" />}
+              <span>
+                {folderDialog.kind === 'create'
+                  ? folderDialog.targetType === 'year'
+                    ? 'Nouvelle année'
+                    : folderDialog.targetType === 'month'
+                      ? 'Ajouter un mois'
+                      : folderDialog.targetType === 'company'
+                        ? 'Lier ou ajouter des assurances au mois'
+                        : isCentre
+                          ? 'Lier ou ajouter des centres au mois'
+                          : 'Lier ou ajouter des groupes'
+                  : 'Renommer le dossier'}
+              </span>
             </h3>
 
-            {folderDialog.kind === 'create' && folderDialog.targetType === 'month' ? (
+            {isCatalogCreateDialog ? (
+              <div className="space-y-4 overflow-y-auto flex-1 pr-0.5">
+                {/* Step 1: Pick directly from reusable catalog list */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-zinc-800 dark:text-zinc-200 flex items-center gap-1.5">
+                      <Link2 className="w-3.5 h-3.5 text-brand" />
+                      <span>
+                        {isCentre
+                          ? 'Sélectionner depuis la liste des centres'
+                          : 'Sélectionner depuis la liste des assurances'}
+                      </span>
+                    </span>
+                    {selectedCatalogIds.length > 0 && (
+                      <span className="text-xs font-mono-tabular font-semibold text-brand">
+                        {selectedCatalogIds.length} sélectionné{selectedCatalogIds.length > 1 ? 's' : ''}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500" />
+                    <input
+                      type="text"
+                      value={catalogSearchQuery}
+                      onChange={(e) => setCatalogSearchQuery(e.target.value)}
+                      placeholder={
+                        isCentre
+                          ? 'Filtrer (ex. PISAM Cocody, Polyclinique Farah)...'
+                          : 'Filtrer (ex. NSIA Assurances, Allianz Côte d’Ivoire)...'
+                      }
+                      className="w-full h-9 pl-8 pr-3 rounded-md border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 text-xs font-medium text-zinc-950 dark:text-zinc-50"
+                    />
+                  </div>
+
+                  <div className="max-h-52 overflow-y-auto rounded-md border border-zinc-300 dark:border-zinc-700 divide-y divide-zinc-200 dark:divide-zinc-800">
+                    {matchingCatalogEntities.length === 0 ? (
+                      <p className="p-4 text-xs text-center text-zinc-600 dark:text-zinc-400">
+                        {catalogSearchQuery
+                          ? 'Aucun élément correspondant dans la liste.'
+                          : isCentre
+                            ? 'Aucun centre enregistré dans la liste.'
+                            : 'Aucune assurance enregistrée dans la liste.'}
+                      </p>
+                    ) : (
+                      matchingCatalogEntities.map((item) => {
+                        const alreadyLinked = existingMonthEntityNames.has(item.name.trim().toLowerCase());
+                        const checked = selectedCatalogIds.includes(item.id);
+                        const groupCount = item.groups?.length ?? 0;
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            disabled={alreadyLinked}
+                            onClick={() =>
+                              setSelectedCatalogIds((prev) =>
+                                prev.includes(item.id)
+                                  ? prev.filter((id) => id !== item.id)
+                                  : [...prev, item.id]
+                              )
+                            }
+                            className={`w-full px-3 py-2.5 text-left flex items-center justify-between gap-2 transition-colors ${
+                              alreadyLinked
+                                ? 'bg-zinc-50 dark:bg-zinc-900/60 text-zinc-500 cursor-not-allowed'
+                                : checked
+                                  ? 'bg-brand-soft/60 text-zinc-950 dark:text-zinc-50 cursor-pointer'
+                                  : 'hover:bg-zinc-50 dark:hover:bg-zinc-900/40 text-zinc-900 dark:text-zinc-100 cursor-pointer'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              {alreadyLinked ? (
+                                <CheckSquare className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                              ) : checked ? (
+                                <CheckSquare className="w-4 h-4 text-brand shrink-0" />
+                              ) : (
+                                <Square className="w-4 h-4 text-zinc-500 shrink-0" />
+                              )}
+                              <div className="min-w-0">
+                                <p className="text-xs font-semibold truncate">{item.name}</p>
+                                {(item.notes || (!isCentre && groupCount > 0)) && (
+                                  <p className="text-[11px] text-zinc-600 dark:text-zinc-400 truncate font-mono-tabular">
+                                    {!isCentre && groupCount > 0 ? (
+                                      <>
+                                        {groupCount} groupe{groupCount > 1 ? 's' : ''}
+                                        {item.notes ? ` · ${item.notes}` : ''}
+                                      </>
+                                    ) : (
+                                      item.notes
+                                    )}
+                                  </p>
+                                )}
+                              </div>
+                            </div>
+                            {alreadyLinked && (
+                              <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 shrink-0">
+                                Déjà lié
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+
+                  {!isCentre && (
+                    <label className="flex items-center gap-2 pt-1 text-xs font-medium text-zinc-700 dark:text-zinc-300 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={includeGroupsOnLink}
+                        onChange={(e) => setIncludeGroupsOnLink(e.target.checked)}
+                        className="w-4 h-4 rounded border-zinc-400 dark:border-zinc-600 text-brand focus:ring-brand"
+                      />
+                      <span>Inclure automatiquement les groupes enregistrés de chaque assurance</span>
+                    </label>
+                  )}
+                </div>
+
+                {/* Step 2: Optional new name (automatically saved to catalog for future months) */}
+                <div className="pt-3 border-t border-zinc-200 dark:border-zinc-800 space-y-1.5">
+                  <label className="block text-xs font-bold text-zinc-800 dark:text-zinc-200">
+                    {isCentre
+                      ? 'Ou saisir un nouveau centre (ajouté aussi à la liste)'
+                      : 'Ou saisir une nouvelle assurance (ajoutée aussi à la liste)'}
+                  </label>
+                  <input
+                    type="text"
+                    value={folderInput}
+                    onChange={(e) => setFolderInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') handleSaveFolderDialog();
+                    }}
+                    placeholder={
+                      isCentre
+                        ? 'ex. Hôpital Mère-Enfant de Bingerville'
+                        : 'ex. SUNU Assurances, AXA Côte d’Ivoire'
+                    }
+                    className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm font-medium text-zinc-950 dark:text-zinc-50"
+                  />
+                </div>
+              </div>
+            ) : isGroupCatalogCreateDialog ? (
+              <div className="space-y-4 overflow-y-auto flex-1 pr-0.5">
+                {/* Step 1: Pick groups directly from the Assurance's reusable list */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-zinc-800 dark:text-zinc-200 flex items-center gap-1.5">
+                      <Link2 className="w-3.5 h-3.5 text-brand" />
+                      <span>Groupes de « {resolved.company?.name} »</span>
+                    </span>
+                    {selectedCatalogGroupIds.length > 0 && (
+                      <span className="text-xs font-mono-tabular font-semibold text-brand">
+                        {selectedCatalogGroupIds.length} sélectionné{selectedCatalogGroupIds.length > 1 ? 's' : ''}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500" />
+                    <input
+                      type="text"
+                      value={catalogSearchQuery}
+                      onChange={(e) => setCatalogSearchQuery(e.target.value)}
+                      placeholder="Filtrer (ex. Agence Plateau, Grands Comptes)..."
+                      className="w-full h-9 pl-8 pr-3 rounded-md border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 text-xs font-medium text-zinc-950 dark:text-zinc-50"
+                    />
+                  </div>
+
+                  <div className="max-h-52 overflow-y-auto rounded-md border border-zinc-300 dark:border-zinc-700 divide-y divide-zinc-200 dark:divide-zinc-800">
+                    {matchingCatalogGroups.length === 0 ? (
+                      <p className="p-4 text-xs text-center text-zinc-600 dark:text-zinc-400">
+                        {catalogSearchQuery
+                          ? 'Aucun groupe correspondant dans la liste de cette assurance.'
+                          : 'Aucun groupe enregistré pour cette assurance. Saisissez un nom ci-dessous : il sera automatiquement mémorisé.'}
+                      </p>
+                    ) : (
+                      matchingCatalogGroups.map((grp) => {
+                        const alreadyLinked = existingCompanyGroupNames.has(grp.name.trim().toLowerCase());
+                        const checked = selectedCatalogGroupIds.includes(grp.id);
+                        return (
+                          <button
+                            key={grp.id}
+                            type="button"
+                            disabled={alreadyLinked}
+                            onClick={() =>
+                              setSelectedCatalogGroupIds((prev) =>
+                                prev.includes(grp.id)
+                                  ? prev.filter((id) => id !== grp.id)
+                                  : [...prev, grp.id]
+                              )
+                            }
+                            className={`w-full px-3 py-2.5 text-left flex items-center justify-between gap-2 transition-colors ${
+                              alreadyLinked
+                                ? 'bg-zinc-50 dark:bg-zinc-900/60 text-zinc-500 cursor-not-allowed'
+                                : checked
+                                  ? 'bg-brand-soft/60 text-zinc-950 dark:text-zinc-50 cursor-pointer'
+                                  : 'hover:bg-zinc-50 dark:hover:bg-zinc-900/40 text-zinc-900 dark:text-zinc-100 cursor-pointer'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              {alreadyLinked ? (
+                                <CheckSquare className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                              ) : checked ? (
+                                <CheckSquare className="w-4 h-4 text-brand shrink-0" />
+                              ) : (
+                                <Square className="w-4 h-4 text-zinc-500 shrink-0" />
+                              )}
+                              <div className="min-w-0">
+                                <p className="text-xs font-semibold truncate">{grp.name}</p>
+                                {grp.notes && (
+                                  <p className="text-[11px] text-zinc-600 dark:text-zinc-400 truncate">
+                                    {grp.notes}
+                                  </p>
+                                )}
+                              </div>
+                            </div>
+                            {alreadyLinked && (
+                              <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 shrink-0">
+                                Déjà lié
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+
+                {/* Step 2: Optional new group name (automatically saved to Assurance's catalog groups) */}
+                <div className="pt-3 border-t border-zinc-200 dark:border-zinc-800 space-y-1.5">
+                  <label className="block text-xs font-bold text-zinc-800 dark:text-zinc-200">
+                    Ou saisir un nouveau groupe (mémorisé dans l’assurance)
+                  </label>
+                  <input
+                    type="text"
+                    value={folderInput}
+                    onChange={(e) => setFolderInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') handleSaveFolderDialog();
+                    }}
+                    placeholder="ex. Agence Plateau, Entreprises Zone Industrielle"
+                    className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm font-medium text-zinc-950 dark:text-zinc-50"
+                  />
+                </div>
+              </div>
+            ) : folderDialog.kind === 'create' && folderDialog.targetType === 'month' ? (
               <select
                 value={monthChoice}
                 onChange={(e) => setMonthChoice(Number(e.target.value))}
@@ -1546,16 +2012,16 @@ export function ExplorerView({
                   folderDialog.targetType === 'year'
                     ? `ex. ${folderDialog.initialValue || getSuggestedNextYear(resolved.classification?.years || [])}`
                     : folderDialog.targetType === 'company'
-                      ? 'ex. AXA, Sanlam'
+                      ? 'ex. NSIA Assurances, Allianz Côte d’Ivoire'
                       : isCentre
-                        ? 'ex. Centre Plateau'
-                        : 'ex. Agence Lyon'
+                        ? 'ex. PISAM Cocody, Polyclinique Farah'
+                        : 'ex. Agence Plateau, Entreprises Zone Industrielle'
                 }
                 className="w-full px-3 py-2.5 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm font-medium text-zinc-950 dark:text-zinc-50"
               />
             )}
 
-            <div className="flex justify-end gap-2 pt-2">
+            <div className="flex justify-end gap-2 pt-2 shrink-0">
               <button
                 type="button"
                 onClick={() => setFolderDialog(null)}
@@ -1569,7 +2035,17 @@ export function ExplorerView({
                 onClick={handleSaveFolderDialog}
                 className="px-4 py-2 rounded-md text-sm font-semibold text-white bg-brand disabled:opacity-60 cursor-pointer"
               >
-                {savingFolder ? 'Enregistrement...' : 'Valider'}
+                {savingFolder
+                  ? 'Enregistrement...'
+                  : isCatalogCreateDialog
+                    ? selectedCatalogIds.length > 0 && !folderInput.trim()
+                      ? `Lier au mois (${selectedCatalogIds.length})`
+                      : 'Lier / Enregistrer'
+                    : isGroupCatalogCreateDialog
+                      ? selectedCatalogGroupIds.length > 0 && !folderInput.trim()
+                        ? `Lier à l’assurance (${selectedCatalogGroupIds.length})`
+                        : 'Lier / Enregistrer'
+                      : 'Valider'}
               </button>
             </div>
           </div>

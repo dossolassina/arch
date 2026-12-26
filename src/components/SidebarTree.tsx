@@ -16,6 +16,9 @@ import {
   Plus,
   Search,
   Settings,
+  ShieldCheck,
+  Stethoscope,
+  Trash,
   Trash2,
   Users,
   X,
@@ -27,6 +30,8 @@ import { BrandMark } from './BrandMark.tsx';
 export type ActiveNavView =
   | { kind: 'dashboard' }
   | { kind: 'search' }
+  | { kind: 'catalog_assurances' }
+  | { kind: 'catalog_centres' }
   | { kind: 'trash' }
   | { kind: 'admin_users' }
   | { kind: 'admin_brand' }
@@ -237,6 +242,7 @@ export function SidebarTree({
   }, [sites, isFilteringTree, normalizedTreeQuery]);
 
   const canCreateSite = hasSubPermission(user, 'manageSites', 'siteCreate') && (user.isAdmin || user.scopeMode === 'all');
+  const canViewCatalog = hasSubPermission(user, 'manageCatalog', 'catalogView');
   const canCreateClassificationInSite = (siteId: string) =>
     hasSubPermission(user, 'manageClassifications', 'classificationCreate') &&
     (user.isAdmin || user.scopeMode === 'all' || (user.allowedSiteIds || []).includes(siteId));
@@ -301,6 +307,30 @@ export function SidebarTree({
           >
             <Search className="w-4 h-4" />
           </button>
+
+          {canViewCatalog && (
+            <>
+              <button
+                type="button"
+                onClick={() => handleSelect({ kind: 'catalog_assurances' })}
+                title="Assurances"
+                aria-label="Assurances"
+                className={iconNavBtnClass(isSelected('catalog_assurances'))}
+              >
+                <ShieldCheck className="w-4 h-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleSelect({ kind: 'catalog_centres' })}
+                title="Centres"
+                aria-label="Centres"
+                className={iconNavBtnClass(isSelected('catalog_centres'))}
+              >
+                <Stethoscope className="w-4 h-4" />
+              </button>
+            </>
+          )}
         </nav>
       </div>
 
@@ -402,8 +432,22 @@ export function SidebarTree({
         </div>
 
         {sites.length === 0 ? (
-          <div className="px-2.5 py-4 text-xs font-medium text-zinc-600 dark:text-zinc-400">
-            Aucun dossier accessible dans votre périmètre.
+          <div className="px-2.5 py-4 space-y-2.5 text-xs font-medium text-zinc-600 dark:text-zinc-400">
+            <p>
+              {canCreateSite
+                ? 'Aucun site configuré pour le moment.'
+                : 'Aucun dossier accessible dans votre périmètre.'}
+            </p>
+            {canCreateSite && (
+              <button
+                type="button"
+                onClick={onQuickCreateSite}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold text-white bg-brand cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Créer un site</span>
+              </button>
+            )}
           </div>
         ) : filteredSites.length === 0 ? (
           <div className="px-2.5 py-4 text-xs font-medium text-zinc-600 dark:text-zinc-400">
@@ -827,11 +871,15 @@ export function SidebarTree({
         <button
           type="button"
           onClick={() => handleSelect({ kind: 'trash' })}
-          title={trashCount > 0 ? `Corbeille (${trashCount})` : 'Corbeille'}
-          aria-label={trashCount > 0 ? `Corbeille (${trashCount})` : 'Corbeille'}
+          title={trashCount > 0 ? `Corbeille (${trashCount})` : 'Corbeille vide'}
+          aria-label={trashCount > 0 ? `Corbeille (${trashCount})` : 'Corbeille vide'}
           className={iconNavBtnClass(isSelected('trash'))}
         >
-          <Trash2 className="w-4 h-4 text-red-600 dark:text-red-400" />
+          {trashCount > 0 ? (
+            <Trash2 className="w-4 h-4 text-red-600 dark:text-red-400" />
+          ) : (
+            <Trash className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+          )}
           {trashCount > 0 && (
             <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-4 px-1 rounded-sm bg-red-600 text-white text-[10px] font-mono-tabular font-bold leading-none inline-flex items-center justify-center">
               {trashCount > 99 ? '99+' : trashCount}

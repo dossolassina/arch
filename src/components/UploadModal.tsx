@@ -271,7 +271,7 @@ export function UploadModal({
                     addTag();
                   }
                 }}
-                placeholder="Ajouter un tag (ex: urgent, compta)..."
+                placeholder="Ajouter un tag (ex: bordereau, cocody, urgent)..."
                 className="flex-1 px-3 py-1.5 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-xs text-zinc-900 dark:text-zinc-100"
               />
               <select

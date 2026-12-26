@@ -80,7 +80,7 @@ export function LoginView({ brand, onLogin }: LoginViewProps) {
                     required
                     value={username}
                     onChange={(e) => setUsername(e.target.value)}
-                    placeholder="Votre identifiant"
+                    placeholder="ex. dosso.lassina"
                     className="w-full pl-10 pr-3.5 py-2.5 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-zinc-950 dark:text-zinc-50 text-sm font-medium focus:outline-none focus:border-zinc-950 dark:focus:border-zinc-200 transition-colors"
                   />
                 </div>

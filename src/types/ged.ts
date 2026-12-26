@@ -4,6 +4,8 @@ export interface UserSubPermissions {
   uploadFiles: boolean;
   scanDocuments: boolean;
   editMetadata: boolean;
+  downloadFiles: boolean;
+  exportZip: boolean;
   shareCreate: boolean;
   shareRevoke: boolean;
   copyDocuments: boolean;
@@ -23,6 +25,11 @@ export interface UserSubPermissions {
   entityCreate: boolean;
   entityRename: boolean;
   entityDelete: boolean;
+  catalogView: boolean;
+  catalogManage: boolean;
+  catalogGroups: boolean;
+  catalogLink: boolean;
+  catalogDelete: boolean;
 }
 
 export interface UserPermissions {
@@ -37,6 +44,7 @@ export interface UserPermissions {
   manageClassifications: boolean;
   managePeriods: boolean;
   manageEntities: boolean;
+  manageCatalog: boolean;
   manageStructure: boolean;
   sub?: UserSubPermissions;
 }
@@ -56,6 +64,8 @@ export interface UserProfile {
   allowedClassificationIds: string[];
   allowedCompanyIds: string[];
   allowedSubCompanyIds: string[];
+  preferredPrimaryColor?: string | null;
+  preferredSecondaryColor?: string | null;
   createdAt: string;
 }
 
@@ -182,6 +192,27 @@ export interface ShareLinkRecord {
   createdAt: string;
 }
 
+export type CatalogEntityType = ClassificationType;
+
+export interface CatalogAssuranceGroup {
+  id: string;
+  catalogEntityId: string;
+  name: string;
+  notes: string;
+  linkedCompanyCount: number;
+  createdAt: string;
+}
+
+export interface CatalogEntity {
+  id: string;
+  entityType: CatalogEntityType;
+  name: string;
+  notes: string;
+  linkedMonthCount: number;
+  groups?: CatalogAssuranceGroup[];
+  createdAt: string;
+}
+
 export type TrashItemKind =
   | 'document'
   | 'site'
@@ -191,7 +222,9 @@ export type TrashItemKind =
   | 'company'
   | 'sub_company'
   | 'user'
-  | 'document_type';
+  | 'document_type'
+  | 'catalog_entity'
+  | 'catalog_group';
 
 export interface TrashItem {
   key: string;

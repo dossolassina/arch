@@ -10,6 +10,7 @@ import {
   HardDrive,
   Layers,
   MapPin,
+  Trash,
   Trash2,
 } from 'lucide-react';
 import {
@@ -175,7 +176,11 @@ export function DashboardView({
               onClick={onOpenTrash}
               className="inline-flex items-center gap-2 px-4 py-2.5 rounded-md text-sm font-semibold text-white border border-white/35 hover:bg-white/10 transition-colors cursor-pointer whitespace-nowrap"
             >
-              <Trash2 className="w-4 h-4" />
+              {stats.trashCount > 0 ? (
+                <Trash2 className="w-4 h-4 text-red-300" />
+              ) : (
+                <Trash className="w-4 h-4 text-emerald-300" />
+              )}
               <span>Corbeille ({stats.trashCount})</span>
             </button>
           </div>
@@ -247,11 +252,11 @@ export function DashboardView({
             <span className="text-xs font-semibold text-zinc-600 dark:text-zinc-400">
               Corbeille
             </span>
-            <Trash2
-              className={`w-4 h-4 shrink-0 ${
-                stats.trashCount > 0 ? 'text-red-600 dark:text-red-400' : 'text-zinc-500 dark:text-zinc-400'
-              }`}
-            />
+            {stats.trashCount > 0 ? (
+              <Trash2 className="w-4 h-4 shrink-0 text-red-600 dark:text-red-400" />
+            ) : (
+              <Trash className="w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+            )}
           </div>
           <p className="mt-3 text-3xl font-display font-bold font-mono-tabular text-zinc-950 dark:text-zinc-50">
             {stats.trashCount}

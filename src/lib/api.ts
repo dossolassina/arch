@@ -2,6 +2,9 @@ import type {
   AuditCategory,
   AuditLogRecord,
   BrandSettings,
+  CatalogAssuranceGroup,
+  CatalogEntity,
+  CatalogEntityType,
   ClassificationType,
   DashboardStats,
   DocumentRecord,
@@ -95,6 +98,12 @@ export const api = {
 
   me: () =>
     apiRequest<{ user: UserProfile; brand: BrandSettings; documentTypes: DocumentTypeItem[] }>('/api/auth/me'),
+
+  updateUserPalette: (payload: { primaryColor?: string; secondaryColor?: string; reset?: boolean }) =>
+    apiRequest<{ user: UserProfile; brand: BrandSettings }>('/api/auth/palette', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
 
   getDashboard: () => apiRequest<DashboardStats>('/api/dashboard'),
 
@@ -194,6 +203,73 @@ export const api = {
   deleteSubCompany: (id: string) =>
     apiRequest<{ ok: boolean }>(`/api/structure/sub-companies/${id}`, { method: 'DELETE' }),
 
+  // Catalog: Assurances & Centres
+  getCatalogEntities: (type?: CatalogEntityType) =>
+    apiRequest<{ entities: CatalogEntity[] }>(
+      `/api/catalog-entities${type ? `?type=${encodeURIComponent(type)}` : ''}`
+    ),
+  createCatalogEntity: (payload: { entityType: CatalogEntityType; name: string; notes?: string }) =>
+    apiRequest<{ entity: CatalogEntity }>('/api/catalog-entities', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateCatalogEntity: (id: string, payload: { name: string; notes?: string }) =>
+    apiRequest<{ entity: CatalogEntity }>(`/api/catalog-entities/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteCatalogEntity: (id: string) =>
+    apiRequest<{ ok: boolean; retentionDays: number }>(`/api/catalog-entities/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  linkCatalogEntitiesToMonths: (payload: {
+    entityType: CatalogEntityType;
+    entityIds: string[];
+    monthIds: string[];
+    includeGroups?: boolean;
+  }) =>
+    apiRequest<{ ok: boolean; linkedCount: number; groupsLinkedCount?: number; skippedCount: number }>(
+      '/api/catalog-entities/link-months',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+  createCatalogAssuranceGroup: (assuranceId: string, payload: { name: string; notes?: string }) =>
+    apiRequest<{ group: CatalogAssuranceGroup }>(
+      `/api/catalog-entities/${encodeURIComponent(assuranceId)}/groups`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+  updateCatalogAssuranceGroup: (groupId: string, payload: { name: string; notes?: string }) =>
+    apiRequest<{ group: CatalogAssuranceGroup }>(
+      `/api/catalog-entities/groups/${encodeURIComponent(groupId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }
+    ),
+  deleteCatalogAssuranceGroup: (groupId: string) =>
+    apiRequest<{ ok: boolean; retentionDays: number }>(
+      `/api/catalog-entities/groups/${encodeURIComponent(groupId)}`,
+      {
+        method: 'DELETE',
+      }
+    ),
+  linkCatalogGroupsToCompanies: (
+    assuranceId: string,
+    payload: { groupIds: string[]; companyIds: string[] }
+  ) =>
+    apiRequest<{ ok: boolean; linkedCount: number; skippedCount: number }>(
+      `/api/catalog-entities/${encodeURIComponent(assuranceId)}/groups/link-companies`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
   // Documents
   getDocuments: (filters: Partial<SearchFilters>) => {
     const params = new URLSearchParams();
@@ -245,6 +321,21 @@ export const api = {
       body: form,
     });
   },
+
+  getScannerDevices: () =>
+    apiRequest<{
+      available: boolean;
+      devices: Array<{ id: string; label: string; source: 'sane' }>;
+      message?: string;
+    }>('/api/scanner/devices'),
+
+  scanFromDevice: (payload: { deviceId: string; resolution: 150 | 300 | 600; colorMode: 'Color' | 'Gray' | 'Lineart' }) =>
+    apiRequest<{ mimeType: string; dataBase64: string }>('/api/scanner/scan', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  downloadScannerExtension: () => fetchAuthenticatedBlob('/api/scanner/extension.zip'),
 
   updateDocument: (
     id: string,

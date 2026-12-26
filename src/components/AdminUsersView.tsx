@@ -41,15 +41,19 @@ const DOCUMENT_PERMISSION_META: PermissionMetaItem[] = [
     desc: 'Ajouter, numériser et éditer les métadonnées',
     subItems: [
       { key: 'uploadFiles', label: 'Téléverser des fichiers' },
-      { key: 'scanDocuments', label: 'Numériser (Photo / Scanner)' },
+      { key: 'scanDocuments', label: 'Numériser (Photo / Scanner navigateur)' },
       { key: 'editMetadata', label: 'Éditer les métadonnées' },
     ],
   },
   {
     key: 'download',
-    short: 'Téléch.',
-    label: 'Téléchargement',
-    desc: 'Sauvegarder les fichiers sur l’appareil',
+    short: 'Téléch./ZIP',
+    label: 'Téléchargement & Export',
+    desc: 'Sauvegarder les fichiers ou exporter l’arborescence en ZIP',
+    subItems: [
+      { key: 'downloadFiles', label: 'Télécharger des fichiers' },
+      { key: 'exportZip', label: 'Exporter l’archive complète (ZIP)' },
+    ],
   },
   {
     key: 'share',
@@ -81,7 +85,7 @@ const DOCUMENT_PERMISSION_META: PermissionMetaItem[] = [
     key: 'trashManage',
     short: 'Corbeille',
     label: 'Corbeille & Suppression',
-    desc: 'Supprimer, restaurer ou purger définitivement',
+    desc: 'Mettre documents, dossiers ou listes en corbeille, restaurer ou purger',
     subItems: [
       { key: 'trashPut', label: 'Mettre à la corbeille' },
       { key: 'trashRestore', label: 'Restaurer' },
@@ -95,44 +99,57 @@ const STRUCTURE_PERMISSION_META: PermissionMetaItem[] = [
     key: 'manageSites',
     short: 'Sites',
     label: 'Gestion des sites',
-    desc: 'Créer, renommer ou supprimer des sites',
+    desc: 'Créer, renommer ou mettre en corbeille des sites',
     subItems: [
       { key: 'siteCreate', label: 'Créer' },
       { key: 'siteRename', label: 'Renommer' },
-      { key: 'siteDelete', label: 'Supprimer' },
+      { key: 'siteDelete', label: 'Mettre en corbeille' },
     ],
   },
   {
     key: 'manageClassifications',
     short: 'Classeurs',
     label: 'Gestion des classeurs',
-    desc: 'Créer, renommer, changer le type (Assurance / Centre) ou supprimer',
+    desc: 'Créer, renommer, changer le type (Assurance / Centre) ou mettre en corbeille',
     subItems: [
       { key: 'classificationCreate', label: 'Créer' },
       { key: 'classificationEdit', label: 'Renommer / modifier' },
-      { key: 'classificationDelete', label: 'Supprimer' },
+      { key: 'classificationDelete', label: 'Mettre en corbeille' },
     ],
   },
   {
     key: 'managePeriods',
     short: 'Années/Mois',
     label: 'Gestion des années & mois',
-    desc: 'Créer, renommer ou supprimer les années et mois',
+    desc: 'Créer, renommer ou mettre en corbeille les années et mois',
     subItems: [
       { key: 'periodCreate', label: 'Créer' },
       { key: 'periodRename', label: 'Renommer' },
-      { key: 'periodDelete', label: 'Supprimer' },
+      { key: 'periodDelete', label: 'Mettre en corbeille' },
     ],
   },
   {
     key: 'manageEntities',
     short: 'Ass./Grp./Ctr.',
-    label: 'Gestion des assurances, groupes & centres',
-    desc: 'Créer, renommer ou supprimer les assurances, groupes et centres',
+    label: 'Dossiers mensuels (Assurances, Groupes & Centres)',
+    desc: 'Créer, renommer ou mettre en corbeille les dossiers dans les mois',
     subItems: [
       { key: 'entityCreate', label: 'Créer' },
       { key: 'entityRename', label: 'Renommer' },
-      { key: 'entityDelete', label: 'Supprimer' },
+      { key: 'entityDelete', label: 'Mettre en corbeille' },
+    ],
+  },
+  {
+    key: 'manageCatalog',
+    short: 'Référentiels',
+    label: 'Assurances, Groupes & Centres (Référentiels)',
+    desc: 'Gérer les listes réutilisables et les lier aux mois',
+    subItems: [
+      { key: 'catalogView', label: 'Consulter Assurances & Centres' },
+      { key: 'catalogManage', label: 'Ajouter / modifier Assurances & Centres' },
+      { key: 'catalogGroups', label: 'Gérer les groupes d’assurance' },
+      { key: 'catalogLink', label: 'Lier aux mois' },
+      { key: 'catalogDelete', label: 'Mettre en corbeille' },
     ],
   },
 ];
@@ -145,6 +162,8 @@ const ALL_TRUE_SUB_PERMS: UserSubPermissions = {
   uploadFiles: true,
   scanDocuments: true,
   editMetadata: true,
+  downloadFiles: true,
+  exportZip: true,
   shareCreate: true,
   shareRevoke: true,
   copyDocuments: true,
@@ -164,10 +183,15 @@ const ALL_TRUE_SUB_PERMS: UserSubPermissions = {
   entityCreate: true,
   entityRename: true,
   entityDelete: true,
+  catalogView: true,
+  catalogManage: true,
+  catalogGroups: true,
+  catalogLink: true,
+  catalogDelete: true,
 };
 
 function withDerivedStructure(
-  perms: Omit<UserPermissions, 'manageStructure'>
+  perms: Omit<UserPermissions, 'manageStructure' | 'sub'> & { sub?: Partial<UserSubPermissions> }
 ): UserPermissions {
   const existingSub = perms.sub;
   const sub = {} as UserSubPermissions;
@@ -184,13 +208,14 @@ function withDerivedStructure(
     manageClassifications: perms.manageClassifications,
     managePeriods: perms.managePeriods,
     manageEntities: perms.manageEntities,
+    manageCatalog: perms.manageCatalog,
   };
 
   for (const meta of ALL_PERMISSION_META) {
     if (!meta.subItems?.length) continue;
-    const hasAnyDefined = existingSub && meta.subItems.some((item) => existingSub[item.key] !== undefined);
     for (const item of meta.subItems) {
-      sub[item.key] = hasAnyDefined ? Boolean(existingSub[item.key]) : Boolean(perms[meta.key]);
+      const explicitVal = existingSub?.[item.key];
+      sub[item.key] = explicitVal !== undefined ? Boolean(explicitVal) : Boolean(perms[meta.key]);
     }
     resolvedParents[meta.key] = meta.subItems.some((item) => sub[item.key]);
   }
@@ -201,7 +226,8 @@ function withDerivedStructure(
       resolvedParents.manageSites ||
       resolvedParents.manageClassifications ||
       resolvedParents.managePeriods ||
-      resolvedParents.manageEntities,
+      resolvedParents.manageEntities ||
+      resolvedParents.manageCatalog,
     sub,
   };
 }
@@ -218,6 +244,11 @@ const DEFAULT_READER_PERMS: UserPermissions = withDerivedStructure({
   manageClassifications: false,
   managePeriods: false,
   manageEntities: false,
+  manageCatalog: false,
+  sub: {
+    downloadFiles: true,
+    exportZip: false,
+  },
 });
 
 const ALL_TRUE_PERMS: UserPermissions = withDerivedStructure({
@@ -232,6 +263,7 @@ const ALL_TRUE_PERMS: UserPermissions = withDerivedStructure({
   manageClassifications: true,
   managePeriods: true,
   manageEntities: true,
+  manageCatalog: true,
   sub: { ...ALL_TRUE_SUB_PERMS },
 });
 
@@ -639,7 +671,7 @@ export function AdminUsersView({
                     required
                     value={username}
                     onChange={(e) => setUsername(e.target.value)}
-                    placeholder="ex. m.dupont"
+                    placeholder="ex. dosso.lassina"
                     className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm font-medium text-zinc-950 dark:text-zinc-50"
                   />
                 </div>
@@ -650,7 +682,7 @@ export function AdminUsersView({
                     required
                     value={fullName}
                     onChange={(e) => setFullName(e.target.value)}
-                    placeholder="ex. Marc Dupont"
+                    placeholder="ex. Dosso Lassina"
                     className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm font-medium text-zinc-950 dark:text-zinc-50"
                   />
                 </div>
@@ -660,7 +692,7 @@ export function AdminUsersView({
                     type="text"
                     value={roleLabel}
                     onChange={(e) => setRoleLabel(e.target.value)}
-                    placeholder="ex. Comptable, Auditeur"
+                    placeholder="ex. Gestionnaire Santé, Comptable"
                     className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm font-medium text-zinc-950 dark:text-zinc-50"
                   />
                 </div>
@@ -802,6 +834,7 @@ export function AdminUsersView({
                                 manageClassifications: false,
                                 managePeriods: false,
                                 manageEntities: false,
+                                manageCatalog: false,
                               })
                             )
                           }
@@ -826,6 +859,16 @@ export function AdminUsersView({
                                 manageClassifications: false,
                                 managePeriods: false,
                                 manageEntities: false,
+                                manageCatalog: true,
+                                sub: {
+                                  downloadFiles: true,
+                                  exportZip: false,
+                                  catalogView: true,
+                                  catalogManage: false,
+                                  catalogGroups: false,
+                                  catalogLink: true,
+                                  catalogDelete: false,
+                                },
                               })
                             )
                           }
@@ -850,6 +893,12 @@ export function AdminUsersView({
                                 manageClassifications: false,
                                 managePeriods: true,
                                 manageEntities: true,
+                                manageCatalog: true,
+                                sub: {
+                                  trashPut: true,
+                                  trashRestore: true,
+                                  trashPurge: false,
+                                },
                               })
                             )
                           }
@@ -886,10 +935,10 @@ export function AdminUsersView({
                       </div>
                     </div>
 
-                    {/* Arborescence structure actions */}
+                    {/* Arborescence & Référentiels structure actions */}
                     <div className="space-y-2">
                       <p className="text-[11px] font-bold uppercase tracking-wider text-zinc-600 dark:text-zinc-400">
-                        Arborescence (Sites, Classeurs, Périodes & Entités)
+                        Arborescence & Référentiels (Sites, Classeurs, Périodes, Listes)
                       </p>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                         {STRUCTURE_PERMISSION_META.map((item) => (

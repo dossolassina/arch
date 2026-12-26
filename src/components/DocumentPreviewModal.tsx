@@ -81,8 +81,8 @@ export function DocumentPreviewModal({
   const [saving, setSaving] = useState(false);
   const [printing, setPrinting] = useState(false);
 
-  const canDownload = user.isAdmin || user.permissions.download;
-  const canShare = user.isAdmin || user.permissions.share;
+  const canDownload = hasSubPermission(user, 'download', 'downloadFiles');
+  const canShare = hasSubPermission(user, 'share', 'shareCreate');
   const canPrint = user.isAdmin || user.permissions.print;
   const canCopy = hasSubPermission(user, 'moveCopy', 'copyDocuments');
   const canMove = hasSubPermission(user, 'moveCopy', 'moveDocuments');

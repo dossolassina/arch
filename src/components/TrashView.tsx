@@ -10,6 +10,7 @@ import {
   RotateCcw,
   Square,
   Tag,
+  Trash,
   Trash2,
   User,
 } from 'lucide-react';
@@ -37,6 +38,8 @@ const KIND_FALLBACK_LABEL: Record<TrashItemKind, string> = {
   sub_company: 'Groupe / Centre',
   user: 'Utilisateur',
   document_type: 'Catégorie',
+  catalog_entity: 'Référentiel',
+  catalog_group: 'Groupe d’assurance',
 };
 
 function renderItemIcon(kind: TrashItemKind, color?: string) {
@@ -48,6 +51,8 @@ function renderItemIcon(kind: TrashItemKind, color?: string) {
     case 'month':
     case 'company':
     case 'sub_company':
+    case 'catalog_entity':
+    case 'catalog_group':
       return <Folder className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />;
     case 'user':
       return <User className="w-4 h-4 shrink-0 text-zinc-600 dark:text-zinc-300" />;
@@ -223,7 +228,7 @@ export function TrashView({ user, refreshTick, onRefreshAll, onPreviewDocument, 
           </div>
         ) : items.length === 0 ? (
           <div className="p-14 text-center space-y-2">
-            <Trash2 className="w-9 h-9 mx-auto text-red-600 dark:text-red-400" />
+            <Trash className="w-9 h-9 mx-auto text-emerald-600 dark:text-emerald-400" />
             <h2 className="font-display text-base font-bold text-zinc-950 dark:text-zinc-50">
               La corbeille est vide
             </h2>

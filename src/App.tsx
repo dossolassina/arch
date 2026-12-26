@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Clipboard,
@@ -6,8 +6,9 @@ import {
   Info,
   Menu,
   Moon,
+  Palette,
   Power,
-  Search,
+  RotateCcw,
   Sun,
   Trash2,
   X,
@@ -15,6 +16,7 @@ import {
 } from 'lucide-react';
 import type {
   BrandSettings,
+  CatalogEntity,
   ClassificationType,
   ClipboardState,
   DashboardStats,
@@ -36,6 +38,7 @@ import { SidebarTree, type ActiveNavView } from './components/SidebarTree.tsx';
 import { DashboardView } from './components/DashboardView.tsx';
 import { ExplorerView } from './components/ExplorerView.tsx';
 import { SearchView } from './components/SearchView.tsx';
+import { CatalogEntitiesView } from './components/CatalogEntitiesView.tsx';
 import { TrashView } from './components/TrashView.tsx';
 import { AdminUsersView } from './components/AdminUsersView.tsx';
 import { AdminBrandView } from './components/AdminBrandView.tsx';
@@ -60,6 +63,14 @@ const DEFAULT_BRAND: BrandSettings = {
     'Accédez à votre espace sécurisé de gestion électronique de documents et d’archivage multi-classeurs.',
   footerLegalText: `© ${new Date().getFullYear()} Arch — Gestion Électronique de Documents. Tous droits réservés.`,
 };
+
+const USER_COLOR_PRESETS = [
+  { name: 'Bleu Institutionnel', primary: '#16428B', secondary: '#111827' },
+  { name: 'Vert Forêt', primary: '#0F6B4E', secondary: '#0C2D24' },
+  { name: 'Anthracite', primary: '#27272A', secondary: '#09090B' },
+  { name: 'Bordeaux', primary: '#881337', secondary: '#1C1917' },
+  { name: 'Bleu Pétrole', primary: '#0F5C73', secondary: '#0E2431' },
+];
 
 export default function App() {
   const shareMatch = window.location.pathname.match(/^\/share\/([^/]+)$/);
@@ -133,6 +144,7 @@ function ArchApp() {
   const [sites, setSites] = useState<GedSite[]>([]);
   const [classifications, setClassifications] = useState<GedClassification[]>([]);
   const [tree, setTree] = useState<YearNode[]>([]);
+  const [catalogEntities, setCatalogEntities] = useState<CatalogEntity[]>([]);
   const [stats, setStats] = useState<DashboardStats | null>(null);
   const [loadingDash, setLoadingDash] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
@@ -141,6 +153,9 @@ function ArchApp() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
   const userMenuRef = useRef<HTMLDivElement | null>(null);
+  const [palettePrimary, setPalettePrimary] = useState(brand.primaryColor);
+  const [paletteSecondary, setPaletteSecondary] = useState(brand.secondaryColor);
+  const [savingPalette, setSavingPalette] = useState(false);
   const [globalQuery, setGlobalQuery] = useState('');
 
   // Clipboard & Modals
@@ -220,22 +235,39 @@ function ArchApp() {
     };
   }, []);
 
+  const effectiveBrand = useMemo<BrandSettings>(
+    () => ({
+      ...brand,
+      primaryColor: user?.preferredPrimaryColor || brand.primaryColor,
+      secondaryColor: user?.preferredSecondaryColor || brand.secondaryColor,
+    }),
+    [brand, user?.preferredPrimaryColor, user?.preferredSecondaryColor]
+  );
+
+  // Sync local palette pickers when active colors change
+  useEffect(() => {
+    setPalettePrimary(effectiveBrand.primaryColor);
+    setPaletteSecondary(effectiveBrand.secondaryColor);
+  }, [effectiveBrand.primaryColor, effectiveBrand.secondaryColor]);
+
   // Keep white-label theme synchronized
   useEffect(() => {
-    applyWhiteLabelTheme(brand, localThemeOverride);
-  }, [brand, localThemeOverride]);
+    applyWhiteLabelTheme(effectiveBrand, localThemeOverride);
+  }, [effectiveBrand, localThemeOverride]);
 
   const refreshWorkspace = useCallback(async () => {
     setLoadingDash(true);
     try {
-      const [treeRes, dashRes, publicRes] = await Promise.all([
+      const [treeRes, dashRes, publicRes, catalogRes] = await Promise.all([
         api.getTree(),
         api.getDashboard(),
         api.getPublicBrand(),
+        api.getCatalogEntities(),
       ]);
       setSites(treeRes.sites || []);
       setClassifications(treeRes.classifications || []);
       setTree(treeRes.tree);
+      setCatalogEntities(catalogRes.entities || []);
       setStats(dashRes);
       if (publicRes?.documentTypes) {
         setDocumentTypes(publicRes.documentTypes);
@@ -444,8 +476,40 @@ function ArchApp() {
     );
   }
 
-  const isSuperAdmin = user.username === 'administrateur' || user.roleLabel === 'Super Administrateur';
-  const canExportZip = isSuperAdmin;
+  const handleApplyPalette = async (primary: string, secondary: string) => {
+    if (!/^#[0-9a-fA-F]{6}$/.test(primary) || !/^#[0-9a-fA-F]{6}$/.test(secondary)) {
+      addToast('error', 'Veuillez saisir des codes couleur hexadécimaux valides (ex. #16428B).');
+      return;
+    }
+    setSavingPalette(true);
+    try {
+      const res = await api.updateUserPalette({ primaryColor: primary, secondaryColor: secondary });
+      setUser(res.user);
+      setBrand(res.brand);
+      addToast('success', 'Palette de couleurs mise à jour.');
+    } catch (err: any) {
+      addToast('error', err?.message || 'Impossible de mettre à jour la palette.');
+    } finally {
+      setSavingPalette(false);
+    }
+  };
+
+  const handleResetPalette = async () => {
+    setSavingPalette(true);
+    try {
+      const res = await api.updateUserPalette({ reset: true });
+      setUser(res.user);
+      setBrand(res.brand);
+      addToast('info', 'Palette réinitialisée aux couleurs par défaut.');
+    } catch (err: any) {
+      addToast('error', err?.message || 'Réinitialisation impossible.');
+    } finally {
+      setSavingPalette(false);
+    }
+  };
+
+  const canExportZip =
+    hasSubPermission(user, 'download', 'exportZip') && hasSubPermission(user, 'read', 'readBrowse');
   const openPreviewDocument = (doc: DocumentRecord) => {
     if (!hasSubPermission(user, 'read', 'readPreview')) {
       addToast('error', 'Action non autorisée : votre compte ne dispose pas du droit de prévisualisation.');
@@ -458,7 +522,7 @@ function ArchApp() {
     <div className="min-h-screen flex bg-[#F2F3F5] dark:bg-[#101216] text-zinc-950 dark:text-zinc-50">
       {/* Sidebar Tree (Sticky desktop + Mobile Drawer) */}
       <SidebarTree
-        brand={brand}
+        brand={effectiveBrand}
         user={user}
         sites={sites}
         classifications={classifications}
@@ -486,7 +550,7 @@ function ArchApp() {
       <div className="flex-1 min-w-0 flex flex-col min-h-screen">
         {/* Global Top Header */}
         <header className="sticky top-0 z-30 h-16 px-4 sm:px-6 bg-white dark:bg-[#161920] border-b border-zinc-300 dark:border-zinc-800 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3 flex-1 min-w-0 max-w-xl">
+          <div className="flex items-center gap-3">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
@@ -495,25 +559,6 @@ function ArchApp() {
             >
               <Menu className="w-5 h-5" />
             </button>
-
-            {/* Real-time Global Search */}
-            <div className="relative flex-1 min-w-0">
-              <Search className="w-4 h-4 text-zinc-600 dark:text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                type="search"
-                value={globalQuery}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  setGlobalQuery(val);
-                  if (val.trim().length > 0 && activeView.kind !== 'search') {
-                    setActiveView({ kind: 'search' });
-                  }
-                }}
-                placeholder="Rechercher un document, une note, une entreprise..."
-                aria-label="Recherche globale"
-                className="w-full pl-9 pr-3 py-2 rounded-md border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 text-sm font-medium text-zinc-950 dark:text-zinc-50 placeholder:text-zinc-500 dark:placeholder:text-zinc-400 focus:outline-none focus:border-zinc-900 dark:focus:border-zinc-300 transition-colors"
-              />
-            </div>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
@@ -562,7 +607,7 @@ function ArchApp() {
               {userMenuOpen && (
                 <div
                   role="menu"
-                  className="absolute right-0 mt-2 w-60 rounded-lg bg-white dark:bg-[#161920] border border-zinc-300 dark:border-zinc-700 shadow-xl px-3 py-2.5 z-50"
+                  className="absolute right-0 mt-2 w-72 rounded-lg bg-white dark:bg-[#161920] border border-zinc-300 dark:border-zinc-700 shadow-xl p-3.5 space-y-3 z-50"
                 >
                   <div className="flex items-center justify-between gap-2.5">
                     <div className="min-w-0">
@@ -581,6 +626,113 @@ function ArchApp() {
                     >
                       <Power className="w-4 h-4" />
                     </button>
+                  </div>
+
+                  {/* Palette de couleurs de personnalisation */}
+                  <div className="pt-3 border-t border-zinc-200 dark:border-zinc-800 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-zinc-800 dark:text-zinc-200 inline-flex items-center gap-1.5">
+                        <Palette className="w-3.5 h-3.5 text-brand shrink-0" />
+                        <span>Palette de couleurs</span>
+                      </span>
+                      {(user.preferredPrimaryColor || effectiveBrand.primaryColor !== '#16428B') && (
+                        <button
+                          type="button"
+                          disabled={savingPalette}
+                          onClick={handleResetPalette}
+                          title="Rétablir les couleurs par défaut"
+                          className="inline-flex items-center gap-1 text-[11px] font-semibold text-zinc-600 dark:text-zinc-400 hover:text-zinc-950 dark:hover:text-zinc-100 cursor-pointer disabled:opacity-50"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>Défaut</span>
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      {USER_COLOR_PRESETS.map((p) => {
+                        const selected =
+                          palettePrimary.toLowerCase() === p.primary.toLowerCase() &&
+                          paletteSecondary.toLowerCase() === p.secondary.toLowerCase();
+                        return (
+                          <button
+                            key={p.name}
+                            type="button"
+                            disabled={savingPalette}
+                            title={p.name}
+                            aria-label={`Appliquer la palette ${p.name}`}
+                            onClick={() => {
+                              setPalettePrimary(p.primary);
+                              setPaletteSecondary(p.secondary);
+                              handleApplyPalette(p.primary, p.secondary);
+                            }}
+                            className={`w-6 h-6 rounded-full border-2 cursor-pointer transition-transform hover:scale-105 disabled:opacity-50 ${
+                              selected
+                                ? 'border-zinc-950 dark:border-white ring-2 ring-brand/40'
+                                : 'border-white dark:border-zinc-800 shadow-xs'
+                            }`}
+                            style={{ backgroundColor: p.primary }}
+                          />
+                        );
+                      })}
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className="space-y-1">
+                        <label className="block text-[11px] font-semibold text-zinc-700 dark:text-zinc-300">
+                          Principale
+                        </label>
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="color"
+                            value={/^#[0-9a-fA-F]{6}$/.test(palettePrimary) ? palettePrimary : '#16428B'}
+                            onChange={(e) => setPalettePrimary(e.target.value)}
+                            aria-label="Couleur principale"
+                            className="h-7 w-7 rounded cursor-pointer border border-zinc-400 dark:border-zinc-600 bg-transparent shrink-0"
+                          />
+                          <input
+                            type="text"
+                            value={palettePrimary}
+                            onChange={(e) => setPalettePrimary(e.target.value)}
+                            aria-label="Code couleur principale"
+                            className="w-full min-w-0 px-1.5 py-1 rounded border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 font-mono-tabular text-[11px] font-medium text-zinc-950 dark:text-zinc-50"
+                          />
+                        </div>
+                      </div>
+                      <div className="space-y-1">
+                        <label className="block text-[11px] font-semibold text-zinc-700 dark:text-zinc-300">
+                          Secondaire
+                        </label>
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="color"
+                            value={/^#[0-9a-fA-F]{6}$/.test(paletteSecondary) ? paletteSecondary : '#101216'}
+                            onChange={(e) => setPaletteSecondary(e.target.value)}
+                            aria-label="Couleur secondaire"
+                            className="h-7 w-7 rounded cursor-pointer border border-zinc-400 dark:border-zinc-600 bg-transparent shrink-0"
+                          />
+                          <input
+                            type="text"
+                            value={paletteSecondary}
+                            onChange={(e) => setPaletteSecondary(e.target.value)}
+                            aria-label="Code couleur secondaire"
+                            className="w-full min-w-0 px-1.5 py-1 rounded border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 font-mono-tabular text-[11px] font-medium text-zinc-950 dark:text-zinc-50"
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    {(palettePrimary.toLowerCase() !== effectiveBrand.primaryColor.toLowerCase() ||
+                      paletteSecondary.toLowerCase() !== effectiveBrand.secondaryColor.toLowerCase()) && (
+                      <button
+                        type="button"
+                        disabled={savingPalette}
+                        onClick={() => handleApplyPalette(palettePrimary, paletteSecondary)}
+                        className="w-full py-1.5 px-3 rounded-md text-xs font-semibold text-white bg-brand hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                      >
+                        {savingPalette ? 'Application...' : 'Appliquer ces couleurs'}
+                      </button>
+                    )}
                   </div>
                 </div>
               )}
@@ -608,7 +760,7 @@ function ArchApp() {
               loading={loadingDash}
               tree={tree}
               refreshTick={refreshTick}
-              brand={brand}
+              brand={effectiveBrand}
               onOpenSite={(siteId) => setActiveView({ kind: 'explorer', level: 'site', id: siteId })}
               onOpenSubCompany={(subId) => setActiveView({ kind: 'explorer', level: 'sub_company', id: subId })}
               onPreviewDocument={openPreviewDocument}
@@ -622,6 +774,7 @@ function ArchApp() {
               sites={sites}
               classifications={classifications}
               tree={tree}
+              catalogEntities={catalogEntities}
               level={activeView.level}
               nodeId={activeView.id}
               user={user}
@@ -629,6 +782,10 @@ function ArchApp() {
               clipboard={clipboard}
               refreshTick={refreshTick}
               onNavigateLevel={(lvl, id) => setActiveView({ kind: 'explorer', level: lvl, id })}
+              onQuickCreateSite={() => {
+                setQuickSiteInput('');
+                setQuickSiteOpen(true);
+              }}
               onQuickCreateClassification={(siteId) => openQuickCreateClassification(siteId)}
               onRefreshAll={refreshWorkspace}
               onOpenUpload={(subCompanyId, pathLabel, droppedFiles) =>
@@ -660,6 +817,32 @@ function ArchApp() {
             />
           )}
 
+          {activeView.kind === 'catalog_assurances' && (
+            <CatalogEntitiesView
+              mode="assurance"
+              user={user}
+              sites={sites}
+              classifications={classifications}
+              entities={catalogEntities.filter((e) => e.entityType === 'assurance')}
+              loading={loadingDash && catalogEntities.length === 0}
+              onRefreshAll={refreshWorkspace}
+              onToast={addToast}
+            />
+          )}
+
+          {activeView.kind === 'catalog_centres' && (
+            <CatalogEntitiesView
+              mode="centre"
+              user={user}
+              sites={sites}
+              classifications={classifications}
+              entities={catalogEntities.filter((e) => e.entityType === 'centre')}
+              loading={loadingDash && catalogEntities.length === 0}
+              onRefreshAll={refreshWorkspace}
+              onToast={addToast}
+            />
+          )}
+
           {activeView.kind === 'trash' && (
             <TrashView
               user={user}
@@ -682,7 +865,7 @@ function ArchApp() {
 
           {activeView.kind === 'admin_brand' && user.isAdmin && (
             <AdminBrandView
-              brand={brand}
+              brand={effectiveBrand}
               documentTypes={documentTypes}
               sites={sites}
               classifications={classifications}
@@ -696,6 +879,13 @@ function ArchApp() {
                 refreshWorkspace();
               }}
               onStructureUpdated={refreshWorkspace}
+              onSystemReset={() =>
+                setUser((prev) =>
+                  prev
+                    ? { ...prev, preferredPrimaryColor: null, preferredSecondaryColor: null }
+                    : prev
+                )
+              }
               onToast={addToast}
             />
           )}
@@ -705,8 +895,8 @@ function ArchApp() {
 
         {/* Fixed white-label footer aligned with sidebar bottom bar */}
         <footer className="sticky bottom-0 z-20 min-h-14 sm:h-14 px-4 sm:px-6 py-2 sm:py-0 border-t border-zinc-300 dark:border-zinc-800 bg-white dark:bg-[#161920] text-xs font-medium text-zinc-700 dark:text-zinc-300 flex flex-col sm:flex-row items-center justify-between gap-1 sm:gap-2 shrink-0">
-          <span className="font-mono-tabular">{formatFooterLegalText(brand.footerLegalText)}</span>
-          <span className="font-semibold text-zinc-900 dark:text-zinc-100">{brand.appName}</span>
+          <span className="font-mono-tabular">{formatFooterLegalText(effectiveBrand.footerLegalText)}</span>
+          <span className="font-semibold text-zinc-900 dark:text-zinc-100">{effectiveBrand.appName}</span>
         </footer>
       </div>
 
@@ -887,7 +1077,7 @@ function ArchApp() {
               onKeyDown={(e) => {
                 if (e.key === 'Enter') handleCreateQuickSite();
               }}
-              placeholder="ex. Siège, Agence Nord, Site Principal"
+              placeholder="ex. Siège Plateau Abidjan, Antenne Bouaké, Site San-Pédro"
               className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
             />
             <div className="flex justify-end gap-2">
@@ -933,7 +1123,7 @@ function ArchApp() {
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') handleCreateQuickClassification();
                   }}
-                  placeholder="ex. Archives RH, Direction Juridique"
+                  placeholder="ex. Archives RH Abidjan, Direction Juridique Plateau"
                   className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
                 />
               </div>

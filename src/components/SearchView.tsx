@@ -206,7 +206,7 @@ export function SearchView({
     });
   };
 
-  const canDownload = user.isAdmin || user.permissions.download;
+  const canDownload = hasSubPermission(user, 'download', 'downloadFiles');
   const canPreview = hasSubPermission(user, 'read', 'readPreview');
 
   return (
@@ -282,168 +282,178 @@ export function SearchView({
           </div>
         )}
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-          <div className="space-y-1">
-            <label className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">Classeur</label>
-            <select
-              value={filters.classificationId || ''}
-              onChange={(e) =>
-                setFilters((f) => ({
-                  ...f,
-                  classificationId: e.target.value,
-                  yearId: '',
-                  monthId: '',
-                  companyId: '',
-                  subCompanyId: '',
-                }))
-              }
-              className="w-full px-3 py-2 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-[13px] font-medium text-zinc-950 dark:text-zinc-100"
-            >
-              <option value="">Tous les classeurs</option>
-              {classificationOptions.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name}
-                </option>
-              ))}
-            </select>
+        <div className="space-y-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="space-y-1 min-w-0">
+              <label className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">Classeur</label>
+              <select
+                value={filters.classificationId || ''}
+                onChange={(e) =>
+                  setFilters((f) => ({
+                    ...f,
+                    classificationId: e.target.value,
+                    yearId: '',
+                    monthId: '',
+                    companyId: '',
+                    subCompanyId: '',
+                  }))
+                }
+                className="w-full px-3 py-2 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-[13px] font-medium text-zinc-950 dark:text-zinc-100"
+              >
+                <option value="">Tous les classeurs</option>
+                {classificationOptions.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="space-y-1 min-w-0">
+              <label className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">Année</label>
+              <select
+                value={filters.yearId}
+                onChange={(e) =>
+                  setFilters((f) => ({
+                    ...f,
+                    yearId: e.target.value,
+                    monthId: '',
+                    companyId: '',
+                    subCompanyId: '',
+                  }))
+                }
+                className="w-full px-3 py-2 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-[13px] font-medium text-zinc-950 dark:text-zinc-100"
+              >
+                <option value="">Toutes les années</option>
+                {years.map((y) => (
+                  <option key={y.id} value={y.id}>
+                    {y.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="space-y-1 min-w-0">
+              <label className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">Mois</label>
+              <select
+                value={filters.monthId}
+                onChange={(e) =>
+                  setFilters((f) => ({
+                    ...f,
+                    monthId: e.target.value,
+                    companyId: '',
+                    subCompanyId: '',
+                  }))
+                }
+                className="w-full px-3 py-2 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-[13px] font-medium text-zinc-950 dark:text-zinc-100"
+              >
+                <option value="">Tous les mois</option>
+                {months.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="space-y-1 min-w-0">
+              <label className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">Assurance</label>
+              <select
+                value={selectedIsCentre ? '' : filters.companyId}
+                disabled={selectedIsCentre}
+                onChange={(e) =>
+                  setFilters((f) => ({
+                    ...f,
+                    companyId: e.target.value,
+                    subCompanyId: '',
+                  }))
+                }
+                className="w-full px-3 py-2 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-[13px] font-medium text-zinc-950 dark:text-zinc-100 disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                <option value="">{selectedIsCentre ? 'Non applicable' : 'Toutes les assurances'}</option>
+                {companies.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
 
-          <div className="space-y-1">
-            <label className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">Année</label>
-            <select
-              value={filters.yearId}
-              onChange={(e) =>
-                setFilters((f) => ({
-                  ...f,
-                  yearId: e.target.value,
-                  monthId: '',
-                  companyId: '',
-                  subCompanyId: '',
-                }))
-              }
-              className="w-full px-3 py-2 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-[13px] font-medium text-zinc-950 dark:text-zinc-100"
-            >
-              <option value="">Toutes les années</option>
-              {years.map((y) => (
-                <option key={y.id} value={y.id}>
-                  {y.label}
-                </option>
-              ))}
-            </select>
-          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,0.8fr)_minmax(276px,1.9fr)] gap-3">
+            <div className="space-y-1 min-w-0">
+              <label className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+                {selectedIsCentre ? 'Centre' : 'Groupe / Centre'}
+              </label>
+              <select
+                value={filters.subCompanyId}
+                onChange={(e) => setFilters((f) => ({ ...f, subCompanyId: e.target.value }))}
+                className="w-full px-3 py-2 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-[13px] font-medium text-zinc-950 dark:text-zinc-100"
+              >
+                <option value="">{selectedIsCentre ? 'Tous les centres' : 'Tous les groupes / centres'}</option>
+                {subCompanies.map((sc) => (
+                  <option key={sc.id} value={sc.id}>
+                    {sc.name}
+                  </option>
+                ))}
+              </select>
+            </div>
 
-          <div className="space-y-1">
-            <label className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">Mois</label>
-            <select
-              value={filters.monthId}
-              onChange={(e) =>
-                setFilters((f) => ({
-                  ...f,
-                  monthId: e.target.value,
-                  companyId: '',
-                  subCompanyId: '',
-                }))
-              }
-              className="w-full px-3 py-2 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-[13px] font-medium text-zinc-950 dark:text-zinc-100"
-            >
-              <option value="">Tous les mois</option>
-              {months.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.label}
-                </option>
-              ))}
-            </select>
-          </div>
+            <div className="space-y-1 min-w-0">
+              <label className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">Type de document</label>
+              <select
+                value={filters.documentTypeId}
+                onChange={(e) => setFilters((f) => ({ ...f, documentTypeId: e.target.value }))}
+                className="w-full px-3 py-2 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-[13px] font-medium text-zinc-950 dark:text-zinc-100"
+              >
+                <option value="">Tous les types</option>
+                {documentTypes.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.label}
+                  </option>
+                ))}
+              </select>
+            </div>
 
-          <div className="space-y-1">
-            <label className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">Assurance</label>
-            <select
-              value={selectedIsCentre ? '' : filters.companyId}
-              disabled={selectedIsCentre}
-              onChange={(e) =>
-                setFilters((f) => ({
-                  ...f,
-                  companyId: e.target.value,
-                  subCompanyId: '',
-                }))
-              }
-              className="w-full px-3 py-2 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-[13px] font-medium text-zinc-950 dark:text-zinc-100 disabled:opacity-50 disabled:cursor-not-allowed"
-            >
-              <option value="">{selectedIsCentre ? 'Non applicable' : 'Toutes les assurances'}</option>
-              {companies.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name}
-                </option>
-              ))}
-            </select>
-          </div>
+            <div className="space-y-1 min-w-0 sm:col-span-2 lg:col-span-1">
+              <label className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">Format</label>
+              <select
+                value={filters.format}
+                onChange={(e) => setFilters((f) => ({ ...f, format: e.target.value as '' | DocumentFormat }))}
+                className="w-full px-3 py-2 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-[13px] font-medium text-zinc-950 dark:text-zinc-100"
+              >
+                <option value="">Tous les formats</option>
+                <option value="pdf">PDF</option>
+                <option value="image">Image</option>
+                <option value="text">Texte / Word</option>
+              </select>
+            </div>
 
-          <div className="space-y-1">
-            <label className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
-              {selectedIsCentre ? 'Centre' : 'Groupe / Centre'}
-            </label>
-            <select
-              value={filters.subCompanyId}
-              onChange={(e) => setFilters((f) => ({ ...f, subCompanyId: e.target.value }))}
-              className="w-full px-3 py-2 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-[13px] font-medium text-zinc-950 dark:text-zinc-100"
-            >
-              <option value="">{selectedIsCentre ? 'Tous les centres' : 'Tous les groupes / centres'}</option>
-              {subCompanies.map((sc) => (
-                <option key={sc.id} value={sc.id}>
-                  {sc.name}
-                </option>
-              ))}
-            </select>
-          </div>
+            <div className="grid grid-cols-2 gap-2 min-w-0 sm:col-span-2 lg:col-span-1">
+              <div className="space-y-1 min-w-0">
+                <label className="text-xs font-semibold text-zinc-800 dark:text-zinc-200 whitespace-nowrap">
+                  Date début
+                </label>
+                <input
+                  type="date"
+                  value={filters.dateFrom}
+                  onChange={(e) => setFilters((f) => ({ ...f, dateFrom: e.target.value }))}
+                  className="w-full min-w-0 px-2 py-1.5 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-xs sm:text-[13px] font-mono-tabular font-medium text-zinc-950 dark:text-zinc-100"
+                />
+              </div>
 
-          <div className="space-y-1">
-            <label className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">Type de document</label>
-            <select
-              value={filters.documentTypeId}
-              onChange={(e) => setFilters((f) => ({ ...f, documentTypeId: e.target.value }))}
-              className="w-full px-3 py-2 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-[13px] font-medium text-zinc-950 dark:text-zinc-100"
-            >
-              <option value="">Tous les types</option>
-              {documentTypes.map((t) => (
-                <option key={t.id} value={t.id}>
-                  {t.label}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="space-y-1">
-            <label className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">Format</label>
-            <select
-              value={filters.format}
-              onChange={(e) => setFilters((f) => ({ ...f, format: e.target.value as '' | DocumentFormat }))}
-              className="w-full px-3 py-2 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-[13px] font-medium text-zinc-950 dark:text-zinc-100"
-            >
-              <option value="">Tous les formats</option>
-              <option value="pdf">PDF</option>
-              <option value="image">Image</option>
-              <option value="text">Texte / Word</option>
-            </select>
-          </div>
-
-          <div className="space-y-1">
-            <label className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">Date début</label>
-            <input
-              type="date"
-              value={filters.dateFrom}
-              onChange={(e) => setFilters((f) => ({ ...f, dateFrom: e.target.value }))}
-              className="w-full px-3 py-1.5 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-[13px] font-mono-tabular font-medium text-zinc-950 dark:text-zinc-100"
-            />
-          </div>
-
-          <div className="space-y-1">
-            <label className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">Date fin</label>
-            <input
-              type="date"
-              value={filters.dateTo}
-              onChange={(e) => setFilters((f) => ({ ...f, dateTo: e.target.value }))}
-              className="w-full px-3 py-1.5 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-[13px] font-mono-tabular font-medium text-zinc-950 dark:text-zinc-100"
-            />
+              <div className="space-y-1 min-w-0">
+                <label className="text-xs font-semibold text-zinc-800 dark:text-zinc-200 whitespace-nowrap">
+                  Date fin
+                </label>
+                <input
+                  type="date"
+                  value={filters.dateTo}
+                  onChange={(e) => setFilters((f) => ({ ...f, dateTo: e.target.value }))}
+                  className="w-full min-w-0 px-2 py-1.5 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-xs sm:text-[13px] font-mono-tabular font-medium text-zinc-950 dark:text-zinc-100"
+                />
+              </div>
+            </div>
           </div>
         </div>
       </div>

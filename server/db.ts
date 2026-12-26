@@ -61,6 +61,7 @@ fs.mkdirSync(BRAND_DIR, { recursive: true });
 
 export const db = new Database(DB_PATH);
 db.pragma('journal_mode = WAL');
+db.pragma('busy_timeout = 5000');
 db.pragma('foreign_keys = ON');
 
 export function hashPassword(password: string): string {
@@ -89,6 +90,8 @@ export const ALL_SUB_PERMISSIONS: UserSubPermissions = {
   uploadFiles: true,
   scanDocuments: true,
   editMetadata: true,
+  downloadFiles: true,
+  exportZip: true,
   shareCreate: true,
   shareRevoke: true,
   copyDocuments: true,
@@ -108,6 +111,11 @@ export const ALL_SUB_PERMISSIONS: UserSubPermissions = {
   entityCreate: true,
   entityRename: true,
   entityDelete: true,
+  catalogView: true,
+  catalogManage: true,
+  catalogGroups: true,
+  catalogLink: true,
+  catalogDelete: true,
 };
 
 export const ALL_PERMISSIONS: UserPermissions = {
@@ -122,6 +130,7 @@ export const ALL_PERMISSIONS: UserPermissions = {
   manageClassifications: true,
   managePeriods: true,
   manageEntities: true,
+  manageCatalog: true,
   manageStructure: true,
   sub: { ...ALL_SUB_PERMISSIONS },
 };
@@ -161,6 +170,8 @@ export function normalizeUserPermissions(raw: unknown): UserPermissions {
   const baseManageClassifications = hasGranularStructure ? Boolean(parsed.manageClassifications) : legacyStructure;
   const baseManagePeriods = hasGranularStructure ? Boolean(parsed.managePeriods) : legacyStructure;
   const baseManageEntities = hasGranularStructure ? Boolean(parsed.manageEntities) : legacyStructure;
+  const baseManageCatalog =
+    parsed.manageCatalog !== undefined ? Boolean(parsed.manageCatalog) : baseManageEntities;
 
   const readGroup = resolveGroupSub(rawSub, Boolean(parsed.read), ['readBrowse', 'readPreview']);
   const uploadGroup = resolveGroupSub(rawSub, Boolean(parsed.uploadScan), [
@@ -168,6 +179,7 @@ export function normalizeUserPermissions(raw: unknown): UserPermissions {
     'scanDocuments',
     'editMetadata',
   ]);
+  const downloadGroup = resolveGroupSub(rawSub, Boolean(parsed.download), ['downloadFiles', 'exportZip']);
   const shareGroup = resolveGroupSub(rawSub, Boolean(parsed.share), ['shareCreate', 'shareRevoke']);
   const moveCopyGroup = resolveGroupSub(rawSub, Boolean(parsed.moveCopy), ['copyDocuments', 'moveDocuments']);
   const trashGroup = resolveGroupSub(rawSub, Boolean(parsed.trashManage), [
@@ -183,10 +195,18 @@ export function normalizeUserPermissions(raw: unknown): UserPermissions {
   ]);
   const periodsGroup = resolveGroupSub(rawSub, baseManagePeriods, ['periodCreate', 'periodRename', 'periodDelete']);
   const entitiesGroup = resolveGroupSub(rawSub, baseManageEntities, ['entityCreate', 'entityRename', 'entityDelete']);
+  const catalogGroup = resolveGroupSub(rawSub, baseManageCatalog, [
+    'catalogView',
+    'catalogManage',
+    'catalogGroups',
+    'catalogLink',
+    'catalogDelete',
+  ]);
 
   const sub: UserSubPermissions = {
     ...readGroup.values,
     ...uploadGroup.values,
+    ...downloadGroup.values,
     ...shareGroup.values,
     ...moveCopyGroup.values,
     ...trashGroup.values,
@@ -194,12 +214,13 @@ export function normalizeUserPermissions(raw: unknown): UserPermissions {
     ...clsGroup.values,
     ...periodsGroup.values,
     ...entitiesGroup.values,
+    ...catalogGroup.values,
   };
 
   return {
     read: readGroup.parent,
     uploadScan: uploadGroup.parent,
-    download: Boolean(parsed.download),
+    download: downloadGroup.parent,
     share: shareGroup.parent,
     print: Boolean(parsed.print),
     moveCopy: moveCopyGroup.parent,
@@ -208,7 +229,13 @@ export function normalizeUserPermissions(raw: unknown): UserPermissions {
     manageClassifications: clsGroup.parent,
     managePeriods: periodsGroup.parent,
     manageEntities: entitiesGroup.parent,
-    manageStructure: sitesGroup.parent || clsGroup.parent || periodsGroup.parent || entitiesGroup.parent,
+    manageCatalog: catalogGroup.parent,
+    manageStructure:
+      sitesGroup.parent ||
+      clsGroup.parent ||
+      periodsGroup.parent ||
+      entitiesGroup.parent ||
+      catalogGroup.parent,
     sub,
   };
 }
@@ -244,6 +271,8 @@ export function parseUserRow(row: any): UserProfile {
     allowedClassificationIds: safeJsonArray(row.allowed_classification_ids_json),
     allowedCompanyIds: safeJsonArray(row.allowed_company_ids_json),
     allowedSubCompanyIds: safeJsonArray(row.allowed_sub_company_ids_json),
+    preferredPrimaryColor: row.preferred_primary_color || null,
+    preferredSecondaryColor: row.preferred_secondary_color || null,
     createdAt: row.created_at,
   };
 }
@@ -877,6 +906,51 @@ export function purgeExpiredTrashDocuments(force = false): number {
     purged++;
   }
 
+  const expiredCatalogEntities = db
+    .prepare('SELECT id, entity_type, name FROM entity_catalog WHERE deleted_at IS NOT NULL AND deleted_at <= ?')
+    .all(cutoffIso) as Array<{ id: string; entity_type: string; name: string }>;
+  const delCatalogStmt = db.prepare('DELETE FROM entity_catalog WHERE id = ?');
+  for (const row of expiredCatalogEntities) {
+    delCatalogStmt.run(row.id);
+    recordAuditLog({
+      userId: null,
+      username: 'system',
+      userFullName: `Système (Rétention ${TRASH_RETENTION_DAYS} j)`,
+      action: 'catalog.entity_auto_purge',
+      actionLabel:
+        row.entity_type === 'centre'
+          ? 'Purge automatique (centre du référentiel)'
+          : 'Purge automatique (assurance du référentiel)',
+      category: 'structure',
+      targetType: 'catalog_entity',
+      targetId: row.id,
+      targetLabel: row.name,
+      details: `Conservation maximale de ${TRASH_RETENTION_DAYS} jours dépassée`,
+    });
+    purged++;
+  }
+
+  const expiredCatalogGroups = db
+    .prepare('SELECT id, name FROM entity_catalog_groups WHERE deleted_at IS NOT NULL AND deleted_at <= ?')
+    .all(cutoffIso) as Array<{ id: string; name: string }>;
+  const delCatalogGroupStmt = db.prepare('DELETE FROM entity_catalog_groups WHERE id = ?');
+  for (const row of expiredCatalogGroups) {
+    delCatalogGroupStmt.run(row.id);
+    recordAuditLog({
+      userId: null,
+      username: 'system',
+      userFullName: `Système (Rétention ${TRASH_RETENTION_DAYS} j)`,
+      action: 'catalog.group_auto_purge',
+      actionLabel: 'Purge automatique (groupe d’assurance)',
+      category: 'structure',
+      targetType: 'catalog_group',
+      targetId: row.id,
+      targetLabel: row.name,
+      details: `Conservation maximale de ${TRASH_RETENTION_DAYS} jours dépassée`,
+    });
+    purged++;
+  }
+
   if (structureChanged) {
     syncUploadDirectoryTree();
   }
@@ -937,6 +1011,145 @@ function clearDirectoryTreeSafely(baseDir: string, currentDir: string = baseDir)
   }
 }
 
+export function insertDefaultCatalogEntities(nowIso: string = new Date().toISOString()): void {
+  const defaults: Array<{ id: string; entityType: 'assurance' | 'centre'; name: string; notes: string }> = [
+    {
+      id: 'cat_ass_nsia',
+      entityType: 'assurance',
+      name: 'NSIA Assurances',
+      notes: 'Assurance santé et prévoyance — Abidjan Plateau',
+    },
+    {
+      id: 'cat_ass_allianz',
+      entityType: 'assurance',
+      name: 'Allianz Côte d’Ivoire',
+      notes: 'Assurance santé et dommages — Abidjan Plateau',
+    },
+    {
+      id: 'cat_ctr_pisam',
+      entityType: 'centre',
+      name: 'PISAM Cocody',
+      notes: 'Polyclinique Internationale Sainte Anne-Marie — Cocody, Abidjan',
+    },
+    {
+      id: 'cat_ctr_farah',
+      entityType: 'centre',
+      name: 'Polyclinique Farah',
+      notes: 'Clinique médico-chirurgicale — Marcory, Abidjan',
+    },
+  ];
+  const existsStmt = db.prepare(
+    'SELECT id FROM entity_catalog WHERE entity_type = ? AND lower(name) = lower(?) AND deleted_at IS NULL'
+  );
+  const insertStmt = db.prepare(
+    'INSERT OR IGNORE INTO entity_catalog (id, entity_type, name, notes, created_at) VALUES (?, ?, ?, ?, ?)'
+  );
+  for (const item of defaults) {
+    const existing = existsStmt.get(item.entityType, item.name);
+    if (!existing) {
+      insertStmt.run(item.id, item.entityType, item.name, item.notes, nowIso);
+    }
+  }
+}
+
+export function ensureCatalogEntityExists(
+  entityType: 'assurance' | 'centre',
+  name: string,
+  notes = ''
+): string | null {
+  const trimmed = name.trim();
+  if (trimmed.length < 2) return null;
+  if (trimmed === INTERNAL_COMPANY_NAME || trimmed === CENTRE_LEAF_GROUP_NAME) return null;
+  const existing = db
+    .prepare('SELECT id FROM entity_catalog WHERE entity_type = ? AND lower(name) = lower(?) AND deleted_at IS NULL')
+    .get(entityType, trimmed) as { id: string } | undefined;
+  if (existing) return existing.id;
+  const id = createId(entityType === 'centre' ? 'cat_ctr' : 'cat_ass');
+  db.prepare(
+    'INSERT INTO entity_catalog (id, entity_type, name, notes, created_at) VALUES (?, ?, ?, ?, ?)'
+  ).run(id, entityType, trimmed, notes.trim(), new Date().toISOString());
+  return id;
+}
+
+export function insertDefaultCatalogGroups(nowIso: string = new Date().toISOString()): void {
+  const defaults: Array<{
+    id: string;
+    assuranceId: string;
+    assuranceName: string;
+    name: string;
+    notes: string;
+  }> = [
+    {
+      id: 'cat_grp_nsia_plateau',
+      assuranceId: 'cat_ass_nsia',
+      assuranceName: 'NSIA Assurances',
+      name: 'Agence Plateau',
+      notes: 'Siège social & entreprises du Plateau',
+    },
+    {
+      id: 'cat_grp_nsia_zi',
+      assuranceId: 'cat_ass_nsia',
+      assuranceName: 'NSIA Assurances',
+      name: 'Entreprises Zone Industrielle',
+      notes: 'Contrats collectifs Vridi & Yopougon',
+    },
+    {
+      id: 'cat_grp_allianz_cocody',
+      assuranceId: 'cat_ass_allianz',
+      assuranceName: 'Allianz Côte d’Ivoire',
+      name: 'Agence Cocody',
+      notes: 'Assurés particuliers & familles Cocody',
+    },
+    {
+      id: 'cat_grp_allianz_gc',
+      assuranceId: 'cat_ass_allianz',
+      assuranceName: 'Allianz Côte d’Ivoire',
+      name: 'Grands Comptes',
+      notes: 'Polices santé sociétés & institutions',
+    },
+  ];
+
+  const findAssuranceById = db.prepare(
+    "SELECT id FROM entity_catalog WHERE id = ? AND entity_type = 'assurance' AND deleted_at IS NULL"
+  );
+  const findAssuranceByName = db.prepare(
+    "SELECT id FROM entity_catalog WHERE entity_type = 'assurance' AND lower(name) = lower(?) AND deleted_at IS NULL"
+  );
+  const existsGroupStmt = db.prepare(
+    'SELECT id FROM entity_catalog_groups WHERE catalog_entity_id = ? AND lower(name) = lower(?) AND deleted_at IS NULL'
+  );
+  const insertGroupStmt = db.prepare(
+    'INSERT OR IGNORE INTO entity_catalog_groups (id, catalog_entity_id, name, notes, created_at) VALUES (?, ?, ?, ?, ?)'
+  );
+
+  for (const grp of defaults) {
+    const target =
+      (findAssuranceById.get(grp.assuranceId) as { id: string } | undefined) ||
+      (findAssuranceByName.get(grp.assuranceName) as { id: string } | undefined);
+    if (!target) continue;
+    if (!existsGroupStmt.get(target.id, grp.name)) {
+      insertGroupStmt.run(grp.id, target.id, grp.name, grp.notes, nowIso);
+    }
+  }
+}
+
+export function ensureCatalogGroupExists(assuranceName: string, groupName: string, notes = ''): void {
+  const trimmedGroup = groupName.trim();
+  if (trimmedGroup.length < 2) return;
+  if (trimmedGroup === INTERNAL_COMPANY_NAME || trimmedGroup === CENTRE_LEAF_GROUP_NAME) return;
+  const catalogId = ensureCatalogEntityExists('assurance', assuranceName);
+  if (!catalogId) return;
+  const existing = db
+    .prepare(
+      'SELECT id FROM entity_catalog_groups WHERE catalog_entity_id = ? AND lower(name) = lower(?) AND deleted_at IS NULL'
+    )
+    .get(catalogId, trimmedGroup);
+  if (existing) return;
+  db.prepare(
+    'INSERT INTO entity_catalog_groups (id, catalog_entity_id, name, notes, created_at) VALUES (?, ?, ?, ?, ?)'
+  ).run(createId('cat_grp'), catalogId, trimmedGroup, notes.trim(), new Date().toISOString());
+}
+
 export function resetAllApplicationData(
   actor: { id: string; username: string; fullName: string },
   keepSessionToken?: string
@@ -965,6 +1178,7 @@ export function resetAllApplicationData(
       db.prepare('DELETE FROM sessions WHERE user_id != ?').run(actor.id);
     }
     db.prepare('DELETE FROM users WHERE id != ?').run(actor.id);
+    db.prepare('UPDATE users SET preferred_primary_color = NULL, preferred_secondary_color = NULL').run();
 
     db.prepare('DELETE FROM document_types').run();
     const insertType = db.prepare(
@@ -989,18 +1203,14 @@ export function resetAllApplicationData(
       `© ${currentYear} Arch — Gestion Électronique de Documents. Tous droits réservés.`
     );
 
-    db.prepare('INSERT INTO ged_sites (id, name, sort_order, created_at) VALUES (?, ?, ?, ?)').run(
-      'site_default',
-      'Site principal',
-      0,
-      nowIso
-    );
-
-    db.prepare(
-      'INSERT INTO ged_classifications (id, site_id, name, classification_type, sort_order, created_at) VALUES (?, ?, ?, ?, ?, ?)'
-    ).run('cls_default', 'site_default', 'Classeur principal', 'assurance', 0, nowIso);
+    db.prepare('DELETE FROM entity_catalog_groups').run();
+    db.prepare('DELETE FROM entity_catalog').run();
 
     db.prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('demo_seeded', '1')").run();
+    db.prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('initial_structure_seeded', '1')").run();
+    db.prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('entity_catalog_seeded_v1', '1')").run();
+    db.prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('entity_catalog_groups_seeded_v1', '1')").run();
+    db.prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('default_role_accounts_seeded_v1', '1')").run();
   });
 
   runResetTx();
@@ -1015,7 +1225,7 @@ export function resetAllApplicationData(
     category: 'admin',
     targetType: 'system',
     targetLabel: 'Toutes les données enregistrées',
-    details: 'Documents, classeurs, entreprises, partages, utilisateurs secondaires et personnalisation réinitialisés',
+    details: 'Documents, sites, classeurs, années, assurances, centres, groupes, partages, utilisateurs secondaires et personnalisation réinitialisés',
   });
 }
 
@@ -1177,6 +1387,28 @@ export function initDatabase(): void {
       value TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS entity_catalog (
+      id TEXT PRIMARY KEY,
+      entity_type TEXT NOT NULL CHECK (entity_type IN ('assurance', 'centre')),
+      name TEXT NOT NULL,
+      notes TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      deleted_at TEXT,
+      deleted_by_name TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS entity_catalog_groups (
+      id TEXT PRIMARY KEY,
+      catalog_entity_id TEXT NOT NULL REFERENCES entity_catalog(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      notes TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      deleted_at TEXT,
+      deleted_by_name TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_classifications_site ON ged_classifications(site_id, deleted_at);
+    CREATE INDEX IF NOT EXISTS idx_years_classification ON years(classification_id, deleted_at);
     CREATE INDEX IF NOT EXISTS idx_months_year ON months(year_id);
     CREATE INDEX IF NOT EXISTS idx_companies_month ON companies(month_id);
     CREATE INDEX IF NOT EXISTS idx_sub_companies_company ON sub_companies(company_id);
@@ -1188,12 +1420,16 @@ export function initDatabase(): void {
     CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
     CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
     CREATE INDEX IF NOT EXISTS idx_share_links_doc ON share_links(document_id);
+    CREATE INDEX IF NOT EXISTS idx_share_links_active_doc ON share_links(document_id, revoked_at);
     CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_audit_logs_user ON audit_logs(user_id);
     CREATE INDEX IF NOT EXISTS idx_audit_logs_category ON audit_logs(category);
+    CREATE INDEX IF NOT EXISTS idx_entity_catalog_type ON entity_catalog(entity_type, deleted_at);
+    CREATE INDEX IF NOT EXISTS idx_entity_catalog_groups_parent ON entity_catalog_groups(catalog_entity_id, deleted_at);
+    CREATE INDEX IF NOT EXISTS idx_users_lower_username ON users(lower(username));
   `);
 
-  // Safely migrate users table for hierarchical Site & Classeur scope columns
+  // Safely migrate users table for hierarchical Site & Classeur scope columns + user color palette preferences
   const userCols = db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>;
   if (!userCols.some((c) => c.name === 'allowed_site_ids_json')) {
     db.exec("ALTER TABLE users ADD COLUMN allowed_site_ids_json TEXT NOT NULL DEFAULT '[]'");
@@ -1201,10 +1437,19 @@ export function initDatabase(): void {
   if (!userCols.some((c) => c.name === 'allowed_classification_ids_json')) {
     db.exec("ALTER TABLE users ADD COLUMN allowed_classification_ids_json TEXT NOT NULL DEFAULT '[]'");
   }
+  if (!userCols.some((c) => c.name === 'preferred_primary_color')) {
+    db.exec('ALTER TABLE users ADD COLUMN preferred_primary_color TEXT');
+  }
+  if (!userCols.some((c) => c.name === 'preferred_secondary_color')) {
+    db.exec('ALTER TABLE users ADD COLUMN preferred_secondary_color TEXT');
+  }
 
-  // Seed default site if none exist yet
+  // Seed default site only on genuine initial installation (never re-create after a full reset)
+  const initialStructureSeeded = db
+    .prepare("SELECT value FROM app_meta WHERE key = 'initial_structure_seeded'")
+    .get() as { value: string } | undefined;
   const siteCount = (db.prepare('SELECT COUNT(*) as c FROM ged_sites').get() as any).c;
-  if (siteCount === 0) {
+  if (!initialStructureSeeded && siteCount === 0) {
     db.prepare('INSERT INTO ged_sites (id, name, sort_order, created_at) VALUES (?, ?, ?, ?)').run(
       'site_default',
       'Site principal',
@@ -1225,11 +1470,13 @@ export function initDatabase(): void {
   if (!clsCols.some((c) => c.name === 'site_id')) {
     db.exec("ALTER TABLE ged_classifications ADD COLUMN site_id TEXT NOT NULL DEFAULT 'site_default'");
   }
-  db.prepare(
-    `UPDATE ged_classifications
-     SET site_id = ?
-     WHERE site_id IS NULL OR trim(site_id) = '' OR site_id NOT IN (SELECT id FROM ged_sites)`
-  ).run(fallbackSiteId);
+  if (firstSiteRow) {
+    db.prepare(
+      `UPDATE ged_classifications
+       SET site_id = ?
+       WHERE site_id IS NULL OR trim(site_id) = '' OR site_id NOT IN (SELECT id FROM ged_sites)`
+    ).run(firstSiteRow.id);
+  }
 
   // Migrate legacy global UNIQUE(name) constraint on ged_classifications to UNIQUE(site_id, name)
   const clsIndexes = db.prepare('PRAGMA index_list(ged_classifications)').all() as Array<{ name: string; unique: number }>;
@@ -1267,14 +1514,17 @@ export function initDatabase(): void {
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_classifications_site ON ged_classifications(site_id);');
 
-  // Seed default classeur if none exist yet, and migrate legacy default name
+  // Seed default classeur only on genuine initial installation, and mark initial structure seeded
   const classificationCount = (db.prepare('SELECT COUNT(*) as c FROM ged_classifications').get() as any).c;
-  if (classificationCount === 0) {
+  if (!initialStructureSeeded && classificationCount === 0 && firstSiteRow) {
     db.prepare(
       'INSERT INTO ged_classifications (id, site_id, name, classification_type, sort_order, created_at) VALUES (?, ?, ?, ?, ?, ?)'
     ).run('cls_default', fallbackSiteId, 'Classeur principal', 'assurance', 0, new Date().toISOString());
-  } else {
+  } else if (classificationCount > 0) {
     db.prepare("UPDATE ged_classifications SET name = 'Classeur principal' WHERE id = 'cls_default' AND name = 'Classement GED'").run();
+  }
+  if (!initialStructureSeeded) {
+    db.prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('initial_structure_seeded', '1')").run();
   }
 
   // Migrate any legacy __centre_docs__ placeholders into named Centres (or delete if empty)
@@ -1547,6 +1797,11 @@ export function initDatabase(): void {
     CREATE INDEX IF NOT EXISTS idx_months_deleted ON months(deleted_at);
     CREATE INDEX IF NOT EXISTS idx_companies_deleted ON companies(deleted_at);
     CREATE INDEX IF NOT EXISTS idx_sub_companies_deleted ON sub_companies(deleted_at);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_entity_catalog_active_type_name ON entity_catalog(entity_type, lower(name)) WHERE deleted_at IS NULL;
+    CREATE INDEX IF NOT EXISTS idx_entity_catalog_type_deleted ON entity_catalog(entity_type, deleted_at);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_entity_catalog_groups_active_name ON entity_catalog_groups(catalog_entity_id, lower(name)) WHERE deleted_at IS NULL;
+    CREATE INDEX IF NOT EXISTS idx_entity_catalog_groups_entity ON entity_catalog_groups(catalog_entity_id);
+    CREATE INDEX IF NOT EXISTS idx_entity_catalog_groups_deleted ON entity_catalog_groups(deleted_at);
   `);
 
   // Seed white-label defaults
@@ -1671,6 +1926,143 @@ export function initDatabase(): void {
   if (!claireRemovedRow) {
     db.prepare("DELETE FROM users WHERE id = 'usr_claire' OR lower(username) = 'claire'").run();
     db.prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('claire_removed_v1', '1')").run();
+  }
+
+  // Ensure default Côte d'Ivoire Assurances & Centres catalog is seeded once
+  const catalogSeededRow = db.prepare("SELECT value FROM app_meta WHERE key = 'entity_catalog_seeded_v1'").get() as
+    | { value: string }
+    | undefined;
+  if (!catalogSeededRow) {
+    insertDefaultCatalogEntities(now);
+    db.prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('entity_catalog_seeded_v1', '1')").run();
+  }
+
+  // Ensure default groups for seeded Côte d'Ivoire Assurances are seeded once
+  const catalogGroupsSeededRow = db
+    .prepare("SELECT value FROM app_meta WHERE key = 'entity_catalog_groups_seeded_v1'")
+    .get() as { value: string } | undefined;
+  if (!catalogGroupsSeededRow) {
+    insertDefaultCatalogGroups(now);
+    db.prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('entity_catalog_groups_seeded_v1', '1')").run();
+  }
+
+  // Seed requested role accounts (Lecture seule, Opérateur, Gestionnaire) once (never re-create after a full reset)
+  const roleAccountsSeededRow = db
+    .prepare("SELECT value FROM app_meta WHERE key = 'default_role_accounts_seeded_v1'")
+    .get() as { value: string } | undefined;
+  if (!roleAccountsSeededRow) {
+    const insertRoleUser = db.prepare(
+      `INSERT INTO users (
+        id, username, full_name, role_label, password_hash, is_admin, is_active,
+        permissions_json, scope_mode, allowed_site_ids_json, allowed_classification_ids_json,
+        allowed_company_ids_json, allowed_sub_company_ids_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, 0, 1, ?, 'all', '[]', '[]', '[]', '[]', ?)`
+    );
+    const existsByUsername = db.prepare(
+      'SELECT id FROM users WHERE lower(username) = lower(?) AND deleted_at IS NULL LIMIT 1'
+    );
+
+    const roleAccounts: Array<{
+      id: string;
+      username: string;
+      fullName: string;
+      roleLabel: string;
+      password: string;
+      permissions: UserPermissions;
+    }> = [
+      {
+        id: 'usr_role_reader',
+        username: 'l.dosso',
+        fullName: 'L. Dosso',
+        roleLabel: 'Lecture seule',
+        password: 'l.dosso',
+        permissions: normalizeUserPermissions({
+          read: true,
+          uploadScan: false,
+          download: false,
+          share: false,
+          print: false,
+          moveCopy: false,
+          trashManage: false,
+          manageSites: false,
+          manageClassifications: false,
+          managePeriods: false,
+          manageEntities: false,
+          manageCatalog: false,
+        }),
+      },
+      {
+        id: 'usr_role_operator',
+        username: 'la.dosso',
+        fullName: 'La. Dosso',
+        roleLabel: 'Opérateur',
+        password: 'la.dosso',
+        permissions: normalizeUserPermissions({
+          read: true,
+          uploadScan: true,
+          download: true,
+          share: true,
+          print: true,
+          moveCopy: true,
+          trashManage: false,
+          manageSites: false,
+          manageClassifications: false,
+          managePeriods: false,
+          manageEntities: false,
+          manageCatalog: true,
+          sub: {
+            downloadFiles: true,
+            exportZip: false,
+            catalogView: true,
+            catalogManage: false,
+            catalogGroups: false,
+            catalogLink: true,
+            catalogDelete: false,
+          },
+        }),
+      },
+      {
+        id: 'usr_role_manager',
+        username: 'lassina.dosso',
+        fullName: 'Lassina Dosso',
+        roleLabel: 'Gestionnaire',
+        password: 'lassina.dosso',
+        permissions: normalizeUserPermissions({
+          read: true,
+          uploadScan: true,
+          download: true,
+          share: true,
+          print: true,
+          moveCopy: true,
+          trashManage: true,
+          manageSites: false,
+          manageClassifications: false,
+          managePeriods: true,
+          manageEntities: true,
+          manageCatalog: true,
+          sub: {
+            trashPut: true,
+            trashRestore: true,
+            trashPurge: false,
+          },
+        }),
+      },
+    ];
+
+    for (const acc of roleAccounts) {
+      if (!existsByUsername.get(acc.username)) {
+        insertRoleUser.run(
+          acc.id,
+          acc.username,
+          acc.fullName,
+          acc.roleLabel,
+          hashPassword(acc.password),
+          JSON.stringify(acc.permissions),
+          now
+        );
+      }
+    }
+    db.prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('default_role_accounts_seeded_v1', '1')").run();
   }
 
   // Synchronize the complete folder hierarchy inside /data/uploads (including migrating legacy flat files)

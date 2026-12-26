@@ -6,11 +6,9 @@ import {
   FolderPlus,
   Layers,
   MapPin,
-  Moon,
   Plus,
   RotateCcw,
   Save,
-  Sun,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -36,16 +34,9 @@ interface AdminBrandViewProps {
   onBrandUpdated: (brand: BrandSettings) => void;
   onDocumentTypesUpdated: (types: DocumentTypeItem[]) => void;
   onStructureUpdated: () => void;
+  onSystemReset?: () => void;
   onToast: (type: 'success' | 'error' | 'info', message: string) => void;
 }
-
-const COLOR_PRESETS = [
-  { name: 'Bleu Institutionnel', primary: '#16428B', secondary: '#111827' },
-  { name: 'Vert Forêt', primary: '#0F6B4E', secondary: '#0C2D24' },
-  { name: 'Anthracite', primary: '#27272A', secondary: '#09090B' },
-  { name: 'Bordeaux', primary: '#881337', secondary: '#1C1917' },
-  { name: 'Bleu Pétrole', primary: '#0F5C73', secondary: '#0E2431' },
-];
 
 export function AdminBrandView({
   brand,
@@ -55,15 +46,13 @@ export function AdminBrandView({
   onBrandUpdated,
   onDocumentTypesUpdated,
   onStructureUpdated,
+  onSystemReset,
   onToast,
 }: AdminBrandViewProps) {
   const logoInputRef = useRef<HTMLInputElement | null>(null);
   const faviconInputRef = useRef<HTMLInputElement | null>(null);
 
   const [appName, setAppName] = useState(brand.appName);
-  const [primaryColor, setPrimaryColor] = useState(brand.primaryColor);
-  const [secondaryColor, setSecondaryColor] = useState(brand.secondaryColor);
-  const [themeMode, setThemeMode] = useState<'light' | 'dark'>(brand.themeMode);
   const [welcomeMessage, setWelcomeMessage] = useState(brand.welcomeMessage);
   const [footerLegalText, setFooterLegalText] = useState(() => formatFooterLegalText(brand.footerLegalText));
   const [savingBrand, setSavingBrand] = useState(false);
@@ -184,9 +173,9 @@ export function AdminBrandView({
       const normalizedFooter = formatFooterLegalText(footerLegalText);
       const res = await api.updateBrand({
         appName,
-        primaryColor,
-        secondaryColor,
-        themeMode,
+        primaryColor: brand.primaryColor,
+        secondaryColor: brand.secondaryColor,
+        themeMode: brand.themeMode,
         welcomeMessage,
         footerLegalText: normalizedFooter,
       });
@@ -453,14 +442,12 @@ export function AdminBrandView({
         .executeSystemReset(resetChallengeCode)
         .then((res) => {
           setAppName(res.brand.appName);
-          setPrimaryColor(res.brand.primaryColor);
-          setSecondaryColor(res.brand.secondaryColor);
-          setThemeMode(res.brand.themeMode);
           setWelcomeMessage(res.brand.welcomeMessage);
           setFooterLegalText(formatFooterLegalText(res.brand.footerLegalText));
           onBrandUpdated(res.brand);
           onDocumentTypesUpdated(res.documentTypes);
           onStructureUpdated();
+          onSystemReset?.();
           setResetModalOpen(false);
           setResetStage('loading');
           setResetChallengeCode('');
@@ -678,7 +665,7 @@ export function AdminBrandView({
               required
               value={newSiteName}
               onChange={(e) => setNewSiteName(e.target.value)}
-              placeholder="ex. Siège, Agence Nord, Centre Abidjan..."
+              placeholder="ex. Siège Plateau Abidjan, Antenne Bouaké, Site Yamoussoukro..."
               className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
             />
           </div>
@@ -794,7 +781,7 @@ export function AdminBrandView({
                 required
                 value={newClassificationName}
                 onChange={(e) => setNewClassificationName(e.target.value)}
-                placeholder="ex. Archives RH, Direction Juridique, Comptabilité..."
+                placeholder="ex. Archives RH Abidjan, Facturation Plateau, Comptabilité..."
                 className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
               />
             </div>
@@ -1110,7 +1097,7 @@ export function AdminBrandView({
               required
               value={newPrimaryName}
               onChange={(e) => setNewPrimaryName(e.target.value)}
-              placeholder={activeClsIsCentre ? 'ex. Centre Plateau, Centre Nord' : 'ex. AXA, Sanlam, Allianz'}
+              placeholder={activeClsIsCentre ? 'ex. PISAM Cocody, Polyclinique Farah Marcory' : 'ex. NSIA Assurances, Allianz Côte d’Ivoire, SUNU'}
               className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
             />
           </div>
@@ -1308,7 +1295,7 @@ export function AdminBrandView({
                         onChange={(e) =>
                           setNewGroupByCompany((prev) => ({ ...prev, [company.id]: e.target.value }))
                         }
-                        placeholder={`Ajouter un groupe dans ${company.name}...`}
+                        placeholder={`Ajouter un groupe dans ${company.name} (ex. Agence Cocody)...`}
                         className="flex-1 px-3 py-1.5 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-xs font-medium text-zinc-950 dark:text-zinc-50"
                       />
                       <button
@@ -1521,96 +1508,6 @@ export function AdminBrandView({
               </div>
             </div>
 
-            {/* Color pickers & presets */}
-            <div className="space-y-3 pt-3 border-t border-zinc-200 dark:border-zinc-800">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-bold text-zinc-800 dark:text-zinc-200">Palette de couleurs</span>
-                <div className="flex items-center gap-2">
-                  {COLOR_PRESETS.map((p) => (
-                    <button
-                      key={p.name}
-                      type="button"
-                      title={p.name}
-                      onClick={() => {
-                        setPrimaryColor(p.primary);
-                        setSecondaryColor(p.secondary);
-                      }}
-                      className="w-5 h-5 rounded-full border-2 border-white dark:border-zinc-800 shadow-xs cursor-pointer"
-                      style={{ backgroundColor: p.primary }}
-                    />
-                  ))}
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                <div className="space-y-1">
-                  <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">Couleur principale</label>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="color"
-                      value={primaryColor}
-                      onChange={(e) => setPrimaryColor(e.target.value)}
-                      className="h-9 w-10 rounded cursor-pointer border border-zinc-400 dark:border-zinc-600 bg-transparent"
-                    />
-                    <input
-                      type="text"
-                      value={primaryColor}
-                      onChange={(e) => setPrimaryColor(e.target.value)}
-                      className="flex-1 px-2.5 py-1.5 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 font-mono-tabular text-xs font-medium text-zinc-950 dark:text-zinc-50"
-                    />
-                  </div>
-                </div>
-
-                <div className="space-y-1">
-                  <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">Couleur secondaire</label>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="color"
-                      value={secondaryColor}
-                      onChange={(e) => setSecondaryColor(e.target.value)}
-                      className="h-9 w-10 rounded cursor-pointer border border-zinc-400 dark:border-zinc-600 bg-transparent"
-                    />
-                    <input
-                      type="text"
-                      value={secondaryColor}
-                      onChange={(e) => setSecondaryColor(e.target.value)}
-                      className="flex-1 px-2.5 py-1.5 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 font-mono-tabular text-xs font-medium text-zinc-950 dark:text-zinc-50"
-                    />
-                  </div>
-                </div>
-
-                <div className="space-y-1">
-                  <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">Mode par défaut</label>
-                  <div className="grid grid-cols-2 gap-1 p-1 rounded-md bg-zinc-200/80 dark:bg-zinc-800">
-                    <button
-                      type="button"
-                      onClick={() => setThemeMode('light')}
-                      className={`inline-flex items-center justify-center gap-1 py-1.5 rounded text-xs font-semibold cursor-pointer ${
-                        themeMode === 'light'
-                          ? 'bg-white dark:bg-zinc-900 text-zinc-950 dark:text-white shadow-2xs'
-                          : 'text-zinc-700 dark:text-zinc-300'
-                      }`}
-                    >
-                      <Sun className="w-3.5 h-3.5" />
-                      <span>Clair</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setThemeMode('dark')}
-                      className={`inline-flex items-center justify-center gap-1 py-1.5 rounded text-xs font-semibold cursor-pointer ${
-                        themeMode === 'dark'
-                          ? 'bg-white dark:bg-zinc-900 text-zinc-950 dark:text-white shadow-2xs'
-                          : 'text-zinc-700 dark:text-zinc-300'
-                      }`}
-                    >
-                      <Moon className="w-3.5 h-3.5" />
-                      <span>Sombre</span>
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
-
             {/* Welcome & Legal texts */}
             <div className="space-y-4 pt-3 border-t border-zinc-200 dark:border-zinc-800">
               <div className="space-y-1.5">
@@ -1745,7 +1642,7 @@ export function AdminBrandView({
               type="text"
               value={newTypeLabel}
               onChange={(e) => setNewTypeLabel(e.target.value)}
-              placeholder="Nouvelle catégorie (ex. Facture)"
+              placeholder="Nouvelle catégorie (ex. Bordereau, Facture)"
               className="flex-1 px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
             />
             <button
@@ -1842,9 +1739,10 @@ export function AdminBrandView({
                   Réinitialiser toutes les données
                 </h3>
                 <p className="text-xs font-medium text-zinc-700 dark:text-zinc-300 leading-relaxed">
-                  Cette action supprimera définitivement tous les documents, classeurs, années, entreprises,
-                  groupes, partages, utilisateurs secondaires, l’historique de traçabilité et les réglages de
-                  personnalisation. Seul votre compte administrateur actif sera conservé.
+                  Cette action supprimera définitivement tous les documents, sites (y compris le site principal),
+                  classeurs (y compris le classeur principal), années, assurances, centres, groupes, partages,
+                  utilisateurs secondaires, l’historique de traçabilité et les réglages de personnalisation. Seul
+                  votre compte administrateur actif sera conservé.
                 </p>
               </div>
             </div>

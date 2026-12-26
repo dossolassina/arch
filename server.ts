@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -15,6 +16,8 @@ import {
   db,
   deleteDocumentsForSubtree,
   deleteUploadFileSafely,
+  ensureCatalogEntityExists,
+  ensureCatalogGroupExists,
   FRENCH_MONTHS_SERVER,
   getBrandSettings,
   hashPassword,
@@ -36,7 +39,11 @@ import {
   UPLOADS_DIR,
   verifyPassword,
 } from './server/db.ts';
+import { getBrowserExtensionFiles } from './server/scannerExtension.ts';
 import type {
+  CatalogAssuranceGroup,
+  CatalogEntity,
+  CatalogEntityType,
   ClassificationType,
   CompanyNode,
   DocumentFormat,
@@ -121,6 +128,168 @@ function sanitizeDownloadFilename(name: string): string {
 
 function isValidHexColor(value: unknown): value is string {
   return typeof value === 'string' && /^#[0-9a-fA-F]{6}$/.test(value);
+}
+
+const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_TAGS_COUNT = 30;
+const MAX_TAG_LENGTH = 40;
+const MAX_METADATA_KEYS = 40;
+const MAX_METADATA_KEY_LENGTH = 60;
+const MAX_METADATA_VALUE_LENGTH = 500;
+const MAX_DOC_TITLE_LENGTH = 240;
+const MAX_DOC_NOTES_LENGTH = 5000;
+const SHARE_TOKEN_REGEX = /^[a-zA-Z0-9_-]{16,128}$/;
+
+function isValidShareToken(token: unknown): token is string {
+  return typeof token === 'string' && SHARE_TOKEN_REGEX.test(token);
+}
+
+function sanitizeDocumentTags(raw: unknown): Array<{ name: string; color: string }> {
+  let items: unknown[] = [];
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        items = parsed;
+      } else {
+        items = raw.split(',').map((t) => ({ name: t.trim(), color: '#3B82F6' }));
+      }
+    } catch {
+      items = raw.split(',').map((t) => ({ name: t.trim(), color: '#3B82F6' }));
+    }
+  } else if (Array.isArray(raw)) {
+    items = raw;
+  } else {
+    return [];
+  }
+
+  const out: Array<{ name: string; color: string }> = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    if (out.length >= MAX_TAGS_COUNT) break;
+    const rawName =
+      typeof item === 'string'
+        ? item
+        : item && typeof item === 'object'
+          ? String((item as any).name || '')
+          : '';
+    const name = rawName.trim().slice(0, MAX_TAG_LENGTH);
+    if (!name) continue;
+    const lower = name.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    const rawColor =
+      item && typeof item === 'object' ? (item as any).color : '#3B82F6';
+    const color = isValidHexColor(rawColor) ? rawColor : '#3B82F6';
+    out.push({ name, color });
+  }
+  return out;
+}
+
+function sanitizeDocumentMetadata(raw: unknown): Record<string, string> {
+  let source: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      source = JSON.parse(raw);
+    } catch {
+      return {};
+    }
+  }
+  if (!source || typeof source !== 'object' || Array.isArray(source)) {
+    return {};
+  }
+  const clean: Record<string, string> = {};
+  let count = 0;
+  for (const [key, val] of Object.entries(source as Record<string, unknown>)) {
+    if (count >= MAX_METADATA_KEYS) break;
+    if (typeof key !== 'string' || FORBIDDEN_OBJECT_KEYS.has(key)) continue;
+    const trimmedKey = key.trim().slice(0, MAX_METADATA_KEY_LENGTH);
+    if (!trimmedKey || FORBIDDEN_OBJECT_KEYS.has(trimmedKey)) continue;
+    if (val === null || val === undefined || typeof val === 'object') continue;
+    clean[trimmedKey] = String(val).trim().slice(0, MAX_METADATA_VALUE_LENGTH);
+    count++;
+  }
+  return clean;
+}
+
+function readFileHeaderBytes(filePath: string, length = 16): Buffer | null {
+  try {
+    const fd = fs.openSync(filePath, 'r');
+    try {
+      const buf = Buffer.alloc(length);
+      const bytesRead = fs.readSync(fd, buf, 0, length, 0);
+      return buf.subarray(0, bytesRead);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+}
+
+function validateFileMagicBytes(filePath: string, ext: string): boolean {
+  const header = readFileHeaderBytes(filePath, 16);
+  if (!header) return false;
+  const lower = ext.toLowerCase();
+  if (header.length === 0) return lower === '.txt';
+
+  switch (lower) {
+    case '.pdf':
+      return header.subarray(0, 5).toString('ascii') === '%PDF-';
+    case '.png':
+      return (
+        header.length >= 8 &&
+        header[0] === 0x89 &&
+        header[1] === 0x50 &&
+        header[2] === 0x4e &&
+        header[3] === 0x47 &&
+        header[4] === 0x0d &&
+        header[5] === 0x0a &&
+        header[6] === 0x1a &&
+        header[7] === 0x0a
+      );
+    case '.jpg':
+    case '.jpeg':
+      return header.length >= 3 && header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff;
+    case '.webp':
+      return (
+        header.length >= 12 &&
+        header.subarray(0, 4).toString('ascii') === 'RIFF' &&
+        header.subarray(8, 12).toString('ascii') === 'WEBP'
+      );
+    case '.ico':
+      return (
+        (header.length >= 4 && header[0] === 0x00 && header[1] === 0x00 && header[2] === 0x01 && header[3] === 0x00) ||
+        (header.length >= 8 && header[0] === 0x89 && header[1] === 0x50 && header[2] === 0x4e && header[3] === 0x47)
+      );
+    case '.docx':
+      return (
+        header.length >= 4 &&
+        header[0] === 0x50 &&
+        header[1] === 0x4b &&
+        (header[2] === 0x03 || header[2] === 0x05 || header[2] === 0x07) &&
+        (header[3] === 0x04 || header[3] === 0x06 || header[3] === 0x08)
+      );
+    case '.doc':
+      return (
+        header.length >= 8 &&
+        header[0] === 0xd0 &&
+        header[1] === 0xcf &&
+        header[2] === 0x11 &&
+        header[3] === 0xe0 &&
+        header[4] === 0xa1 &&
+        header[5] === 0xb1 &&
+        header[6] === 0x1a &&
+        header[7] === 0xe1
+      );
+    case '.txt': {
+      const sample = readFileHeaderBytes(filePath, 512);
+      if (!sample) return false;
+      return !sample.includes(0x00);
+    }
+    default:
+      return false;
+  }
 }
 
 function canAccessSite(user: UserProfile, siteId: string | null | undefined): boolean {
@@ -216,39 +385,11 @@ function getSubCompanyHierarchy(subCompanyId: string): {
 }
 
 function parseDocumentTags(raw: string): Array<{ name: string; color: string }> {
-  try {
-    const arr = JSON.parse(raw);
-    if (!Array.isArray(arr)) return [];
-    return arr
-      .map((item) => {
-        if (typeof item === 'string') {
-          return { name: item, color: '#3B82F6' };
-        }
-        return {
-          name: String(item.name || ''),
-          color: String(item.color || '#3B82F6'),
-        };
-      })
-      .filter((t) => t.name.trim().length > 0);
-  } catch {
-    return [];
-  }
+  return sanitizeDocumentTags(raw);
 }
 
 function parseDocumentMetadata(raw: string): Record<string, string> {
-  try {
-    const obj = JSON.parse(raw);
-    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return {};
-    const res: Record<string, string> = {};
-    for (const [k, v] of Object.entries(obj)) {
-      if (typeof k === 'string' && v !== null && v !== undefined) {
-        res[k] = String(v);
-      }
-    }
-    return res;
-  } catch {
-    return {};
-  }
+  return sanitizeDocumentMetadata(raw);
 }
 
 function mapDocumentRow(row: any): DocumentRecord {
@@ -765,8 +906,58 @@ function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction): vo
 
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
   app.set('trust proxy', 1);
+
+  // Baseline security response headers (no X-Frame-Options because preview runs inside AI Studio iframe)
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'same-origin');
+    res.setHeader('X-DNS-Prefetch-Control', 'off');
+    res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), payment=(), camera=(self), usb=(self)');
+    next();
+  });
+
   app.use(express.json({ limit: '5mb' }));
+
+  // Bounded sliding-window login rate limiter (brute-force protection)
+  const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+  const LOGIN_MAX_PER_KEY = 10;
+  const LOGIN_MAX_PER_IP = 30;
+  const LOGIN_MAX_TRACKED = 5000;
+  const loginFailuresByKey = new Map<string, { count: number; resetAt: number }>();
+  const loginFailuresByIp = new Map<string, { count: number; resetAt: number }>();
+
+  const pruneLoginMap = (map: Map<string, { count: number; resetAt: number }>, now: number) => {
+    if (map.size < LOGIN_MAX_TRACKED) return;
+    for (const [k, v] of map) {
+      if (v.resetAt <= now) map.delete(k);
+    }
+    if (map.size >= LOGIN_MAX_TRACKED) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey !== undefined) map.delete(oldestKey);
+    }
+  };
+
+  const getLoginFailureCount = (map: Map<string, { count: number; resetAt: number }>, key: string, now: number) => {
+    const entry = map.get(key);
+    if (!entry) return 0;
+    if (entry.resetAt <= now) {
+      map.delete(key);
+      return 0;
+    }
+    return entry.count;
+  };
+
+  const recordLoginFailure = (map: Map<string, { count: number; resetAt: number }>, key: string, now: number) => {
+    pruneLoginMap(map, now);
+    const entry = map.get(key);
+    if (!entry || entry.resetAt <= now) {
+      map.set(key, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
+    } else {
+      entry.count += 1;
+    }
+  };
 
   // Public white-label configuration & document types
   app.get('/api/brand/public', (_req, res) => {
@@ -796,7 +987,7 @@ async function startServer() {
 
   // Authentication
   app.post('/api/auth/login', (req, res) => {
-    const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+    const username = typeof req.body?.username === 'string' ? req.body.username.trim().slice(0, 120) : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
     if (!username || !password) {
@@ -804,10 +995,25 @@ async function startServer() {
       return;
     }
 
+    const nowMs = Date.now();
+    const clientIp = String(req.ip || req.socket.remoteAddress || 'unknown').slice(0, 64);
+    const attemptKey = `${clientIp}::${username.toLowerCase()}`;
+    if (
+      getLoginFailureCount(loginFailuresByKey, attemptKey, nowMs) >= LOGIN_MAX_PER_KEY ||
+      getLoginFailureCount(loginFailuresByIp, clientIp, nowMs) >= LOGIN_MAX_PER_IP
+    ) {
+      res.status(429).json({
+        error: 'Trop de tentatives de connexion échouées. Veuillez réessayer dans 15 minutes.',
+      });
+      return;
+    }
+
     const row = db
       .prepare('SELECT * FROM users WHERE lower(username) = lower(?) AND deleted_at IS NULL')
       .get(username) as any;
     if (!row || !verifyPassword(password, row.password_hash)) {
+      recordLoginFailure(loginFailuresByKey, attemptKey, nowMs);
+      recordLoginFailure(loginFailuresByIp, clientIp, nowMs);
       res.status(401).json({ error: 'Identifiant ou mot de passe incorrect.' });
       return;
     }
@@ -815,6 +1021,8 @@ async function startServer() {
       res.status(403).json({ error: 'Votre compte est désactivé. Contactez un administrateur.' });
       return;
     }
+
+    loginFailuresByKey.delete(attemptKey);
 
     // Purge expired sessions
     db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(new Date().toISOString());
@@ -872,10 +1080,65 @@ async function startServer() {
   });
 
   app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
+    res.setHeader('Cache-Control', 'private, no-store');
     res.json({
       user: req.user,
       brand: getBrandSettings(),
       documentTypes: getDocumentTypes(),
+    });
+  });
+
+  app.put('/api/auth/palette', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const reset = req.body?.reset === true;
+
+    if (reset) {
+      db.prepare('UPDATE users SET preferred_primary_color = NULL, preferred_secondary_color = NULL WHERE id = ?').run(
+        user.id
+      );
+      if (user.isAdmin) {
+        db.prepare('UPDATE brand_settings SET primary_color = ?, secondary_color = ? WHERE id = 1').run(
+          '#16428B',
+          '#101216'
+        );
+      }
+    } else {
+      const primaryColor = typeof req.body?.primaryColor === 'string' ? req.body.primaryColor.trim() : '';
+      const secondaryColor = typeof req.body?.secondaryColor === 'string' ? req.body.secondaryColor.trim() : '';
+      if (!isValidHexColor(primaryColor) || !isValidHexColor(secondaryColor)) {
+        res.status(400).json({ error: 'Couleurs hexadécimales invalides (format #RRGGBB requis).' });
+        return;
+      }
+
+      db.prepare('UPDATE users SET preferred_primary_color = ?, preferred_secondary_color = ? WHERE id = ?').run(
+        primaryColor,
+        secondaryColor,
+        user.id
+      );
+      if (user.isAdmin) {
+        db.prepare('UPDATE brand_settings SET primary_color = ?, secondary_color = ? WHERE id = 1').run(
+          primaryColor,
+          secondaryColor
+        );
+      }
+    }
+
+    const updatedRow = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id) as any;
+    recordAuditLog({
+      userId: user.id,
+      username: user.username,
+      userFullName: user.fullName,
+      action: 'auth.palette_update',
+      actionLabel: reset ? 'Réinitialisation palette de couleurs' : 'Personnalisation palette de couleurs',
+      category: user.isAdmin ? 'admin' : 'auth',
+      targetType: 'user',
+      targetId: user.id,
+      targetLabel: user.fullName,
+    });
+
+    res.json({
+      user: updatedRow ? parseUserRow(updatedRow) : user,
+      brand: getBrandSettings(),
     });
   });
 
@@ -1239,6 +1502,55 @@ async function startServer() {
       }
     }
 
+    // 10. Soft-deleted Assurances & Centres catalog entries
+    if (
+      user.isAdmin ||
+      hasSubPermission(user, 'trashManage', 'trashRestore') ||
+      hasSubPermission(user, 'trashManage', 'trashPurge') ||
+      hasSubPermission(user, 'manageCatalog', 'catalogDelete') ||
+      hasSubPermission(user, 'manageEntities', 'entityDelete')
+    ) {
+      const catRows = db
+        .prepare('SELECT * FROM entity_catalog WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC')
+        .all() as any[];
+      for (const ce of catRows) {
+        items.push({
+          key: `catalog_entity:${ce.id}`,
+          kind: 'catalog_entity',
+          id: ce.id,
+          title: ce.name,
+          subtitle: ce.entity_type === 'centre' ? 'Centre (Référentiel)' : 'Assurance (Référentiel)',
+          originPath: ce.entity_type === 'centre' ? 'Référentiel / Centres' : 'Référentiel / Assurances',
+          summary: ce.notes || undefined,
+          deletedAt: ce.deleted_at,
+          deletedByName: ce.deleted_by_name || null,
+        });
+      }
+
+      const catGroupRows = db
+        .prepare(
+          `SELECT g.*, c.name as assurance_name
+           FROM entity_catalog_groups g
+           JOIN entity_catalog c ON c.id = g.catalog_entity_id
+           WHERE g.deleted_at IS NOT NULL
+           ORDER BY g.deleted_at DESC`
+        )
+        .all() as any[];
+      for (const cg of catGroupRows) {
+        items.push({
+          key: `catalog_group:${cg.id}`,
+          kind: 'catalog_group',
+          id: cg.id,
+          title: cg.name,
+          subtitle: 'Groupe d’assurance (Référentiel)',
+          originPath: `Référentiel / Assurances / ${cg.assurance_name}`,
+          summary: cg.notes || undefined,
+          deletedAt: cg.deleted_at,
+          deletedByName: cg.deleted_by_name || null,
+        });
+      }
+    }
+
     items.sort((a, b) => new Date(b.deletedAt).getTime() - new Date(a.deletedAt).getTime());
     return items;
   }
@@ -1393,7 +1705,10 @@ async function startServer() {
   // Export complete accessible folder hierarchy and active documents as a streamed ZIP archive
   app.get('/api/export/zip', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
-    if (!user.isAdmin && (!user.permissions.download || !user.permissions.read)) {
+    if (
+      !user.isAdmin &&
+      (!hasSubPermission(user, 'download', 'exportZip') || !hasSubPermission(user, 'read', 'readBrowse'))
+    ) {
       res.status(403).json({ error: 'Vous n’avez pas l’autorisation d’exporter l’arborescence et les documents.' });
       return;
     }
@@ -1401,27 +1716,32 @@ async function startServer() {
     purgeExpiredTrashDocuments();
     const classifications = getScopedClassifications(user);
 
-    const activeDocRows = db
-      .prepare(
-        `SELECT d.id, d.sub_company_id, c.month_id AS month_id, d.title, d.original_filename, d.stored_filename
-         FROM documents d
-         JOIN sub_companies sc ON sc.id = d.sub_company_id
-         JOIN companies c ON c.id = sc.company_id
-         JOIN months m ON m.id = c.month_id
-         JOIN years y ON y.id = m.year_id
-         JOIN ged_classifications gc ON gc.id = y.classification_id
-         JOIN ged_sites gs ON gs.id = gc.site_id
-         WHERE d.deleted_at IS NULL AND ${ACTIVE_HIERARCHY_WHERE}
-         ORDER BY d.created_at ASC`
-      )
-      .all() as Array<{
-      id: string;
-      sub_company_id: string;
-      month_id: string;
-      title: string;
-      original_filename: string;
-      stored_filename: string;
-    }>;
+    const scopeParams: unknown[] = [];
+    const scopeClause = buildDocumentScopeClause(user, scopeParams);
+    const activeDocRows =
+      scopeClause === 'EMPTY'
+        ? []
+        : (db
+            .prepare(
+              `SELECT d.id, d.sub_company_id, c.month_id AS month_id, d.title, d.original_filename, d.stored_filename
+               FROM documents d
+               JOIN sub_companies sc ON sc.id = d.sub_company_id
+               JOIN companies c ON c.id = sc.company_id
+               JOIN months m ON m.id = c.month_id
+               JOIN years y ON y.id = m.year_id
+               JOIN ged_classifications gc ON gc.id = y.classification_id
+               JOIN ged_sites gs ON gs.id = gc.site_id
+               WHERE d.deleted_at IS NULL AND ${ACTIVE_HIERARCHY_WHERE}${scopeClause ? ` AND ${scopeClause}` : ''}
+               ORDER BY d.created_at ASC`
+            )
+            .all(...scopeParams) as Array<{
+            id: string;
+            sub_company_id: string;
+            month_id: string;
+            title: string;
+            original_filename: string;
+            stored_filename: string;
+          }>);
 
     const docsBySubCompany = new Map<string, typeof activeDocRows>();
     for (const row of activeDocRows) {
@@ -1439,7 +1759,7 @@ async function startServer() {
 
     res.setHeader('Content-Type', 'application/zip');
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('Content-Disposition', `attachment; filename="${zipFilename}"`);
 
     const zipfile = new yazl.ZipFile();
@@ -1454,6 +1774,9 @@ async function startServer() {
     res.on('close', () => {
       if (!res.writableEnded) {
         zipfile.outputStream.unpipe(res);
+        if (typeof (zipfile.outputStream as any).destroy === 'function') {
+          (zipfile.outputStream as any).destroy();
+        }
       }
     });
 
@@ -2330,6 +2653,9 @@ async function startServer() {
       name,
       new Date().toISOString()
     );
+    if (req.body?.saveToCatalog !== false) {
+      ensureCatalogEntityExists('assurance', name);
+    }
     syncUploadDirectoryTree();
     recordAuditLog({
       userId: req.user!.id,
@@ -2463,6 +2789,7 @@ async function startServer() {
     }
 
     let isCentre = false;
+    let parentCompanyName = '';
     if (monthId) {
       const monthRow = db
         .prepare(
@@ -2517,7 +2844,7 @@ async function startServer() {
     } else {
       const compInfo = db
         .prepare(
-          `SELECT c.id, gc.id as classification_id, gc.site_id, gc.classification_type
+          `SELECT c.id, c.name as company_name, gc.id as classification_id, gc.site_id, gc.classification_type
            FROM companies c
            JOIN months m ON m.id = c.month_id
            JOIN years y ON y.id = m.year_id
@@ -2525,7 +2852,9 @@ async function startServer() {
            JOIN ged_sites gs ON gs.id = gc.site_id
            WHERE c.id = ? AND c.deleted_at IS NULL AND m.deleted_at IS NULL AND y.deleted_at IS NULL AND gc.deleted_at IS NULL AND gs.deleted_at IS NULL`
         )
-        .get(companyId) as { id: string; classification_id: string; site_id: string; classification_type: string } | undefined;
+        .get(companyId) as
+        | { id: string; company_name: string; classification_id: string; site_id: string; classification_type: string }
+        | undefined;
       if (!compInfo) {
         res.status(404).json({ error: 'Assurance introuvable.' });
         return;
@@ -2541,6 +2870,7 @@ async function startServer() {
         return;
       }
       isCentre = compInfo.classification_type === 'centre';
+      parentCompanyName = compInfo.company_name;
       const dup = db
         .prepare('SELECT id FROM sub_companies WHERE company_id = ? AND lower(name) = lower(?) AND deleted_at IS NULL')
         .get(companyId, name);
@@ -2561,6 +2891,13 @@ async function startServer() {
       name,
       new Date().toISOString()
     );
+    if (req.body?.saveToCatalog !== false) {
+      if (isCentre) {
+        ensureCatalogEntityExists('centre', name);
+      } else if (parentCompanyName) {
+        ensureCatalogGroupExists(parentCompanyName, name);
+      }
+    }
     syncUploadDirectoryTree();
     recordAuditLog({
       userId: req.user!.id,
@@ -2912,7 +3249,7 @@ async function startServer() {
         return;
       }
 
-      // Validate all file formats before moving into the hierarchical /data/uploads tree
+      // Validate all file formats & file signatures before moving into the hierarchical /data/uploads tree
       const preparedMeta: Array<{ file: Express.Multer.File; ext: string; fmt: DocumentFormat }> = [];
       for (const f of files) {
         const ext = path.extname(f.originalname || '').toLowerCase();
@@ -2922,39 +3259,21 @@ async function startServer() {
           res.status(400).json({ error: `Format non pris en charge pour ${f.originalname}.` });
           return;
         }
+        const stagedPath = resolveConfinedPath(TMP_UPLOADS_DIR, f.filename);
+        if (!stagedPath || !validateFileMagicBytes(stagedPath, ext)) {
+          cleanupFiles();
+          res.status(400).json({ error: `Le contenu du fichier « ${f.originalname} » ne correspond pas à son extension.` });
+          return;
+        }
         preparedMeta.push({ file: f, ext, fmt });
       }
 
-      const customTitle = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
-      const notes = typeof req.body?.notes === 'string' ? req.body.notes.trim() : '';
-      const tagsRaw = req.body?.tags;
-      let tags: Array<{ name: string; color: string }> = [];
-      if (typeof tagsRaw === 'string') {
-        try {
-          const parsed = JSON.parse(tagsRaw);
-          if (Array.isArray(parsed)) {
-            tags = parsed.map((t: any) => ({ name: String(t?.name || '').trim(), color: String(t?.color || '#3B82F6') })).filter((t: any) => t.name.length > 0);
-          } else {
-            tags = tagsRaw.split(',').map((t: string) => t.trim()).filter(Boolean).map((name: string) => ({ name, color: '#3B82F6' }));
-          }
-        } catch {
-          tags = tagsRaw.split(',').map((t: string) => t.trim()).filter(Boolean).map((name: string) => ({ name, color: '#3B82F6' }));
-        }
-      } else if (Array.isArray(tagsRaw)) {
-        tags = tagsRaw.map((t: any) => ({ name: String(t?.name || '').trim(), color: String(t?.color || '#3B82F6') })).filter((t: any) => t.name.length > 0);
-      }
-
-      const metadataRaw = req.body?.metadata;
-      let metadata: Record<string, string> = {};
-      if (typeof metadataRaw === 'string') {
-        try {
-          metadata = JSON.parse(metadataRaw);
-        } catch {
-          metadata = {};
-        }
-      } else if (metadataRaw && typeof metadataRaw === 'object' && !Array.isArray(metadataRaw)) {
-        metadata = metadataRaw;
-      }
+      const customTitle =
+        typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, MAX_DOC_TITLE_LENGTH) : '';
+      const notes =
+        typeof req.body?.notes === 'string' ? req.body.notes.trim().slice(0, MAX_DOC_NOTES_LENGTH) : '';
+      const tags = sanitizeDocumentTags(req.body?.tags);
+      const metadata = sanitizeDocumentMetadata(req.body?.metadata);
 
       const now = new Date().toISOString();
       const createdIds: string[] = [];
@@ -2965,6 +3284,16 @@ async function startServer() {
           size_bytes, document_type_id, tags_json, metadata_json, notes, author_id, author_name, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
+
+      const stagedMoves: Array<{
+        docId: string;
+        finalTitle: string;
+        originalFilename: string;
+        storedRelativePath: string;
+        fmt: DocumentFormat;
+        contentType: string;
+        size: number;
+      }> = [];
 
       try {
         for (let i = 0; i < preparedMeta.length; i++) {
@@ -2978,38 +3307,52 @@ async function startServer() {
           movedRelativePaths.push(allocated.storedRelativePath);
 
           const docId = createId('doc');
-          const baseName = path.basename(f.originalname, ext);
-          const finalTitle =
+          const baseName = path.basename(f.originalname, ext).slice(0, MAX_DOC_TITLE_LENGTH);
+          const finalTitle = (
             customTitle && preparedMeta.length === 1
               ? customTitle
               : customTitle && preparedMeta.length > 1
                 ? `${customTitle} (${i + 1})`
-                : baseName;
+                : baseName
+          ).slice(0, MAX_DOC_TITLE_LENGTH);
 
-          insertStmt.run(
+          stagedMoves.push({
             docId,
-            subCompanyId,
             finalTitle,
-            f.originalname,
-            allocated.storedRelativePath,
+            originalFilename: f.originalname,
+            storedRelativePath: allocated.storedRelativePath,
             fmt,
-            getSafeContentType(ext, f.mimetype),
-            f.size,
-            documentTypeId,
-            JSON.stringify(tags),
-            JSON.stringify(metadata),
-            notes,
-            req.user!.id,
-            req.user!.fullName,
-            now
-          );
-          createdIds.push(docId);
+            contentType: getSafeContentType(ext, f.mimetype),
+            size: f.size,
+          });
         }
+
+        const insertTx = db.transaction(() => {
+          const tagsJson = JSON.stringify(tags);
+          const metadataJson = JSON.stringify(metadata);
+          for (const item of stagedMoves) {
+            insertStmt.run(
+              item.docId,
+              subCompanyId,
+              item.finalTitle,
+              item.originalFilename,
+              item.storedRelativePath,
+              item.fmt,
+              item.contentType,
+              item.size,
+              documentTypeId,
+              tagsJson,
+              metadataJson,
+              notes,
+              req.user!.id,
+              req.user!.fullName,
+              now
+            );
+            createdIds.push(item.docId);
+          }
+        });
+        insertTx();
       } catch (moveErr) {
-        if (createdIds.length > 0) {
-          const delDoc = db.prepare('DELETE FROM documents WHERE id = ?');
-          for (const id of createdIds) delDoc.run(id);
-        }
         cleanupFiles();
         console.error('Upload move error:', moveErr);
         res.status(500).json({ error: 'Erreur lors de l’enregistrement du fichier sur le stockage.' });
@@ -3040,6 +3383,174 @@ async function startServer() {
     });
   });
 
+  // Physical scanner discovery & acquisition (SANE / local installed scanner)
+  const runExecFileBuffer = (
+    cmd: string,
+    args: string[],
+    options: { timeout: number; maxBuffer: number }
+  ): Promise<Buffer> =>
+    new Promise((resolve, reject) => {
+      execFile(cmd, args, { ...options, encoding: 'buffer' }, (error, stdout) => {
+        if (error) {
+          reject(error);
+          return;
+        }
+        resolve(Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout || ''));
+      });
+    });
+
+  const parseScanimageOutput = (text: string): Array<{ id: string; label: string; source: 'sane' }> => {
+    const devices: Array<{ id: string; label: string; source: 'sane' }> = [];
+    const seen = new Set<string>();
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      if (line.includes('\t')) {
+        const [idPart, ...rest] = line.split('\t');
+        const id = idPart.trim();
+        const label = rest.join(' ').trim() || id;
+        if (id && !seen.has(id)) {
+          seen.add(id);
+          devices.push({ id, label, source: 'sane' });
+        }
+        continue;
+      }
+      const match = line.match(/^device\s+`([^']+)'\s+is\s+a\s+(.+)$/i);
+      if (match) {
+        const id = match[1].trim();
+        const label = match[2].trim();
+        if (id && !seen.has(id)) {
+          seen.add(id);
+          devices.push({ id, label, source: 'sane' });
+        }
+      }
+    }
+    return devices;
+  };
+
+  app.get(
+    '/api/scanner/devices',
+    requireAuth,
+    requireSubPermission('uploadScan', 'scanDocuments'),
+    async (_req: AuthedRequest, res) => {
+      try {
+        const out = await runExecFileBuffer('scanimage', ['-f', '%d\t%v %m (%t)\n'], {
+          timeout: 6000,
+          maxBuffer: 1024 * 1024,
+        });
+        const devices = parseScanimageOutput(out.toString('utf8'));
+        res.json({ available: true, devices });
+      } catch (err: any) {
+        if (err?.code === 'ENOENT') {
+          res.json({
+            available: false,
+            devices: [],
+            message: 'Aucun service SANE (scanimage) détecté sur le poste serveur.',
+          });
+          return;
+        }
+        try {
+          const fallbackOut = await runExecFileBuffer('scanimage', ['-L'], {
+            timeout: 6000,
+            maxBuffer: 1024 * 1024,
+          });
+          const devices = parseScanimageOutput(fallbackOut.toString('utf8'));
+          res.json({ available: true, devices });
+        } catch (fallbackErr: any) {
+          res.json({
+            available: fallbackErr?.code !== 'ENOENT',
+            devices: [],
+            message:
+              fallbackErr?.code === 'ENOENT'
+                ? 'Aucun service SANE (scanimage) détecté sur le poste serveur.'
+                : 'Impossible d’interroger les pilotes de scanner installés.',
+          });
+        }
+      }
+    }
+  );
+
+  app.post(
+    '/api/scanner/scan',
+    requireAuth,
+    requireSubPermission('uploadScan', 'scanDocuments'),
+    async (req: AuthedRequest, res) => {
+      const deviceId = typeof req.body?.deviceId === 'string' ? req.body.deviceId.trim() : '';
+      const rawResolution = Number(req.body?.resolution ?? 300);
+      const rawColorMode = typeof req.body?.colorMode === 'string' ? req.body.colorMode.trim() : 'Color';
+
+      if (
+        !deviceId ||
+        deviceId.length > 240 ||
+        deviceId.startsWith('-') ||
+        !/^[a-zA-Z0-9_.:/+@\- ]+$/.test(deviceId)
+      ) {
+        res.status(400).json({ error: 'Identifiant de scanner invalide.' });
+        return;
+      }
+
+      const resolution = rawResolution === 150 || rawResolution === 300 || rawResolution === 600 ? rawResolution : 300;
+      const colorMode =
+        rawColorMode === 'Color' || rawColorMode === 'Gray' || rawColorMode === 'Lineart' ? rawColorMode : 'Color';
+
+      try {
+        const pngBuffer = await runExecFileBuffer(
+          'scanimage',
+          ['--device-name', deviceId, '--resolution', String(resolution), '--mode', colorMode, '--format=png'],
+          {
+            timeout: 45000,
+            maxBuffer: 25 * 1024 * 1024,
+          }
+        );
+
+        if (!pngBuffer || pngBuffer.length === 0) {
+          res.status(502).json({ error: 'Le scanner n’a renvoyé aucune image.' });
+          return;
+        }
+
+        res.json({
+          mimeType: 'image/png',
+          dataBase64: pngBuffer.toString('base64'),
+        });
+      } catch (err: any) {
+        if (err?.code === 'ENOENT') {
+          res.status(503).json({
+            error: 'Pilote de numérisation SANE introuvable sur le poste serveur.',
+          });
+          return;
+        }
+        if (err?.killed || err?.signal === 'SIGTERM') {
+          res.status(504).json({
+            error: 'Le scanner n’a pas répondu dans le délai imparti.',
+          });
+          return;
+        }
+        res.status(502).json({
+          error: 'Échec de l’ouverture ou de la numérisation depuis le scanner sélectionné.',
+        });
+      }
+    }
+  );
+
+  app.get(
+    '/api/scanner/extension.zip',
+    requireAuth,
+    requireSubPermission('uploadScan', 'scanDocuments'),
+    (_req: AuthedRequest, res) => {
+      const zipfile = new yazl.ZipFile();
+      const files = getBrowserExtensionFiles();
+      for (const f of files) {
+        zipfile.addBuffer(Buffer.from(f.content, 'utf8'), `ged-scanner-extension/${f.name}`);
+      }
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('Content-Disposition', 'attachment; filename="GED-Scanner-Extension.zip"');
+      zipfile.outputStream.pipe(res);
+      zipfile.end();
+    }
+  );
+
   // Update document metadata
   app.patch('/api/documents/:id', requireAuth, requireSubPermission('uploadScan', 'editMetadata'), (req: AuthedRequest, res) => {
     const existing = db
@@ -3061,19 +3572,24 @@ async function startServer() {
       return;
     }
 
-    const title = typeof req.body?.title === 'string' && req.body.title.trim() ? req.body.title.trim() : existing.title;
+    const title =
+      typeof req.body?.title === 'string' && req.body.title.trim()
+        ? req.body.title.trim().slice(0, MAX_DOC_TITLE_LENGTH)
+        : existing.title;
     const documentTypeId =
       typeof req.body?.documentTypeId === 'string' && req.body.documentTypeId
         ? req.body.documentTypeId
         : existing.document_type_id;
-    const notes = typeof req.body?.notes === 'string' ? req.body.notes.trim() : existing.notes;
+    const notes =
+      typeof req.body?.notes === 'string' ? req.body.notes.trim().slice(0, MAX_DOC_NOTES_LENGTH) : existing.notes;
     const tags = Array.isArray(req.body?.tags)
-      ? req.body.tags.map((t: any) => ({ name: String(t?.name || '').trim(), color: String(t?.color || '#3B82F6') })).filter((t: any) => t.name.length > 0)
+      ? sanitizeDocumentTags(req.body.tags)
       : parseDocumentTags(existing.tags_json);
 
-    const metadata = req.body?.metadata && typeof req.body.metadata === 'object' && !Array.isArray(req.body.metadata)
-      ? req.body.metadata
-      : parseDocumentMetadata(existing.metadata_json);
+    const metadata =
+      req.body?.metadata && typeof req.body.metadata === 'object' && !Array.isArray(req.body.metadata)
+        ? sanitizeDocumentMetadata(req.body.metadata)
+        : parseDocumentMetadata(existing.metadata_json);
 
     const typeExists = db.prepare('SELECT id FROM document_types WHERE id = ? AND deleted_at IS NULL').get(documentTypeId);
     if (!typeExists) {
@@ -3111,7 +3627,7 @@ async function startServer() {
     const isDownload = req.query.download === '1';
     const user = req.user!;
 
-    if (isDownload && !user.isAdmin && !user.permissions.download) {
+    if (isDownload && !hasSubPermission(user, 'download', 'downloadFiles')) {
       res.status(403).json({ error: 'Vous n’avez pas l’autorisation de télécharger ce document.' });
       return;
     }
@@ -3123,6 +3639,15 @@ async function startServer() {
     const row = db.prepare(`${DOC_SELECT_JOIN} WHERE d.id = ?`).get(req.params.id) as any;
     if (!row) {
       res.status(404).json({ error: 'Document introuvable.' });
+      return;
+    }
+    if (
+      row.deleted_at &&
+      !user.isAdmin &&
+      !hasSubPermission(user, 'trashManage', 'trashRestore') &&
+      !hasSubPermission(user, 'trashManage', 'trashPurge')
+    ) {
+      res.status(403).json({ error: 'Ce document est dans la corbeille.' });
       return;
     }
     if (
@@ -3164,6 +3689,10 @@ async function startServer() {
 
     res.setHeader('Content-Type', contentType);
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
+    if (isDownload || contentType.startsWith('text/')) {
+      res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
+    }
     res.setHeader(
       'Content-Disposition',
       `${isDownload ? 'attachment' : 'inline'}; filename="${safeName}"`
@@ -3402,6 +3931,8 @@ async function startServer() {
     'sub_company',
     'user',
     'document_type',
+    'catalog_entity',
+    'catalog_group',
   ]);
 
   function parseRequestedTrashItems(body: any): Array<{ kind: TrashItemKind; id: string }> {
@@ -3457,6 +3988,8 @@ async function startServer() {
       document_type: 7,
       document: 8,
       user: 9,
+      catalog_entity: 10,
+      catalog_group: 11,
     };
     const ordered = [...requested].sort((a, b) => restorePriority[a.kind] - restorePriority[b.kind]);
 
@@ -3776,6 +4309,79 @@ async function startServer() {
               targetLabel: row.label,
             });
             count++;
+          } else if (item.kind === 'catalog_entity') {
+            const row = db
+              .prepare('SELECT id, entity_type, name FROM entity_catalog WHERE id = ? AND deleted_at IS NOT NULL')
+              .get(item.id) as { id: string; entity_type: string; name: string } | undefined;
+            if (!row) continue;
+            const dup = db
+              .prepare(
+                'SELECT id FROM entity_catalog WHERE entity_type = ? AND lower(name) = lower(?) AND deleted_at IS NULL AND id != ?'
+              )
+              .get(row.entity_type, row.name, row.id);
+            if (dup) {
+              throw new TrashActionError(
+                409,
+                `${row.entity_type === 'centre' ? 'Un centre actif' : 'Une assurance active'} nommé(e) « ${row.name} » existe déjà.`
+              );
+            }
+            db.prepare('UPDATE entity_catalog SET deleted_at = NULL, deleted_by_name = NULL WHERE id = ?').run(row.id);
+            auditEntries.push({
+              userId: user.id,
+              username: user.username,
+              userFullName: user.fullName,
+              action: 'catalog.entity_restore',
+              actionLabel:
+                row.entity_type === 'centre'
+                  ? 'Restauration de centre (référentiel)'
+                  : 'Restauration d’assurance (référentiel)',
+              category: 'structure',
+              targetType: 'catalog_entity',
+              targetId: row.id,
+              targetLabel: row.name,
+            });
+            count++;
+          } else if (item.kind === 'catalog_group') {
+            const row = db
+              .prepare(
+                `SELECT g.id, g.catalog_entity_id, g.name, c.deleted_at as parent_deleted_at
+                 FROM entity_catalog_groups g
+                 JOIN entity_catalog c ON c.id = g.catalog_entity_id
+                 WHERE g.id = ? AND g.deleted_at IS NOT NULL`
+              )
+              .get(item.id) as
+              | { id: string; catalog_entity_id: string; name: string; parent_deleted_at: string | null }
+              | undefined;
+            if (!row) continue;
+            if (row.parent_deleted_at) {
+              throw new TrashActionError(
+                409,
+                `Impossible de restaurer le groupe « ${row.name} » tant que son assurance parente est dans la corbeille.`
+              );
+            }
+            const dup = db
+              .prepare(
+                'SELECT id FROM entity_catalog_groups WHERE catalog_entity_id = ? AND lower(name) = lower(?) AND deleted_at IS NULL AND id != ?'
+              )
+              .get(row.catalog_entity_id, row.name, row.id);
+            if (dup) {
+              throw new TrashActionError(409, `Un groupe actif nommé « ${row.name} » existe déjà pour cette assurance.`);
+            }
+            db.prepare('UPDATE entity_catalog_groups SET deleted_at = NULL, deleted_by_name = NULL WHERE id = ?').run(
+              row.id
+            );
+            auditEntries.push({
+              userId: user.id,
+              username: user.username,
+              userFullName: user.fullName,
+              action: 'catalog.group_restore',
+              actionLabel: 'Restauration de groupe d’assurance (référentiel)',
+              category: 'structure',
+              targetType: 'catalog_group',
+              targetId: row.id,
+              targetLabel: row.name,
+            });
+            count++;
           } else if (item.kind === 'document') {
             const row = db
               .prepare(
@@ -3910,6 +4516,8 @@ async function startServer() {
       site: 7,
       document_type: 8,
       user: 9,
+      catalog_group: 10,
+      catalog_entity: 11,
     };
     const ordered = [...requested].sort((a, b) => purgePriority[a.kind] - purgePriority[b.kind]);
     const purgingDocIds = new Set(ordered.filter((i) => i.kind === 'document').map((i) => i.id));
@@ -4164,6 +4772,45 @@ async function startServer() {
           targetLabel: row.label,
         });
         count++;
+      } else if (item.kind === 'catalog_entity') {
+        const row = db
+          .prepare('SELECT id, entity_type, name FROM entity_catalog WHERE id = ? AND deleted_at IS NOT NULL')
+          .get(item.id) as { id: string; entity_type: string; name: string } | undefined;
+        if (!row) continue;
+        db.prepare('DELETE FROM entity_catalog WHERE id = ?').run(row.id);
+        recordAuditLog({
+          userId: user.id,
+          username: user.username,
+          userFullName: user.fullName,
+          action: 'catalog.entity_purge',
+          actionLabel:
+            row.entity_type === 'centre'
+              ? 'Suppression définitive de centre (référentiel)'
+              : 'Suppression définitive d’assurance (référentiel)',
+          category: 'structure',
+          targetType: 'catalog_entity',
+          targetId: row.id,
+          targetLabel: row.name,
+        });
+        count++;
+      } else if (item.kind === 'catalog_group') {
+        const row = db
+          .prepare('SELECT id, name FROM entity_catalog_groups WHERE id = ? AND deleted_at IS NOT NULL')
+          .get(item.id) as { id: string; name: string } | undefined;
+        if (!row) continue;
+        db.prepare('DELETE FROM entity_catalog_groups WHERE id = ?').run(row.id);
+        recordAuditLog({
+          userId: user.id,
+          username: user.username,
+          userFullName: user.fullName,
+          action: 'catalog.group_purge',
+          actionLabel: 'Suppression définitive de groupe d’assurance (référentiel)',
+          category: 'structure',
+          targetType: 'catalog_group',
+          targetId: row.id,
+          targetLabel: row.name,
+        });
+        count++;
       } else if (item.kind === 'user') {
         const row = db
           .prepare('SELECT id, username, full_name FROM users WHERE id = ? AND deleted_at IS NOT NULL')
@@ -4248,7 +4895,8 @@ async function startServer() {
     const expiresInHours = Number(req.body?.expiresInHours);
     let expiresAt: string | null = null;
     if (Number.isFinite(expiresInHours) && expiresInHours > 0) {
-      expiresAt = new Date(Date.now() + expiresInHours * 3600 * 1000).toISOString();
+      const clampedHours = Math.min(87600, expiresInHours);
+      expiresAt = new Date(Date.now() + clampedHours * 3600 * 1000).toISOString();
     }
 
     const id = createId('shr');
@@ -4336,6 +4984,10 @@ async function startServer() {
 
   // Public Share View (no auth required; validated via unguessable token + expiry + revocation)
   app.get('/api/share/public/:token', (req, res) => {
+    if (!isValidShareToken(req.params.token)) {
+      res.status(404).json({ error: 'Ce lien de partage est invalide ou a été révoqué.' });
+      return;
+    }
     const share = db
       .prepare('SELECT * FROM share_links WHERE token = ? AND revoked_at IS NULL')
       .get(req.params.token) as any;
@@ -4356,6 +5008,8 @@ async function startServer() {
       return;
     }
 
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('Referrer-Policy', 'no-referrer');
     res.json({
       document: mapDocumentRow(docRow),
       expiresAt: share.expires_at,
@@ -4365,6 +5019,10 @@ async function startServer() {
   });
 
   app.get('/api/share/public/:token/file', (req, res) => {
+    if (!isValidShareToken(req.params.token)) {
+      res.status(404).json({ error: 'Lien invalide ou expiré.' });
+      return;
+    }
     const share = db
       .prepare('SELECT * FROM share_links WHERE token = ? AND revoked_at IS NULL')
       .get(req.params.token) as any;
@@ -4397,8 +5055,14 @@ async function startServer() {
     }
     const isDownload = req.query.download === '1';
     const ext = path.extname(docRow.original_filename || docRow.stored_filename).toLowerCase();
-    res.setHeader('Content-Type', getSafeContentType(ext, docRow.mime_type));
+    const contentType = getSafeContentType(ext, docRow.mime_type);
+    res.setHeader('Content-Type', contentType);
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    if (isDownload || contentType.startsWith('text/')) {
+      res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
+    }
     res.setHeader(
       'Content-Disposition',
       `${isDownload ? 'attachment' : 'inline'}; filename="${sanitizeDownloadFilename(docRow.original_filename)}"`
@@ -4597,6 +5261,12 @@ async function startServer() {
 
     if (!isActive) {
       db.prepare('DELETE FROM sessions WHERE user_id = ?').run(req.params.id);
+    } else if (newPassword.length >= 4) {
+      if (req.user?.id === req.params.id && req.authToken) {
+        db.prepare('DELETE FROM sessions WHERE user_id = ? AND token != ?').run(req.params.id, req.authToken);
+      } else {
+        db.prepare('DELETE FROM sessions WHERE user_id = ?').run(req.params.id);
+      }
     }
 
     const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(req.params.id) as any;
@@ -4660,6 +5330,17 @@ async function startServer() {
   // ADMIN: Full data reset with server-issued 10-character alphanumeric confirmation code
   const RESET_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   const resetChallenges = new Map<string, { code: string; expiresAt: number; attempts: number }>();
+  const MAX_RESET_CHALLENGES = 500;
+
+  function pruneExpiredResetChallenges(now: number): void {
+    for (const [k, v] of resetChallenges) {
+      if (v.expiresAt <= now) resetChallenges.delete(k);
+    }
+    if (resetChallenges.size >= MAX_RESET_CHALLENGES) {
+      const oldestKey = resetChallenges.keys().next().value;
+      if (oldestKey !== undefined) resetChallenges.delete(oldestKey);
+    }
+  }
 
   function generateResetCode(): string {
     const bytes = crypto.randomBytes(10);
@@ -4671,9 +5352,11 @@ async function startServer() {
   }
 
   app.post('/api/admin/reset/challenge', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+    const now = Date.now();
+    pruneExpiredResetChallenges(now);
     const key = `${req.user!.id}:${req.authToken || ''}`;
     const code = generateResetCode();
-    const expiresAt = Date.now() + 10 * 60 * 1000;
+    const expiresAt = now + 10 * 60 * 1000;
     resetChallenges.set(key, { code, expiresAt, attempts: 0 });
     res.json({ code, expiresAt: new Date(expiresAt).toISOString() });
   });
@@ -4770,9 +5453,38 @@ async function startServer() {
         return;
       }
       const file = req.file;
-      const kind = req.body?.kind === 'favicon' ? 'favicon' : 'logo';
+      const rawKind = req.body?.kind;
+      if (rawKind !== 'logo' && rawKind !== 'favicon') {
+        if (file) {
+          const tmpPath = resolveConfinedPath(BRAND_DIR, file.filename);
+          if (tmpPath && fs.existsSync(tmpPath)) {
+            try {
+              fs.unlinkSync(tmpPath);
+            } catch {
+              // ignore cleanup errors
+            }
+          }
+        }
+        res.status(400).json({ error: 'Type de média invalide (logo ou favicon requis).' });
+        return;
+      }
+      const kind = rawKind;
       if (!file) {
         res.status(400).json({ error: 'Aucun fichier image fourni.' });
+        return;
+      }
+
+      const uploadedPath = resolveConfinedPath(BRAND_DIR, file.filename);
+      const ext = path.extname(file.originalname || file.filename).toLowerCase();
+      if (!uploadedPath || !validateFileMagicBytes(uploadedPath, ext)) {
+        if (uploadedPath && fs.existsSync(uploadedPath)) {
+          try {
+            fs.unlinkSync(uploadedPath);
+          } catch {
+            // ignore cleanup errors
+          }
+        }
+        res.status(400).json({ error: 'Le contenu du fichier image ne correspond pas à son extension.' });
         return;
       }
 
@@ -4780,7 +5492,13 @@ async function startServer() {
       const oldFilename = kind === 'favicon' ? row?.favicon_filename : row?.logo_filename;
       if (oldFilename) {
         const oldPath = resolveConfinedPath(BRAND_DIR, oldFilename);
-        if (oldPath && fs.existsSync(oldPath)) fs.unlinkSync(oldPath);
+        if (oldPath && fs.existsSync(oldPath)) {
+          try {
+            fs.unlinkSync(oldPath);
+          } catch {
+            // ignore stale file deletion errors
+          }
+        }
       }
 
       const col = kind === 'favicon' ? 'favicon_filename' : 'logo_filename';
@@ -4800,12 +5518,23 @@ async function startServer() {
   });
 
   app.delete('/api/admin/brand/asset/:kind', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
-    const kind = req.params.kind === 'favicon' ? 'favicon' : 'logo';
+    const rawKind = req.params.kind;
+    if (rawKind !== 'logo' && rawKind !== 'favicon') {
+      res.status(400).json({ error: 'Type de média invalide (logo ou favicon requis).' });
+      return;
+    }
+    const kind = rawKind;
     const row = db.prepare('SELECT logo_filename, favicon_filename FROM brand_settings WHERE id = 1').get() as any;
     const oldFilename = kind === 'favicon' ? row?.favicon_filename : row?.logo_filename;
     if (oldFilename) {
       const oldPath = resolveConfinedPath(BRAND_DIR, oldFilename);
-      if (oldPath && fs.existsSync(oldPath)) fs.unlinkSync(oldPath);
+      if (oldPath && fs.existsSync(oldPath)) {
+        try {
+          fs.unlinkSync(oldPath);
+        } catch {
+          // ignore stale file deletion errors
+        }
+      }
     }
     const col = kind === 'favicon' ? 'favicon_filename' : 'logo_filename';
     db.prepare(`UPDATE brand_settings SET ${col} = NULL WHERE id = 1`).run();
@@ -5026,6 +5755,845 @@ async function startServer() {
     });
   });
 
+  // Catalog: Assurances & Centres master directory + Assurance groups + multi-month linking
+  app.get('/api/catalog-entities', requireAuth, (req: AuthedRequest, res) => {
+    const rawType = typeof req.query.type === 'string' ? req.query.type.trim() : '';
+    if (rawType && rawType !== 'assurance' && rawType !== 'centre') {
+      res.status(400).json({ error: 'Type de référentiel invalide.' });
+      return;
+    }
+
+    const classifications = getScopedClassifications(req.user!);
+    const assuranceMonthsByName = new Map<string, Set<string>>();
+    const centreMonthsByName = new Map<string, Set<string>>();
+    const assuranceGroupCompaniesByKey = new Map<string, Set<string>>();
+
+    for (const cls of classifications) {
+      for (const year of cls.years) {
+        for (const month of year.months) {
+          if (cls.type === 'centre') {
+            for (const co of month.companies) {
+              for (const sc of co.subCompanies) {
+                if (sc.name === CENTRE_LEAF_GROUP_NAME) continue;
+                const key = sc.name.trim().toLowerCase();
+                if (!centreMonthsByName.has(key)) centreMonthsByName.set(key, new Set());
+                centreMonthsByName.get(key)!.add(month.id);
+              }
+            }
+          } else {
+            for (const co of month.companies) {
+              if (co.name === INTERNAL_COMPANY_NAME) continue;
+              const coKey = co.name.trim().toLowerCase();
+              if (!assuranceMonthsByName.has(coKey)) assuranceMonthsByName.set(coKey, new Set());
+              assuranceMonthsByName.get(coKey)!.add(month.id);
+              for (const sc of co.subCompanies) {
+                if (sc.name === CENTRE_LEAF_GROUP_NAME) continue;
+                const grpKey = `${coKey}::${sc.name.trim().toLowerCase()}`;
+                if (!assuranceGroupCompaniesByKey.has(grpKey)) assuranceGroupCompaniesByKey.set(grpKey, new Set());
+                assuranceGroupCompaniesByKey.get(grpKey)!.add(co.id);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const rows = (
+      rawType
+        ? db
+            .prepare(
+              'SELECT id, entity_type, name, notes, created_at FROM entity_catalog WHERE deleted_at IS NULL AND entity_type = ? ORDER BY lower(name) ASC'
+            )
+            .all(rawType)
+        : db
+            .prepare(
+              'SELECT id, entity_type, name, notes, created_at FROM entity_catalog WHERE deleted_at IS NULL ORDER BY entity_type ASC, lower(name) ASC'
+            )
+            .all()
+    ) as Array<{
+      id: string;
+      entity_type: CatalogEntityType;
+      name: string;
+      notes: string;
+      created_at: string;
+    }>;
+
+    const groupRows = db
+      .prepare(
+        'SELECT id, catalog_entity_id, name, notes, created_at FROM entity_catalog_groups WHERE deleted_at IS NULL ORDER BY lower(name) ASC'
+      )
+      .all() as Array<{
+      id: string;
+      catalog_entity_id: string;
+      name: string;
+      notes: string;
+      created_at: string;
+    }>;
+
+    const groupsByAssuranceId = new Map<string, typeof groupRows>();
+    for (const g of groupRows) {
+      if (!groupsByAssuranceId.has(g.catalog_entity_id)) groupsByAssuranceId.set(g.catalog_entity_id, []);
+      groupsByAssuranceId.get(g.catalog_entity_id)!.push(g);
+    }
+
+    const entities: CatalogEntity[] = rows.map((row) => {
+      const key = row.name.trim().toLowerCase();
+      const linkedSet =
+        row.entity_type === 'centre' ? centreMonthsByName.get(key) : assuranceMonthsByName.get(key);
+      const rawGroups = groupsByAssuranceId.get(row.id) || [];
+      const groups: CatalogAssuranceGroup[] | undefined =
+        row.entity_type === 'assurance'
+          ? rawGroups.map((g) => {
+              const grpKey = `${key}::${g.name.trim().toLowerCase()}`;
+              return {
+                id: g.id,
+                catalogEntityId: g.catalog_entity_id,
+                name: g.name,
+                notes: g.notes || '',
+                linkedCompanyCount: assuranceGroupCompaniesByKey.get(grpKey)?.size ?? 0,
+                createdAt: g.created_at,
+              };
+            })
+          : undefined;
+
+      return {
+        id: row.id,
+        entityType: row.entity_type,
+        name: row.name,
+        notes: row.notes || '',
+        linkedMonthCount: linkedSet ? linkedSet.size : 0,
+        ...(groups ? { groups } : {}),
+        createdAt: row.created_at,
+      };
+    });
+
+    res.json({ entities });
+  });
+
+  app.post(
+    '/api/catalog-entities',
+    requireAuth,
+    requireSubPermission('manageCatalog', 'catalogManage'),
+    (req: AuthedRequest, res) => {
+      const entityType: CatalogEntityType | null =
+        req.body?.entityType === 'assurance' || req.body?.entityType === 'centre' ? req.body.entityType : null;
+      const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+      const notes = typeof req.body?.notes === 'string' ? req.body.notes.trim() : '';
+
+      if (!entityType) {
+        res.status(400).json({ error: 'Type d’entité invalide (assurance ou centre).' });
+        return;
+      }
+      if (name.length < 2) {
+        res.status(400).json({ error: 'Le nom doit contenir au moins 2 caractères.' });
+        return;
+      }
+      if (name === INTERNAL_COMPANY_NAME || name === CENTRE_LEAF_GROUP_NAME) {
+        res.status(400).json({ error: 'Ce nom est réservé par le système.' });
+        return;
+      }
+
+      const dup = db
+        .prepare(
+          'SELECT id FROM entity_catalog WHERE entity_type = ? AND lower(name) = lower(?) AND deleted_at IS NULL'
+        )
+        .get(entityType, name);
+      if (dup) {
+        res.status(409).json({
+          error:
+            entityType === 'centre'
+              ? `Le centre « ${name} » existe déjà dans la liste.`
+              : `L’assurance « ${name} » existe déjà dans la liste.`,
+        });
+        return;
+      }
+
+      const id = createId(entityType === 'centre' ? 'cat_ctr' : 'cat_ass');
+      const createdAt = new Date().toISOString();
+      db.prepare(
+        'INSERT INTO entity_catalog (id, entity_type, name, notes, created_at) VALUES (?, ?, ?, ?, ?)'
+      ).run(id, entityType, name, notes, createdAt);
+
+      recordAuditLog({
+        userId: req.user!.id,
+        username: req.user!.username,
+        userFullName: req.user!.fullName,
+        action: 'catalog.entity_create',
+        actionLabel:
+          entityType === 'centre' ? 'Ajout de centre au référentiel' : 'Ajout d’assurance au référentiel',
+        category: 'structure',
+        targetType: 'catalog_entity',
+        targetId: id,
+        targetLabel: name,
+      });
+
+      res.status(201).json({
+        entity: {
+          id,
+          entityType,
+          name,
+          notes,
+          linkedMonthCount: 0,
+          createdAt,
+        } satisfies CatalogEntity,
+      });
+    }
+  );
+
+  app.patch(
+    '/api/catalog-entities/:id',
+    requireAuth,
+    requireSubPermission('manageCatalog', 'catalogManage'),
+    (req: AuthedRequest, res) => {
+      const existing = db
+        .prepare('SELECT id, entity_type, name, notes, created_at FROM entity_catalog WHERE id = ? AND deleted_at IS NULL')
+        .get(req.params.id) as
+        | { id: string; entity_type: CatalogEntityType; name: string; notes: string; created_at: string }
+        | undefined;
+      if (!existing) {
+        res.status(404).json({ error: 'Élément introuvable dans la liste.' });
+        return;
+      }
+
+      const name = typeof req.body?.name === 'string' ? req.body.name.trim() : existing.name;
+      const notes = typeof req.body?.notes === 'string' ? req.body.notes.trim() : existing.notes;
+      if (name.length < 2) {
+        res.status(400).json({ error: 'Le nom doit contenir au moins 2 caractères.' });
+        return;
+      }
+      if (name === INTERNAL_COMPANY_NAME || name === CENTRE_LEAF_GROUP_NAME) {
+        res.status(400).json({ error: 'Ce nom est réservé par le système.' });
+        return;
+      }
+
+      const dup = db
+        .prepare(
+          'SELECT id FROM entity_catalog WHERE entity_type = ? AND lower(name) = lower(?) AND deleted_at IS NULL AND id != ?'
+        )
+        .get(existing.entity_type, name, existing.id);
+      if (dup) {
+        res.status(409).json({
+          error:
+            existing.entity_type === 'centre'
+              ? `Un centre nommé « ${name} » existe déjà.`
+              : `Une assurance nommée « ${name} » existe déjà.`,
+        });
+        return;
+      }
+
+      db.prepare('UPDATE entity_catalog SET name = ?, notes = ? WHERE id = ?').run(name, notes, existing.id);
+
+      recordAuditLog({
+        userId: req.user!.id,
+        username: req.user!.username,
+        userFullName: req.user!.fullName,
+        action: 'catalog.entity_update',
+        actionLabel:
+          existing.entity_type === 'centre'
+            ? 'Modification de centre (référentiel)'
+            : 'Modification d’assurance (référentiel)',
+        category: 'structure',
+        targetType: 'catalog_entity',
+        targetId: existing.id,
+        targetLabel: name,
+      });
+
+      res.json({
+        entity: {
+          id: existing.id,
+          entityType: existing.entity_type,
+          name,
+          notes,
+          linkedMonthCount: 0,
+          createdAt: existing.created_at,
+        } satisfies CatalogEntity,
+      });
+    }
+  );
+
+  app.delete(
+    '/api/catalog-entities/:id',
+    requireAuth,
+    requireSubPermission('manageCatalog', 'catalogDelete'),
+    (req: AuthedRequest, res) => {
+      const existing = db
+        .prepare('SELECT id, entity_type, name FROM entity_catalog WHERE id = ? AND deleted_at IS NULL')
+        .get(req.params.id) as { id: string; entity_type: CatalogEntityType; name: string } | undefined;
+      if (!existing) {
+        res.status(404).json({ error: 'Élément introuvable dans la liste.' });
+        return;
+      }
+
+      db.prepare('UPDATE entity_catalog SET deleted_at = ?, deleted_by_name = ? WHERE id = ?').run(
+        new Date().toISOString(),
+        req.user!.fullName,
+        existing.id
+      );
+
+      recordAuditLog({
+        userId: req.user!.id,
+        username: req.user!.username,
+        userFullName: req.user!.fullName,
+        action: 'catalog.entity_trash',
+        actionLabel:
+          existing.entity_type === 'centre'
+            ? 'Mise à la corbeille de centre (référentiel)'
+            : 'Mise à la corbeille d’assurance (référentiel)',
+        category: 'structure',
+        targetType: 'catalog_entity',
+        targetId: existing.id,
+        targetLabel: existing.name,
+      });
+
+      res.json({ ok: true, retentionDays: TRASH_RETENTION_DAYS });
+    }
+  );
+
+  app.post(
+    '/api/catalog-entities/link-months',
+    requireAuth,
+    (req: AuthedRequest, res) => {
+      if (
+        !hasSubPermission(req.user!, 'manageCatalog', 'catalogLink') &&
+        !hasSubPermission(req.user!, 'manageEntities', 'entityCreate')
+      ) {
+        res.status(403).json({ error: 'Vous n’avez pas l’autorisation de lier des assurances ou centres aux mois.' });
+        return;
+      }
+      const entityType: CatalogEntityType | null =
+        req.body?.entityType === 'assurance' || req.body?.entityType === 'centre' ? req.body.entityType : null;
+      if (!entityType) {
+        res.status(400).json({ error: 'Type d’entité invalide.' });
+        return;
+      }
+
+      const rawEntityIds: string[] = Array.isArray(req.body?.entityIds)
+        ? req.body.entityIds.filter((v: unknown): v is string => typeof v === 'string' && v.trim().length > 0)
+        : [];
+      const rawMonthIds: string[] = Array.isArray(req.body?.monthIds)
+        ? req.body.monthIds.filter((v: unknown): v is string => typeof v === 'string' && v.trim().length > 0)
+        : [];
+
+      const uniqueMonthIds = Array.from(new Set(rawMonthIds.map((m) => m.trim())));
+      if (uniqueMonthIds.length === 0) {
+        res.status(400).json({ error: 'Sélectionnez au moins un mois cible.' });
+        return;
+      }
+
+      const uniqueEntityIds = Array.from(new Set(rawEntityIds.map((e) => e.trim())));
+      if (uniqueEntityIds.length === 0) {
+        res.status(400).json({ error: 'Sélectionnez au moins un élément à lier.' });
+        return;
+      }
+
+      const catalogStmt = db.prepare(
+        'SELECT id, name FROM entity_catalog WHERE id = ? AND entity_type = ? AND deleted_at IS NULL'
+      );
+      const selectedEntities: Array<{ id: string; name: string }> = [];
+      for (const eid of uniqueEntityIds) {
+        const row = catalogStmt.get(eid, entityType) as { id: string; name: string } | undefined;
+        if (row) selectedEntities.push(row);
+      }
+      if (selectedEntities.length === 0) {
+        res.status(404).json({ error: 'Aucun élément valide trouvé dans la liste.' });
+        return;
+      }
+
+      const monthLookupStmt = db.prepare(
+        `SELECT m.id, m.label as month_label, y.label as year_label, gc.id as classification_id,
+                gc.name as classification_name, gc.site_id, gc.classification_type
+         FROM months m
+         JOIN years y ON y.id = m.year_id
+         JOIN ged_classifications gc ON gc.id = y.classification_id
+         JOIN ged_sites gs ON gs.id = gc.site_id
+         WHERE m.id = ? AND m.deleted_at IS NULL AND y.deleted_at IS NULL AND gc.deleted_at IS NULL AND gs.deleted_at IS NULL`
+      );
+
+      const validatedMonths: Array<{
+        id: string;
+        month_label: string;
+        year_label: string;
+        classification_name: string;
+      }> = [];
+
+      for (const monthId of uniqueMonthIds) {
+        const row = monthLookupStmt.get(monthId) as
+          | {
+              id: string;
+              month_label: string;
+              year_label: string;
+              classification_id: string;
+              classification_name: string;
+              site_id: string;
+              classification_type: string;
+            }
+          | undefined;
+        if (!row) {
+          res.status(404).json({ error: 'Un des mois sélectionnés est introuvable.' });
+          return;
+        }
+        if (!canAccessClassification(req.user!, row.site_id, row.classification_id)) {
+          res.status(403).json({
+            error: `Accès refusé pour lier vers le classeur « ${row.classification_name} ».`,
+          });
+          return;
+        }
+        if (row.classification_type !== entityType) {
+          res.status(400).json({
+            error:
+              entityType === 'centre'
+                ? `Le classeur « ${row.classification_name} » est de type Assurance, pas Centre.`
+                : `Le classeur « ${row.classification_name} » est de type Centre, pas Assurance.`,
+          });
+          return;
+        }
+        validatedMonths.push(row);
+      }
+
+      const includeGroups = req.body?.includeGroups !== false;
+
+      let linkedCount = 0;
+      let groupsLinkedCount = 0;
+      let skippedCount = 0;
+      const nowIso = new Date().toISOString();
+
+      const runLinkTx = db.transaction(() => {
+        if (entityType === 'assurance') {
+          const checkCompanyStmt = db.prepare(
+            'SELECT id FROM companies WHERE month_id = ? AND lower(name) = lower(?) AND deleted_at IS NULL'
+          );
+          const insertCompanyStmt = db.prepare(
+            'INSERT INTO companies (id, month_id, name, created_at) VALUES (?, ?, ?, ?)'
+          );
+          const getCatalogGroupsStmt = db.prepare(
+            'SELECT name FROM entity_catalog_groups WHERE catalog_entity_id = ? AND deleted_at IS NULL ORDER BY lower(name) ASC'
+          );
+          const checkSubCompanyStmt = db.prepare(
+            'SELECT id FROM sub_companies WHERE company_id = ? AND lower(name) = lower(?) AND deleted_at IS NULL'
+          );
+          const insertSubCompanyStmt = db.prepare(
+            'INSERT INTO sub_companies (id, company_id, name, created_at) VALUES (?, ?, ?, ?)'
+          );
+
+          const groupsCache = new Map<string, string[]>();
+          if (includeGroups) {
+            for (const ent of selectedEntities) {
+              const rows = getCatalogGroupsStmt.all(ent.id) as Array<{ name: string }>;
+              groupsCache.set(ent.id, rows.map((r) => r.name));
+            }
+          }
+
+          for (const month of validatedMonths) {
+            for (const ent of selectedEntities) {
+              const existingCo = checkCompanyStmt.get(month.id, ent.name) as { id: string } | undefined;
+              let companyId = existingCo?.id;
+              if (companyId) {
+                skippedCount++;
+              } else {
+                companyId = createId('co');
+                insertCompanyStmt.run(companyId, month.id, ent.name, nowIso);
+                linkedCount++;
+              }
+
+              if (includeGroups && companyId) {
+                const grpNames = groupsCache.get(ent.id) || [];
+                for (const grpName of grpNames) {
+                  if (checkSubCompanyStmt.get(companyId, grpName)) continue;
+                  insertSubCompanyStmt.run(createId('sub'), companyId, grpName, nowIso);
+                  groupsLinkedCount++;
+                }
+              }
+            }
+          }
+        } else {
+          const checkContainerStmt = db.prepare(
+            'SELECT id FROM companies WHERE month_id = ? AND name = ? AND deleted_at IS NULL LIMIT 1'
+          );
+          const insertContainerStmt = db.prepare(
+            'INSERT INTO companies (id, month_id, name, created_at) VALUES (?, ?, ?, ?)'
+          );
+          const checkCentreStmt = db.prepare(
+            `SELECT sc.id FROM sub_companies sc
+             JOIN companies c ON c.id = sc.company_id
+             WHERE c.month_id = ? AND lower(sc.name) = lower(?) AND sc.deleted_at IS NULL AND c.deleted_at IS NULL`
+          );
+          const insertCentreStmt = db.prepare(
+            'INSERT INTO sub_companies (id, company_id, name, created_at) VALUES (?, ?, ?, ?)'
+          );
+
+          for (const month of validatedMonths) {
+            let container = checkContainerStmt.get(month.id, INTERNAL_COMPANY_NAME) as { id: string } | undefined;
+            for (const ent of selectedEntities) {
+              if (checkCentreStmt.get(month.id, ent.name)) {
+                skippedCount++;
+                continue;
+              }
+              if (!container) {
+                const newCoId = createId('co');
+                insertContainerStmt.run(newCoId, month.id, INTERNAL_COMPANY_NAME, nowIso);
+                container = { id: newCoId };
+              }
+              insertCentreStmt.run(createId('sub'), container.id, ent.name, nowIso);
+              linkedCount++;
+            }
+          }
+        }
+      });
+
+      runLinkTx();
+
+      if (linkedCount > 0 || groupsLinkedCount > 0) {
+        syncUploadDirectoryTree();
+      }
+
+      recordAuditLog({
+        userId: req.user!.id,
+        username: req.user!.username,
+        userFullName: req.user!.fullName,
+        action: 'catalog.link_months',
+        actionLabel:
+          entityType === 'centre'
+            ? 'Liaison de centres aux mois'
+            : 'Liaison d’assurances aux mois',
+        category: 'structure',
+        targetType: 'catalog_entity',
+        targetLabel: selectedEntities.map((e) => e.name).join(', '),
+        details: `${linkedCount} liaison(s) créée(s) et ${groupsLinkedCount} groupe(s) propagé(s) sur ${validatedMonths.length} mois (${skippedCount} déjà présente(s))`,
+      });
+
+      res.json({ ok: true, linkedCount, groupsLinkedCount, skippedCount });
+    }
+  );
+
+  // Catalog Groups inside each Assurance
+  app.post(
+    '/api/catalog-entities/:id/groups',
+    requireAuth,
+    requireSubPermission('manageCatalog', 'catalogGroups'),
+    (req: AuthedRequest, res) => {
+      const assurance = db
+        .prepare("SELECT id, name FROM entity_catalog WHERE id = ? AND entity_type = 'assurance' AND deleted_at IS NULL")
+        .get(req.params.id) as { id: string; name: string } | undefined;
+      if (!assurance) {
+        res.status(404).json({ error: 'Assurance introuvable dans la liste.' });
+        return;
+      }
+
+      const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+      const notes = typeof req.body?.notes === 'string' ? req.body.notes.trim() : '';
+      if (name.length < 2) {
+        res.status(400).json({ error: 'Le nom du groupe doit contenir au moins 2 caractères.' });
+        return;
+      }
+      if (name === INTERNAL_COMPANY_NAME || name === CENTRE_LEAF_GROUP_NAME) {
+        res.status(400).json({ error: 'Ce nom est réservé par le système.' });
+        return;
+      }
+
+      const dup = db
+        .prepare(
+          'SELECT id FROM entity_catalog_groups WHERE catalog_entity_id = ? AND lower(name) = lower(?) AND deleted_at IS NULL'
+        )
+        .get(assurance.id, name);
+      if (dup) {
+        res.status(409).json({
+          error: `Le groupe « ${name} » existe déjà pour « ${assurance.name} ».`,
+        });
+        return;
+      }
+
+      const id = createId('cat_grp');
+      const createdAt = new Date().toISOString();
+      db.prepare(
+        'INSERT INTO entity_catalog_groups (id, catalog_entity_id, name, notes, created_at) VALUES (?, ?, ?, ?, ?)'
+      ).run(id, assurance.id, name, notes, createdAt);
+
+      recordAuditLog({
+        userId: req.user!.id,
+        username: req.user!.username,
+        userFullName: req.user!.fullName,
+        action: 'catalog.group_create',
+        actionLabel: 'Ajout de groupe à une assurance (référentiel)',
+        category: 'structure',
+        targetType: 'catalog_group',
+        targetId: id,
+        targetLabel: name,
+        details: `Assurance : ${assurance.name}`,
+      });
+
+      res.status(201).json({
+        group: {
+          id,
+          catalogEntityId: assurance.id,
+          name,
+          notes,
+          linkedCompanyCount: 0,
+          createdAt,
+        } satisfies CatalogAssuranceGroup,
+      });
+    }
+  );
+
+  app.patch(
+    '/api/catalog-entities/groups/:groupId',
+    requireAuth,
+    requireSubPermission('manageCatalog', 'catalogGroups'),
+    (req: AuthedRequest, res) => {
+      const existing = db
+        .prepare(
+          `SELECT g.id, g.catalog_entity_id, g.name, g.notes, g.created_at, c.name as assurance_name
+           FROM entity_catalog_groups g
+           JOIN entity_catalog c ON c.id = g.catalog_entity_id
+           WHERE g.id = ? AND g.deleted_at IS NULL AND c.deleted_at IS NULL`
+        )
+        .get(req.params.groupId) as
+        | {
+            id: string;
+            catalog_entity_id: string;
+            name: string;
+            notes: string;
+            created_at: string;
+            assurance_name: string;
+          }
+        | undefined;
+      if (!existing) {
+        res.status(404).json({ error: 'Groupe introuvable.' });
+        return;
+      }
+
+      const name = typeof req.body?.name === 'string' ? req.body.name.trim() : existing.name;
+      const notes = typeof req.body?.notes === 'string' ? req.body.notes.trim() : existing.notes;
+      if (name.length < 2) {
+        res.status(400).json({ error: 'Le nom du groupe doit contenir au moins 2 caractères.' });
+        return;
+      }
+      if (name === INTERNAL_COMPANY_NAME || name === CENTRE_LEAF_GROUP_NAME) {
+        res.status(400).json({ error: 'Ce nom est réservé par le système.' });
+        return;
+      }
+
+      const dup = db
+        .prepare(
+          'SELECT id FROM entity_catalog_groups WHERE catalog_entity_id = ? AND lower(name) = lower(?) AND deleted_at IS NULL AND id != ?'
+        )
+        .get(existing.catalog_entity_id, name, existing.id);
+      if (dup) {
+        res.status(409).json({
+          error: `Un groupe nommé « ${name} » existe déjà dans « ${existing.assurance_name} ».`,
+        });
+        return;
+      }
+
+      db.prepare('UPDATE entity_catalog_groups SET name = ?, notes = ? WHERE id = ?').run(name, notes, existing.id);
+
+      recordAuditLog({
+        userId: req.user!.id,
+        username: req.user!.username,
+        userFullName: req.user!.fullName,
+        action: 'catalog.group_update',
+        actionLabel: 'Modification de groupe d’assurance (référentiel)',
+        category: 'structure',
+        targetType: 'catalog_group',
+        targetId: existing.id,
+        targetLabel: name,
+        details: `Assurance : ${existing.assurance_name}`,
+      });
+
+      res.json({
+        group: {
+          id: existing.id,
+          catalogEntityId: existing.catalog_entity_id,
+          name,
+          notes,
+          linkedCompanyCount: 0,
+          createdAt: existing.created_at,
+        } satisfies CatalogAssuranceGroup,
+      });
+    }
+  );
+
+  app.delete(
+    '/api/catalog-entities/groups/:groupId',
+    requireAuth,
+    (req: AuthedRequest, res) => {
+      if (
+        !hasSubPermission(req.user!, 'manageCatalog', 'catalogGroups') &&
+        !hasSubPermission(req.user!, 'manageCatalog', 'catalogDelete')
+      ) {
+        res.status(403).json({ error: 'Vous n’avez pas l’autorisation de supprimer ce groupe.' });
+        return;
+      }
+      if (!hasSubPermission(req.user!, 'manageCatalog', 'catalogDelete')) {
+        res.status(403).json({ error: 'Action refusée : vous ne pouvez pas mettre les éléments du référentiel à la corbeille.' });
+        return;
+      }
+      const existing = db
+        .prepare(
+          `SELECT g.id, g.name, c.name as assurance_name
+           FROM entity_catalog_groups g
+           JOIN entity_catalog c ON c.id = g.catalog_entity_id
+           WHERE g.id = ? AND g.deleted_at IS NULL`
+        )
+        .get(req.params.groupId) as { id: string; name: string; assurance_name: string } | undefined;
+      if (!existing) {
+        res.status(404).json({ error: 'Groupe introuvable.' });
+        return;
+      }
+
+      db.prepare('UPDATE entity_catalog_groups SET deleted_at = ?, deleted_by_name = ? WHERE id = ?').run(
+        new Date().toISOString(),
+        req.user!.fullName,
+        existing.id
+      );
+
+      recordAuditLog({
+        userId: req.user!.id,
+        username: req.user!.username,
+        userFullName: req.user!.fullName,
+        action: 'catalog.group_trash',
+        actionLabel: 'Mise à la corbeille de groupe d’assurance (référentiel)',
+        category: 'structure',
+        targetType: 'catalog_group',
+        targetId: existing.id,
+        targetLabel: existing.name,
+        details: `Assurance : ${existing.assurance_name}`,
+      });
+
+      res.json({ ok: true, retentionDays: TRASH_RETENTION_DAYS });
+    }
+  );
+
+  app.post(
+    '/api/catalog-entities/:id/groups/link-companies',
+    requireAuth,
+    (req: AuthedRequest, res) => {
+      if (
+        !hasSubPermission(req.user!, 'manageCatalog', 'catalogLink') &&
+        !hasSubPermission(req.user!, 'manageEntities', 'entityCreate')
+      ) {
+        res.status(403).json({ error: 'Vous n’avez pas l’autorisation de lier ces groupes aux assurances.' });
+        return;
+      }
+      const assurance = db
+        .prepare("SELECT id, name FROM entity_catalog WHERE id = ? AND entity_type = 'assurance' AND deleted_at IS NULL")
+        .get(req.params.id) as { id: string; name: string } | undefined;
+      if (!assurance) {
+        res.status(404).json({ error: 'Assurance introuvable dans la liste.' });
+        return;
+      }
+
+      const rawGroupIds: string[] = Array.isArray(req.body?.groupIds)
+        ? req.body.groupIds.filter((v: unknown): v is string => typeof v === 'string' && v.trim().length > 0)
+        : [];
+      const rawCompanyIds: string[] = Array.isArray(req.body?.companyIds)
+        ? req.body.companyIds.filter((v: unknown): v is string => typeof v === 'string' && v.trim().length > 0)
+        : [];
+
+      const uniqueGroupIds = Array.from(new Set(rawGroupIds.map((g) => g.trim())));
+      const uniqueCompanyIds = Array.from(new Set(rawCompanyIds.map((c) => c.trim())));
+
+      if (uniqueGroupIds.length === 0) {
+        res.status(400).json({ error: 'Sélectionnez au moins un groupe à lier.' });
+        return;
+      }
+      if (uniqueCompanyIds.length === 0) {
+        res.status(400).json({ error: 'Sélectionnez au moins un mois cible.' });
+        return;
+      }
+
+      const groupLookupStmt = db.prepare(
+        'SELECT id, name FROM entity_catalog_groups WHERE id = ? AND catalog_entity_id = ? AND deleted_at IS NULL'
+      );
+      const selectedGroups: Array<{ id: string; name: string }> = [];
+      for (const gid of uniqueGroupIds) {
+        const row = groupLookupStmt.get(gid, assurance.id) as { id: string; name: string } | undefined;
+        if (row) selectedGroups.push(row);
+      }
+      if (selectedGroups.length === 0) {
+        res.status(404).json({ error: 'Aucun groupe valide trouvé pour cette assurance.' });
+        return;
+      }
+
+      const companyLookupStmt = db.prepare(
+        `SELECT c.id, c.name as company_name, gc.id as classification_id, gc.site_id, gc.classification_type
+         FROM companies c
+         JOIN months m ON m.id = c.month_id
+         JOIN years y ON y.id = m.year_id
+         JOIN ged_classifications gc ON gc.id = y.classification_id
+         JOIN ged_sites gs ON gs.id = gc.site_id
+         WHERE c.id = ? AND c.deleted_at IS NULL AND m.deleted_at IS NULL AND y.deleted_at IS NULL AND gc.deleted_at IS NULL AND gs.deleted_at IS NULL`
+      );
+
+      const validatedCompanyIds: string[] = [];
+      for (const cid of uniqueCompanyIds) {
+        const row = companyLookupStmt.get(cid) as
+          | { id: string; company_name: string; classification_id: string; site_id: string; classification_type: string }
+          | undefined;
+        if (!row) {
+          res.status(404).json({ error: 'Un dossier d’assurance cible est introuvable.' });
+          return;
+        }
+        if (
+          !canAccessHierarchy(req.user!, {
+            siteId: row.site_id,
+            classificationId: row.classification_id,
+            companyId: row.id,
+          })
+        ) {
+          res.status(403).json({ error: `Accès refusé pour l’assurance « ${row.company_name} ».` });
+          return;
+        }
+        if (row.classification_type === 'centre') {
+          res.status(400).json({ error: 'Impossible de lier un groupe d’assurance à un classeur de type Centre.' });
+          return;
+        }
+        validatedCompanyIds.push(row.id);
+      }
+
+      let linkedCount = 0;
+      let skippedCount = 0;
+      const nowIso = new Date().toISOString();
+
+      const runTx = db.transaction(() => {
+        const checkSubStmt = db.prepare(
+          'SELECT id FROM sub_companies WHERE company_id = ? AND lower(name) = lower(?) AND deleted_at IS NULL'
+        );
+        const insertSubStmt = db.prepare(
+          'INSERT INTO sub_companies (id, company_id, name, created_at) VALUES (?, ?, ?, ?)'
+        );
+        for (const compId of validatedCompanyIds) {
+          for (const grp of selectedGroups) {
+            if (checkSubStmt.get(compId, grp.name)) {
+              skippedCount++;
+              continue;
+            }
+            insertSubStmt.run(createId('sub'), compId, grp.name, nowIso);
+            linkedCount++;
+          }
+        }
+      });
+      runTx();
+
+      if (linkedCount > 0) {
+        syncUploadDirectoryTree();
+      }
+
+      recordAuditLog({
+        userId: req.user!.id,
+        username: req.user!.username,
+        userFullName: req.user!.fullName,
+        action: 'catalog.link_groups',
+        actionLabel: 'Liaison de groupes aux dossiers d’assurance',
+        category: 'structure',
+        targetType: 'catalog_group',
+        targetLabel: selectedGroups.map((g) => g.name).join(', '),
+        details: `${assurance.name} : ${linkedCount} groupe(s) lié(s) (${skippedCount} déjà présent(s))`,
+      });
+
+      res.json({ ok: true, linkedCount, skippedCount });
+    }
+  );
+
   // Mount Vite middleware in dev or serve built SPA in prod
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
@@ -5042,6 +6610,17 @@ async function startServer() {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
+
+  // Centralized error handler to prevent stack trace disclosure
+  app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
+    console.error('Unhandled request error:', err);
+    if (res.headersSent) return;
+    if (err?.type === 'entity.parse.failed') {
+      res.status(400).json({ error: 'Corps JSON invalide.' });
+      return;
+    }
+    res.status(500).json({ error: 'Une erreur interne est survenue.' });
+  });
 
   const PORT = 3000;
   app.listen(PORT, '0.0.0.0', () => {
