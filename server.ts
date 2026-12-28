@@ -5328,18 +5328,68 @@ async function startServer() {
   });
 
   // ADMIN: Full data reset with server-issued 10-character alphanumeric confirmation code
+  // Persisted in SQLite app_meta so active challenges survive server restarts or session refreshes
   const RESET_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  const resetChallenges = new Map<string, { code: string; expiresAt: number; attempts: number }>();
-  const MAX_RESET_CHALLENGES = 500;
+  const RESET_CHALLENGE_PREFIX = 'reset_challenge:';
+  const RESET_CHALLENGE_TTL_MS = 15 * 60 * 1000;
+
+  interface StoredResetChallenge {
+    code: string;
+    expiresAt: number;
+    attempts: number;
+  }
+
+  function getResetChallengeMetaKey(userId: string): string {
+    return `${RESET_CHALLENGE_PREFIX}${userId}`;
+  }
 
   function pruneExpiredResetChallenges(now: number): void {
-    for (const [k, v] of resetChallenges) {
-      if (v.expiresAt <= now) resetChallenges.delete(k);
+    const rows = db
+      .prepare('SELECT key, value FROM app_meta WHERE key LIKE ?')
+      .all(`${RESET_CHALLENGE_PREFIX}%`) as Array<{ key: string; value: string }>;
+    const delStmt = db.prepare('DELETE FROM app_meta WHERE key = ?');
+    for (const row of rows) {
+      try {
+        const parsed = JSON.parse(row.value) as Partial<StoredResetChallenge>;
+        if (!parsed || typeof parsed.expiresAt !== 'number' || parsed.expiresAt <= now) {
+          delStmt.run(row.key);
+        }
+      } catch {
+        delStmt.run(row.key);
+      }
     }
-    if (resetChallenges.size >= MAX_RESET_CHALLENGES) {
-      const oldestKey = resetChallenges.keys().next().value;
-      if (oldestKey !== undefined) resetChallenges.delete(oldestKey);
+  }
+
+  function readResetChallenge(userId: string): StoredResetChallenge | null {
+    const row = db
+      .prepare('SELECT value FROM app_meta WHERE key = ?')
+      .get(getResetChallengeMetaKey(userId)) as { value: string } | undefined;
+    if (!row) return null;
+    try {
+      const parsed = JSON.parse(row.value) as Partial<StoredResetChallenge>;
+      if (
+        typeof parsed.code === 'string' &&
+        typeof parsed.expiresAt === 'number' &&
+        typeof parsed.attempts === 'number'
+      ) {
+        return { code: parsed.code, expiresAt: parsed.expiresAt, attempts: parsed.attempts };
+      }
+    } catch {
+      // malformed entry
     }
+    db.prepare('DELETE FROM app_meta WHERE key = ?').run(getResetChallengeMetaKey(userId));
+    return null;
+  }
+
+  function writeResetChallenge(userId: string, challenge: StoredResetChallenge): void {
+    db.prepare('INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)').run(
+      getResetChallengeMetaKey(userId),
+      JSON.stringify(challenge)
+    );
+  }
+
+  function deleteResetChallenge(userId: string): void {
+    db.prepare('DELETE FROM app_meta WHERE key = ?').run(getResetChallengeMetaKey(userId));
   }
 
   function generateResetCode(): string {
@@ -5354,22 +5404,20 @@ async function startServer() {
   app.post('/api/admin/reset/challenge', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
     const now = Date.now();
     pruneExpiredResetChallenges(now);
-    const key = `${req.user!.id}:${req.authToken || ''}`;
     const code = generateResetCode();
-    const expiresAt = now + 10 * 60 * 1000;
-    resetChallenges.set(key, { code, expiresAt, attempts: 0 });
+    const expiresAt = now + RESET_CHALLENGE_TTL_MS;
+    writeResetChallenge(req.user!.id, { code, expiresAt, attempts: 0 });
     res.json({ code, expiresAt: new Date(expiresAt).toISOString() });
   });
 
   app.post('/api/admin/reset/cancel', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
-    const key = `${req.user!.id}:${req.authToken || ''}`;
-    resetChallenges.delete(key);
+    deleteResetChallenge(req.user!.id);
     res.json({ ok: true });
   });
 
   app.post('/api/admin/reset', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
-    const key = `${req.user!.id}:${req.authToken || ''}`;
-    const challenge = resetChallenges.get(key);
+    const userId = req.user!.id;
+    const challenge = readResetChallenge(userId);
     const submitted = typeof req.body?.code === 'string' ? req.body.code.trim().toUpperCase() : '';
 
     if (!/^[A-Z0-9]{10}$/.test(submitted)) {
@@ -5377,7 +5425,7 @@ async function startServer() {
       return;
     }
     if (!challenge || challenge.expiresAt < Date.now()) {
-      resetChallenges.delete(key);
+      deleteResetChallenge(userId);
       res.status(400).json({ error: 'Le code de confirmation a expiré. Veuillez relancer la procédure.' });
       return;
     }
@@ -5388,21 +5436,28 @@ async function startServer() {
       expectedBuf.length === submittedBuf.length && crypto.timingSafeEqual(expectedBuf, submittedBuf);
 
     if (!matches) {
-      challenge.attempts += 1;
-      if (challenge.attempts >= 5) {
-        resetChallenges.delete(key);
+      const nextAttempts = challenge.attempts + 1;
+      if (nextAttempts >= 5) {
+        deleteResetChallenge(userId);
         res.status(400).json({ error: 'Trop de tentatives invalides. Veuillez relancer la réinitialisation.' });
         return;
       }
+      writeResetChallenge(userId, { ...challenge, attempts: nextAttempts });
       res.status(400).json({ error: 'Code de confirmation incorrect.' });
       return;
     }
 
-    resetChallenges.delete(key);
-    resetAllApplicationData(
-      { id: req.user!.id, username: req.user!.username, fullName: req.user!.fullName },
-      req.authToken
-    );
+    deleteResetChallenge(userId);
+    try {
+      resetAllApplicationData(
+        { id: req.user!.id, username: req.user!.username, fullName: req.user!.fullName },
+        req.authToken
+      );
+    } catch (err) {
+      console.error('Failed to execute system reset:', err);
+      res.status(500).json({ error: 'Erreur serveur lors de la réinitialisation des données.' });
+      return;
+    }
 
     res.json({
       ok: true,

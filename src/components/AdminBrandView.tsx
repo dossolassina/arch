@@ -90,6 +90,21 @@ export function AdminBrandView({
   const [resetError, setResetError] = useState<string | null>(null);
   const [resetCountdown, setResetCountdown] = useState(30);
   const resetExecutingRef = useRef(false);
+  const resetDeadlineRef = useRef<number | null>(null);
+  const resetCallbacksRef = useRef({
+    onBrandUpdated,
+    onDocumentTypesUpdated,
+    onStructureUpdated,
+    onSystemReset,
+    onToast,
+  });
+  resetCallbacksRef.current = {
+    onBrandUpdated,
+    onDocumentTypesUpdated,
+    onStructureUpdated,
+    onSystemReset,
+    onToast,
+  };
 
   // Assurances, Groups & Centres management directly inside Personnalisation
   const [selectedClassificationId, setSelectedClassificationId] = useState<string>('');
@@ -389,6 +404,7 @@ export function AdminBrandView({
     setResetCodeInput('');
     setResetError(null);
     setResetCountdown(30);
+    resetDeadlineRef.current = null;
     resetExecutingRef.current = false;
     try {
       const res = await api.requestResetChallenge();
@@ -401,13 +417,14 @@ export function AdminBrandView({
   };
 
   const handleCancelReset = (fromCountdown = false) => {
-    if (resetStage === 'executing') return;
+    if (resetStage === 'executing' || resetExecutingRef.current) return;
     setResetModalOpen(false);
     setResetStage('loading');
     setResetChallengeCode('');
     setResetCodeInput('');
     setResetError(null);
     setResetCountdown(30);
+    resetDeadlineRef.current = null;
     resetExecutingRef.current = false;
     api.cancelResetChallenge().catch(() => {});
     if (fromCountdown) {
@@ -428,54 +445,79 @@ export function AdminBrandView({
     }
     setResetError(null);
     setResetCountdown(30);
+    resetExecutingRef.current = false;
+    resetDeadlineRef.current = Date.now() + 30_000;
     setResetStage('countdown');
   };
 
-  // 30-second countdown timer that executes reset at 0s unless cancelled
+  // 30-second wall-clock countdown that reliably triggers reset at 0 unless cancelled
   useEffect(() => {
     if (!resetModalOpen || resetStage !== 'countdown') return;
-    if (resetCountdown <= 0) {
+
+    const triggerReset = async () => {
       if (resetExecutingRef.current) return;
       resetExecutingRef.current = true;
+      resetDeadlineRef.current = null;
+      setResetCountdown(0);
       setResetStage('executing');
-      api
-        .executeSystemReset(resetChallengeCode)
-        .then((res) => {
-          setAppName(res.brand.appName);
-          setWelcomeMessage(res.brand.welcomeMessage);
-          setFooterLegalText(formatFooterLegalText(res.brand.footerLegalText));
-          onBrandUpdated(res.brand);
-          onDocumentTypesUpdated(res.documentTypes);
-          onStructureUpdated();
-          onSystemReset?.();
-          setResetModalOpen(false);
-          setResetStage('loading');
-          setResetChallengeCode('');
-          setResetCodeInput('');
-          onToast('success', 'Toutes les données enregistrées ont été supprimées et l’application a été réinitialisée.');
-        })
-        .catch((err: any) => {
-          resetExecutingRef.current = false;
-          setResetError(err?.message || 'Erreur lors de la réinitialisation.');
-          setResetStage('verify');
-        });
-      return;
+      try {
+        const res = await api.executeSystemReset(resetChallengeCode);
+        const cbs = resetCallbacksRef.current;
+        setAppName(res.brand.appName);
+        setWelcomeMessage(res.brand.welcomeMessage);
+        setFooterLegalText(formatFooterLegalText(res.brand.footerLegalText));
+        cbs.onBrandUpdated(res.brand);
+        cbs.onDocumentTypesUpdated(res.documentTypes);
+        if (cbs.onSystemReset) {
+          cbs.onSystemReset();
+        } else {
+          cbs.onStructureUpdated();
+        }
+        setResetModalOpen(false);
+        setResetStage('loading');
+        setResetChallengeCode('');
+        setResetCodeInput('');
+        setResetCountdown(30);
+        resetExecutingRef.current = false;
+        cbs.onToast('success', 'Toutes les données enregistrées ont été supprimées et l’application a été réinitialisée.');
+      } catch (err: any) {
+        const msg = err?.message || 'Erreur lors de la réinitialisation.';
+        resetExecutingRef.current = false;
+        resetCallbacksRef.current.onToast('error', msg);
+        setResetError(msg);
+        setResetCodeInput('');
+        setResetCountdown(30);
+        try {
+          const fresh = await api.requestResetChallenge();
+          setResetChallengeCode(fresh.code);
+        } catch {
+          // keep verify stage with error message
+        }
+        setResetStage('verify');
+      }
+    };
+
+    const tick = () => {
+      const deadline = resetDeadlineRef.current;
+      if (deadline === null) return;
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        window.clearInterval(intervalId);
+        void triggerReset();
+        return;
+      }
+      const nextSeconds = Math.ceil(remainingMs / 1000);
+      setResetCountdown((prev) => (prev !== nextSeconds ? nextSeconds : prev));
+    };
+
+    if (resetDeadlineRef.current === null) {
+      resetDeadlineRef.current = Date.now() + 30_000;
     }
 
-    const timer = window.setTimeout(() => {
-      setResetCountdown((prev) => prev - 1);
-    }, 1000);
-    return () => window.clearTimeout(timer);
-  }, [
-    resetModalOpen,
-    resetStage,
-    resetCountdown,
-    resetChallengeCode,
-    onBrandUpdated,
-    onDocumentTypesUpdated,
-    onStructureUpdated,
-    onToast,
-  ]);
+    const intervalId = window.setInterval(tick, 200);
+    tick();
+    return () => window.clearInterval(intervalId);
+  }, [resetModalOpen, resetStage, resetChallengeCode]);
 
   // Companies CRUD inside Personnalisation
   const handleCreatePeriod = async (e: FormEvent) => {
@@ -1817,7 +1859,7 @@ export function AdminBrandView({
                       : 'Réinitialisation imminente'}
                   </p>
                   <p className="font-mono-tabular text-4xl font-bold text-red-700 dark:text-red-400">
-                    {resetCountdown}s
+                    {resetCountdown}
                   </p>
                   <div className="w-full h-2 rounded-full bg-red-200 dark:bg-red-950 overflow-hidden">
                     <div

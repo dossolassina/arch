@@ -879,13 +879,18 @@ function ArchApp() {
                 refreshWorkspace();
               }}
               onStructureUpdated={refreshWorkspace}
-              onSystemReset={() =>
+              onSystemReset={() => {
+                setSites([]);
+                setClassifications([]);
+                setTree([]);
+                setCatalogEntities([]);
+                setClipboard(null);
                 setUser((prev) =>
                   prev
                     ? { ...prev, preferredPrimaryColor: null, preferredSecondaryColor: null }
                     : prev
-                )
-              }
+                );
+              }}
               onToast={addToast}
             />
           )}

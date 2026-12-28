@@ -1190,11 +1190,11 @@ export function resetAllApplicationData(
     insertType.run('type_autre', 'Autre', '#475569', 4);
 
     db.prepare(
-      `UPDATE brand_settings SET
-        app_name = ?, logo_filename = NULL, favicon_filename = NULL,
-        primary_color = ?, secondary_color = ?, theme_mode = 'light',
-        welcome_message = ?, footer_legal_text = ?
-       WHERE id = 1`
+      `INSERT OR REPLACE INTO brand_settings (
+        id, app_name, logo_filename, favicon_filename,
+        primary_color, secondary_color, theme_mode,
+        welcome_message, footer_legal_text
+      ) VALUES (1, ?, NULL, NULL, ?, ?, 'light', ?, ?)`
     ).run(
       'Arch',
       '#16428B',
@@ -1205,6 +1205,7 @@ export function resetAllApplicationData(
 
     db.prepare('DELETE FROM entity_catalog_groups').run();
     db.prepare('DELETE FROM entity_catalog').run();
+    db.prepare("DELETE FROM app_meta WHERE key LIKE 'reset_challenge:%'").run();
 
     db.prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('demo_seeded', '1')").run();
     db.prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('initial_structure_seeded', '1')").run();
