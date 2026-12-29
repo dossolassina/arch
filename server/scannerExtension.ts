@@ -1,16 +1,52 @@
-export const SCANNER_EXTENSION_VERSION = '1.1.0';
+export const SCANNER_EXTENSION_VERSION = '1.2.0';
 
-export function getBrowserExtensionFiles(): Array<{ name: string; content: string }> {
+function sanitizePinnedOrigin(rawOrigin?: string): string | null {
+  if (!rawOrigin || typeof rawOrigin !== 'string') return null;
+  try {
+    const parsed = new URL(rawOrigin.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+export function getBrowserExtensionFiles(allowedOrigin?: string): Array<{ name: string; content: string }> {
+  const pinnedOrigin = sanitizePinnedOrigin(allowedOrigin);
+  const contentScriptMatches = Array.from(
+    new Set([
+      ...(pinnedOrigin ? [`${pinnedOrigin}/*`] : []),
+      'http://localhost:*/*',
+      'http://127.0.0.1:*/*',
+    ])
+  );
+  // Fallback if origin could not be determined (e.g. direct local script call)
+  if (contentScriptMatches.length === 0) {
+    contentScriptMatches.push('http://localhost:*/*', 'http://127.0.0.1:*/*');
+  }
+
   const manifest = {
     manifest_version: 3,
-    name: 'Connecteur Scanner GED (eSCL / AirScan)',
+    name: 'Arch Scan',
     version: SCANNER_EXTENSION_VERSION,
     description:
       'Permet de détecter et numériser directement depuis un scanner réseau (HP, Canon, Epson, Brother — eSCL / AirScan) dans votre navigateur.',
     permissions: ['scripting'],
-    host_permissions: ['http://*/*', 'https://*/*'],
+    host_permissions: [
+      ...(pinnedOrigin ? [`${pinnedOrigin}/*`] : []),
+      'http://localhost:*/*',
+      'http://127.0.0.1:*/*',
+      'http://192.168.*/*',
+      'https://192.168.*/*',
+      'http://10.*/*',
+      'https://10.*/*',
+      'http://172.*/*',
+      'https://172.*/*',
+      'http://*.local/*',
+      'https://*.local/*',
+    ],
     action: {
-      default_title: 'Connecteur Scanner GED',
+      default_title: 'Arch Scan',
       default_popup: 'popup.html',
     },
     background: {
@@ -18,7 +54,7 @@ export function getBrowserExtensionFiles(): Array<{ name: string; content: strin
     },
     content_scripts: [
       {
-        matches: ['https://*/*', 'http://*/*'],
+        matches: contentScriptMatches,
         js: ['content.js'],
         run_at: 'document_start',
         all_frames: true,
@@ -58,8 +94,8 @@ export function getBrowserExtensionFiles(): Array<{ name: string; content: strin
       chrome.runtime.sendMessage({ type: data.type, payload: data.payload || {} }, (response) => {
         const lastError = chrome.runtime.lastError;
         const result = lastError
-          ? { ok: false, error: lastError.message || 'Extension indisponible. Actualisez la page.' }
-          : response || { ok: false, error: 'Aucune réponse du connecteur.' };
+          ? { ok: false, error: lastError.message || 'Extension Arch Scan indisponible. Actualisez la page.' }
+          : response || { ok: false, error: 'Aucune réponse d’Arch Scan.' };
         window.postMessage(
           {
             channel: 'ged-scanner-ext-res',
@@ -75,7 +111,7 @@ export function getBrowserExtensionFiles(): Array<{ name: string; content: strin
           channel: 'ged-scanner-ext-res',
           requestId: data.requestId,
           ok: false,
-          error: err && err.message ? err.message : 'Erreur de communication avec le connecteur.',
+          error: err && err.message ? err.message : 'Erreur de communication avec Arch Scan.',
         },
         event.origin
       );
@@ -88,6 +124,31 @@ export function getBrowserExtensionFiles(): Array<{ name: string; content: strin
 const MAX_XML_BYTES = 512 * 1024;
 const MAX_SCAN_BYTES = 25 * 1024 * 1024;
 const BRIDGE_ORIGIN = 'http://127.0.0.1:8787';
+const PINNED_APP_ORIGIN = ${JSON.stringify(pinnedOrigin || '')};
+const ALLOWED_TAB_MATCHES = ${JSON.stringify(contentScriptMatches)};
+
+function isAllowedAppSender(sender) {
+  if (!sender) return false;
+  // Allow extension popup / internal pages
+  if (!sender.tab && sender.id === chrome.runtime.id) return true;
+  const rawUrl = (sender.url || (sender.tab && sender.tab.url) || '').trim();
+  if (!rawUrl) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    if (PINNED_APP_ORIGIN && parsed.origin.toLowerCase() === PINNED_APP_ORIGIN.toLowerCase()) {
+      return true;
+    }
+    if (
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -526,7 +587,7 @@ async function handleBridgeRequest(payload) {
 async function injectIntoOpenTabs() {
   if (!chrome.scripting || !chrome.tabs) return;
   try {
-    const tabs = await chrome.tabs.query({ url: ['https://*/*', 'http://*/*'] });
+    const tabs = await chrome.tabs.query({ url: ALLOWED_TAB_MATCHES });
     for (const tab of tabs) {
       if (!tab.id) continue;
       chrome.scripting
@@ -550,7 +611,10 @@ chrome.runtime.onStartup.addListener(() => {
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (!sender || (!sender.tab && sender.id !== chrome.runtime.id)) return false;
+  if (!isAllowedAppSender(sender)) {
+    sendResponse({ ok: false, error: 'Origine non autorisée par Arch Scan.' });
+    return false;
+  }
   (async () => {
     switch (message && message.type) {
       case 'PING':
@@ -569,7 +633,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   })()
     .then(sendResponse)
     .catch((err) => {
-      sendResponse({ ok: false, error: err && err.message ? err.message : 'Erreur interne du connecteur.' });
+      sendResponse({ ok: false, error: err && err.message ? err.message : 'Erreur interne Arch Scan.' });
     });
   return true;
 });
@@ -579,7 +643,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 <html lang="fr">
   <head>
     <meta charset="utf-8" />
-    <title>Connecteur Scanner GED</title>
+    <title>Arch Scan</title>
     <style>
       body { font-family: system-ui, -apple-system, sans-serif; width: 290px; margin: 0; padding: 14px; color: #18181b; background: #fff; }
       .header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
@@ -597,7 +661,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   </head>
   <body>
     <div class="header">
-      <span class="title">Connecteur Scanner GED</span>
+      <span class="title">Arch Scan</span>
       <span class="badge">v${SCANNER_EXTENSION_VERSION} actif</span>
     </div>
     <p>Relie votre navigateur aux scanners réseau (HP, Canon, Epson, Brother — eSCL / AirScan).</p>
@@ -645,11 +709,11 @@ testBtn.addEventListener('click', () => {
 });
 `;
 
-  const readmeTxt = `Connecteur Scanner GED v${SCANNER_EXTENSION_VERSION}
+  const readmeTxt = `Arch Scan v${SCANNER_EXTENSION_VERSION}
 ========================================
 
 Installation (Chrome / Microsoft Edge / Brave) :
-1. Décompressez ce fichier ZIP dans un dossier permanent (ex: Documents\\ged-scanner-extension).
+1. Décompressez ce fichier ZIP dans un dossier permanent (ex: Documents\\arch-scan).
 2. Ouvrez chrome://extensions (ou edge://extensions).
 3. Activez le "Mode développeur" (en haut à droite).
 4. Cliquez sur "Charger l'extension non empaquetée" et sélectionnez le dossier contenant manifest.json.

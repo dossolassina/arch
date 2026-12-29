@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
+  Crown,
   Edit2,
   Palette,
   RotateCcw,
   Save,
-  ShieldCheck,
   Trash2,
   Upload,
   UserPlus,
@@ -354,7 +354,7 @@ export function SuperAdminView({
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-zinc-300 dark:border-zinc-800">
         <div className="flex items-center gap-2.5">
           <div className="p-2 rounded-md bg-brand-soft text-brand shrink-0">
-            <ShieldCheck className="w-5 h-5" />
+            <Crown className="w-5 h-5" />
           </div>
           <div>
             <h1 className="font-display text-2xl font-bold tracking-tight text-zinc-950 dark:text-zinc-50">
@@ -379,7 +379,7 @@ export function SuperAdminView({
                 : 'text-zinc-700 dark:text-zinc-300 hover:text-zinc-950 dark:hover:text-white'
             }`}
           >
-            <ShieldCheck className="w-4 h-4 shrink-0" />
+            <Crown className="w-4 h-4 shrink-0" />
             <span>Super Admins</span>
           </button>
           <button
@@ -455,7 +455,7 @@ export function SuperAdminView({
                           </td>
                           <td className="py-3.5 px-4 text-[13px] font-bold text-zinc-900 dark:text-zinc-100">
                             <span className="inline-flex items-center gap-1.5">
-                              <ShieldCheck className="w-3.5 h-3.5 text-brand shrink-0" />
+                              <Crown className="w-3.5 h-3.5 text-brand shrink-0" />
                               <span>{u.roleLabel}</span>
                             </span>
                           </td>

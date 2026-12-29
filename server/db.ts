@@ -2145,7 +2145,7 @@ export function initDatabase(): void {
           moveCopy: true,
           trashManage: true,
           manageSites: false,
-          manageClassifications: false,
+          manageClassifications: true,
           managePeriods: true,
           manageEntities: true,
           manageCatalog: true,
@@ -2157,6 +2157,9 @@ export function initDatabase(): void {
             trashPut: true,
             trashRestore: true,
             trashPurge: false,
+            classificationCreate: true,
+            classificationEdit: true,
+            classificationDelete: true,
             catalogView: true,
             catalogManage: true,
             catalogGroups: true,
@@ -2249,6 +2252,50 @@ export function initDatabase(): void {
       updatePermsStmt.run(JSON.stringify(upgraded), row.id);
     }
     db.prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('super_admin_and_manager_rbac_v1', '1')").run();
+  }
+
+  // One-time migration: grant Gestionnaire accounts access to Gestion de Classeurs in Personnalisation
+  const managerClassificationsMigrated = db
+    .prepare("SELECT value FROM app_meta WHERE key = 'manager_classifications_access_v1'")
+    .get() as { value: string } | undefined;
+  if (!managerClassificationsMigrated) {
+    const managerRows = db
+      .prepare(
+        `SELECT id, permissions_json FROM users
+         WHERE deleted_at IS NULL AND is_admin = 0 AND is_super_admin = 0
+           AND (id = 'usr_role_manager' OR lower(role_label) LIKE '%gestionnaire%')`
+      )
+      .all() as Array<{ id: string; permissions_json: string }>;
+    const updateManagerPermsStmt = db.prepare('UPDATE users SET permissions_json = ? WHERE id = ?');
+    const upgradeTx = db.transaction(() => {
+      for (const row of managerRows) {
+        let currentPerms: Record<string, unknown> = {};
+        try {
+          currentPerms = JSON.parse(row.permissions_json || '{}');
+        } catch {
+          currentPerms = {};
+        }
+        const existingSub =
+          currentPerms.sub && typeof currentPerms.sub === 'object' && !Array.isArray(currentPerms.sub)
+            ? (currentPerms.sub as Record<string, unknown>)
+            : {};
+        const upgraded = normalizeUserPermissions({
+          ...currentPerms,
+          manageClassifications: true,
+          manageAdmin: true,
+          sub: {
+            ...existingSub,
+            classificationCreate: true,
+            classificationEdit: true,
+            classificationDelete: true,
+            adminStructure: true,
+          },
+        });
+        updateManagerPermsStmt.run(JSON.stringify(upgraded), row.id);
+      }
+      db.prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('manager_classifications_access_v1', '1')").run();
+    });
+    upgradeTx();
   }
 
   // Repair any legacy document titles/filenames or audit labels corrupted by Multer Latin-1 decoding

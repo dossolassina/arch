@@ -1,15 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Calendar,
   CheckCircle2,
   Clipboard,
   Clock,
+  Crown,
   Info,
   Menu,
   Moon,
   Palette,
   Power,
   RotateCcw,
-  ShieldCheck,
   Sun,
   Trash2,
   X,
@@ -131,15 +132,20 @@ function HeaderClock() {
 
   return (
     <div
-      className="inline-flex items-center gap-1.5 h-9 px-2.5 rounded-md border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900/70 text-xs font-mono-tabular font-semibold text-zinc-800 dark:text-zinc-200 select-none whitespace-nowrap"
+      className="inline-flex items-center gap-2 h-9 px-2.5 rounded-md border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900/70 text-xs font-mono-tabular font-semibold text-zinc-800 dark:text-zinc-200 select-none whitespace-nowrap"
       aria-label={`Date et heure actuelles : ${dateStr} à ${timeFull}`}
       title={`${dateStr} · ${timeFull}`}
     >
-      <Clock className="w-3.5 h-3.5 text-zinc-600 dark:text-zinc-400 shrink-0 hidden sm:block" />
-      <span>{dateStr}</span>
+      <span className="inline-flex items-center gap-1.5">
+        <Calendar className="w-3.5 h-3.5 text-zinc-600 dark:text-zinc-400 shrink-0" />
+        <span>{dateStr}</span>
+      </span>
       <span className="text-zinc-400 dark:text-zinc-500">·</span>
-      <span className="sm:hidden">{timeShort}</span>
-      <span className="hidden sm:inline">{timeFull}</span>
+      <span className="inline-flex items-center gap-1.5">
+        <Clock className="w-3.5 h-3.5 text-zinc-600 dark:text-zinc-400 shrink-0" />
+        <span className="sm:hidden">{timeShort}</span>
+        <span className="hidden sm:inline">{timeFull}</span>
+      </span>
     </div>
   );
 }
@@ -750,7 +756,7 @@ function ArchApp() {
                               : 'text-brand hover:bg-brand-soft/70'
                           }`}
                         >
-                          <ShieldCheck className="w-4 h-4" />
+                          <Crown className="w-4 h-4" />
                         </button>
                       )}
                       <button

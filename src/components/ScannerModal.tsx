@@ -54,7 +54,7 @@ interface AcquiredPage {
   rotation: number;
 }
 
-const EXPECTED_EXTENSION_VERSION = '1.1.0';
+const EXPECTED_EXTENSION_VERSION = '1.2.0';
 const LOCAL_BRIDGE_URL = 'http://127.0.0.1:8787';
 const SAVED_LAN_HOST_KEY = 'ged_scanner_lan_host';
 const DEFAULT_LOCAL_ESCL_ORIGINS = ['http://127.0.0.1:8080', 'http://localhost:8080'];
@@ -592,7 +592,7 @@ export function ScannerModal({
         );
       } else if (!isBridgeUp) {
         setDiagnosticNote(
-          'Les navigateurs bloquent l’accès direct aux imprimantes locales (CORS / HTTPS). Installez l’extension Chrome/Edge v1.1.0 ci-dessous, ou utilisez le scanner par caméra.'
+          `Les navigateurs bloquent l’accès direct aux imprimantes locales (CORS / HTTPS). Installez l’extension Arch Scan v${EXPECTED_EXTENSION_VERSION} ci-dessous, ou utilisez le scanner par caméra.`
         );
       } else {
         setDiagnosticNote(
@@ -692,7 +692,7 @@ export function ScannerModal({
     setError(null);
     try {
       const { blob } = await api.downloadScannerExtension();
-      triggerBlobDownload('GED-Scanner-Extension.zip', blob);
+      triggerBlobDownload('Arch-Scan.zip', blob);
     } catch (err: any) {
       setError(err?.message || 'Impossible de télécharger l’extension navigateur.');
     } finally {
@@ -1053,7 +1053,7 @@ export function ScannerModal({
           {isOutdatedExtension && (
             <div className="p-3 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-xs text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
               <span>
-                Ancienne version du connecteur détectée (v{extVersion}). Mettez à jour vers v
+                Ancienne version d’Arch Scan détectée (v{extVersion}). Mettez à jour vers v
                 {EXPECTED_EXTENSION_VERSION} pour corriger la détection réseau et HTTPS.
               </span>
               <button
@@ -1088,12 +1088,12 @@ export function ScannerModal({
                       }`}
                     >
                       {extAvailable
-                        ? `Connecteur v${extVersion || EXPECTED_EXTENSION_VERSION} actif`
+                        ? `Arch Scan v${extVersion || EXPECTED_EXTENSION_VERSION} actif`
                         : bridgeAvailable
                           ? 'Passerelle PC active'
                           : scanners.length > 0
                             ? 'Scanner prêt'
-                            : 'Connecteur requis'}
+                            : 'Arch Scan requis'}
                     </span>
                   </div>
                   <p className="text-xs text-zinc-600 dark:text-zinc-400">
@@ -1251,14 +1251,14 @@ export function ScannerModal({
                       Scanner directement depuis le navigateur (Chrome / Edge — 1 seule fois)
                     </p>
                     <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">
-                      Installez le connecteur v{EXPECTED_EXTENSION_VERSION} pour permettre au navigateur de communiquer directement avec votre scanner réseau :
+                      Installez <span className="font-semibold">Arch Scan v{EXPECTED_EXTENSION_VERSION}</span> pour permettre au navigateur de communiquer directement avec votre scanner réseau :
                     </p>
                   </div>
                 </div>
 
                 <ol className="text-xs text-zinc-700 dark:text-zinc-300 space-y-1 list-decimal list-inside pl-1">
                   <li>
-                    Téléchargez et décompressez <span className="font-semibold">GED-Scanner-Extension.zip</span> dans un dossier fixe.
+                    Téléchargez et décompressez <span className="font-semibold">Arch-Scan.zip</span> dans un dossier fixe.
                   </li>
                   <li>
                     Dans Chrome ou Edge, ouvrez <span className="font-mono font-semibold">chrome://extensions</span> (ou{' '}
@@ -1282,7 +1282,7 @@ export function ScannerModal({
                     ) : (
                       <Download className="w-3.5 h-3.5" />
                     )}
-                    <span>Télécharger l’extension v{EXPECTED_EXTENSION_VERSION} (.zip)</span>
+                    <span>Télécharger Arch Scan v{EXPECTED_EXTENSION_VERSION} (.zip)</span>
                   </button>
 
                   {!bridgeAvailable && (
@@ -1308,7 +1308,9 @@ export function ScannerModal({
                       onClick={() =>
                         triggerBlobDownload(
                           WINDOWS_SCANNER_BRIDGE_FILENAME,
-                          new Blob([buildWindowsScannerBridgeScript()], { type: 'text/plain;charset=utf-8' })
+                          new Blob([buildWindowsScannerBridgeScript(window.location.origin)], {
+                            type: 'text/plain;charset=utf-8',
+                          })
                         )
                       }
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold border border-zinc-300 dark:border-zinc-700 text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
@@ -1321,7 +1323,9 @@ export function ScannerModal({
                       onClick={() =>
                         triggerBlobDownload(
                           UNIX_SCANNER_BRIDGE_FILENAME,
-                          new Blob([buildUnixScannerBridgeScript()], { type: 'text/plain;charset=utf-8' })
+                          new Blob([buildUnixScannerBridgeScript(window.location.origin)], {
+                            type: 'text/plain;charset=utf-8',
+                          })
                         )
                       }
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold border border-zinc-300 dark:border-zinc-700 text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"

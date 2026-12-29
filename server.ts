@@ -108,7 +108,7 @@ function detectDocumentFormat(ext: string, mimeType: string): DocumentFormat | n
   return null;
 }
 
-function getSafeContentType(ext: string, fallbackMime: string): string {
+function getSafeContentType(ext: string, _fallbackMime?: string): string {
   switch (ext.toLowerCase()) {
     case '.pdf':
       return 'application/pdf';
@@ -128,7 +128,7 @@ function getSafeContentType(ext: string, fallbackMime: string): string {
     case '.docx':
       return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
     default:
-      return fallbackMime || 'application/octet-stream';
+      return 'application/octet-stream';
   }
 }
 
@@ -879,22 +879,29 @@ function setSessionCookie(req: Request, res: Response, token: string, maxAgeSeco
 }
 
 function isValidCookieCsrf(req: Request): boolean {
-  const xrw = String(req.headers['x-requested-with'] || '').trim().toLowerCase();
-  if (xrw === 'xmlhttprequest') return true;
+  const secFetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
+  if (secFetchSite === 'cross-site') return false;
+
   const origin = String(req.headers.origin || '').trim();
   const host = String(req.headers['x-forwarded-host'] || req.headers.host || '')
     .split(',')[0]
     .trim()
     .toLowerCase();
-  if (origin && host) {
+
+  // If Origin is present, it MUST match the application host regardless of custom headers
+  if (origin) {
+    if (!host) return false;
     try {
       const originHost = new URL(origin).host.toLowerCase();
-      if (originHost === host) return true;
+      if (originHost !== host) return false;
+      return true;
     } catch {
       return false;
     }
   }
-  return false;
+
+  const xrw = String(req.headers['x-requested-with'] || '').trim().toLowerCase();
+  return xrw === 'xmlhttprequest';
 }
 
 function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
@@ -1082,6 +1089,181 @@ function clampPermissionsForDelegatedAdmin(actor: UserProfile, requested: UserPe
     manageAdmin: requested.manageAdmin && actorPerms.manageAdmin,
     sub: clampedSub,
   });
+}
+
+function isPermissionsSubsetOfActor(actor: UserProfile, target: UserProfile): boolean {
+  if (actor.isSuperAdmin || actor.isAdmin) return true;
+  if (target.isSuperAdmin || target.isAdmin) return false;
+  const topKeys: Array<keyof Omit<UserPermissions, 'sub' | 'manageStructure'>> = [
+    'read',
+    'uploadScan',
+    'download',
+    'share',
+    'print',
+    'moveCopy',
+    'trashManage',
+    'manageSites',
+    'manageClassifications',
+    'managePeriods',
+    'manageEntities',
+    'manageCatalog',
+    'manageAdmin',
+  ];
+  for (const key of topKeys) {
+    if (target.permissions[key] && !actor.permissions[key]) return false;
+  }
+  const actorSub = actor.permissions.sub;
+  const targetSub = target.permissions.sub;
+  if (targetSub && actorSub) {
+    for (const key of Object.keys(targetSub) as Array<keyof UserSubPermissions>) {
+      if (targetSub[key] && !actorSub[key]) return false;
+    }
+  }
+  return true;
+}
+
+function isScopeSubsetOfActor(actor: UserProfile, target: UserProfile): boolean {
+  if (actor.isSuperAdmin || actor.isAdmin || actor.scopeMode === 'all') return true;
+  if (target.isSuperAdmin || target.isAdmin || target.scopeMode === 'all') return false;
+
+  for (const siteId of target.allowedSiteIds) {
+    if (!canAccessSite(actor, siteId)) return false;
+  }
+  for (const clsId of target.allowedClassificationIds) {
+    const clsRow = db.prepare('SELECT site_id FROM ged_classifications WHERE id = ?').get(clsId) as
+      | { site_id: string }
+      | undefined;
+    if (!canAccessClassification(actor, clsRow?.site_id, clsId)) return false;
+  }
+  for (const compId of target.allowedCompanyIds) {
+    const compRow = db
+      .prepare(
+        `SELECT c.id as company_id, gc.id as classification_id, gc.site_id as site_id
+         FROM companies c
+         JOIN months m ON m.id = c.month_id
+         JOIN years y ON y.id = m.year_id
+         JOIN ged_classifications gc ON gc.id = y.classification_id
+         WHERE c.id = ?`
+      )
+      .get(compId) as { company_id: string; classification_id: string; site_id: string } | undefined;
+    if (
+      !canAccessHierarchy(actor, {
+        siteId: compRow?.site_id,
+        classificationId: compRow?.classification_id,
+        companyId: compId,
+      })
+    ) {
+      return false;
+    }
+  }
+  for (const subId of target.allowedSubCompanyIds) {
+    const subRow = db
+      .prepare(
+        `SELECT sc.id as sub_company_id, c.id as company_id, gc.id as classification_id, gc.site_id as site_id
+         FROM sub_companies sc
+         JOIN companies c ON c.id = sc.company_id
+         JOIN months m ON m.id = c.month_id
+         JOIN years y ON y.id = m.year_id
+         JOIN ged_classifications gc ON gc.id = y.classification_id
+         WHERE sc.id = ?`
+      )
+      .get(subId) as
+      | { sub_company_id: string; company_id: string; classification_id: string; site_id: string }
+      | undefined;
+    if (
+      !canAccessHierarchy(actor, {
+        siteId: subRow?.site_id,
+        classificationId: subRow?.classification_id,
+        companyId: subRow?.company_id,
+        subCompanyId: subId,
+      })
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function canManageTargetUser(actor: UserProfile, target: UserProfile): boolean {
+  if (target.isSuperAdmin) return actor.isSuperAdmin;
+  if (actor.isSuperAdmin || actor.isAdmin) return true;
+  if (target.isAdmin) return false;
+  if (target.id === actor.id) return true;
+  return isPermissionsSubsetOfActor(actor, target) && isScopeSubsetOfActor(actor, target);
+}
+
+function clampScopeForDelegatedAdmin(
+  actor: UserProfile,
+  input: {
+    allowedSiteIds: string[];
+    allowedClassificationIds: string[];
+    allowedCompanyIds: string[];
+    allowedSubCompanyIds: string[];
+  }
+): {
+  allowedSiteIds: string[];
+  allowedClassificationIds: string[];
+  allowedCompanyIds: string[];
+  allowedSubCompanyIds: string[];
+} {
+  const allowedSiteIds = input.allowedSiteIds.filter((siteId) => canAccessSite(actor, siteId));
+  const allowedClassificationIds = input.allowedClassificationIds.filter((clsId) => {
+    const clsRow = db.prepare('SELECT site_id FROM ged_classifications WHERE id = ?').get(clsId) as
+      | { site_id: string }
+      | undefined;
+    return canAccessClassification(actor, clsRow?.site_id, clsId);
+  });
+  const allowedCompanyIds = input.allowedCompanyIds.filter((compId) => {
+    const compRow = db
+      .prepare(
+        `SELECT gc.id as classification_id, gc.site_id as site_id
+         FROM companies c
+         JOIN months m ON m.id = c.month_id
+         JOIN years y ON y.id = m.year_id
+         JOIN ged_classifications gc ON gc.id = y.classification_id
+         WHERE c.id = ?`
+      )
+      .get(compId) as { classification_id: string; site_id: string } | undefined;
+    return canAccessHierarchy(actor, {
+      siteId: compRow?.site_id,
+      classificationId: compRow?.classification_id,
+      companyId: compId,
+    });
+  });
+  const allowedSubCompanyIds = input.allowedSubCompanyIds.filter((subId) => {
+    const subRow = db
+      .prepare(
+        `SELECT c.id as company_id, gc.id as classification_id, gc.site_id as site_id
+         FROM sub_companies sc
+         JOIN companies c ON c.id = sc.company_id
+         JOIN months m ON m.id = c.month_id
+         JOIN years y ON y.id = m.year_id
+         JOIN ged_classifications gc ON gc.id = y.classification_id
+         WHERE sc.id = ?`
+      )
+      .get(subId) as { company_id: string; classification_id: string; site_id: string } | undefined;
+    return canAccessHierarchy(actor, {
+      siteId: subRow?.site_id,
+      classificationId: subRow?.classification_id,
+      companyId: subRow?.company_id,
+      subCompanyId: subId,
+    });
+  });
+
+  if (
+    allowedSiteIds.length === 0 &&
+    allowedClassificationIds.length === 0 &&
+    allowedCompanyIds.length === 0 &&
+    allowedSubCompanyIds.length === 0
+  ) {
+    return {
+      allowedSiteIds: [...actor.allowedSiteIds],
+      allowedClassificationIds: [...actor.allowedClassificationIds],
+      allowedCompanyIds: [...actor.allowedCompanyIds],
+      allowedSubCompanyIds: [...actor.allowedSubCompanyIds],
+    };
+  }
+  return { allowedSiteIds, allowedClassificationIds, allowedCompanyIds, allowedSubCompanyIds };
 }
 
 async function startServer() {
@@ -1320,7 +1502,7 @@ async function startServer() {
       db.prepare('UPDATE users SET preferred_primary_color = NULL, preferred_secondary_color = NULL WHERE id = ?').run(
         user.id
       );
-      if (user.isAdmin) {
+      if (user.isSuperAdmin) {
         db.prepare('UPDATE brand_settings SET primary_color = ?, secondary_color = ? WHERE id = 1').run(
           '#16428B',
           '#101216'
@@ -1339,7 +1521,7 @@ async function startServer() {
         secondaryColor,
         user.id
       );
-      if (user.isAdmin) {
+      if (user.isSuperAdmin) {
         db.prepare('UPDATE brand_settings SET primary_color = ?, secondary_color = ? WHERE id = 1').run(
           primaryColor,
           secondaryColor
@@ -1354,7 +1536,7 @@ async function startServer() {
       userFullName: user.fullName,
       action: 'auth.palette_update',
       actionLabel: reset ? 'Réinitialisation palette de couleurs' : 'Personnalisation palette de couleurs',
-      category: user.isAdmin ? 'admin' : 'auth',
+      category: user.isSuperAdmin ? 'admin' : 'auth',
       targetType: 'user',
       targetId: user.id,
       targetLabel: user.fullName,
@@ -1687,14 +1869,14 @@ async function startServer() {
       }
     }
 
-    // 8. Soft-deleted Users (strictly bounded by caller's role level)
+    // 8. Soft-deleted Users (strictly bounded by caller's role level & delegated scope)
     if (user.isSuperAdmin || user.isAdmin || hasSubPermission(user, 'manageAdmin', 'adminUsers')) {
       const userRows = db
         .prepare('SELECT * FROM users WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC')
         .all() as any[];
       for (const u of userRows) {
-        if (u.is_super_admin && !user.isSuperAdmin) continue;
-        if (u.is_admin && !user.isAdmin && !user.isSuperAdmin) continue;
+        const parsedTarget = parseUserRow(u);
+        if (!canManageTargetUser(user, parsedTarget)) continue;
         items.push({
           key: `user:${u.id}`,
           kind: 'user',
@@ -3952,16 +4134,23 @@ async function startServer() {
     '/api/scanner/extension.zip',
     requireAuth,
     requireSubPermission('uploadScan', 'scanDocuments'),
-    (_req: AuthedRequest, res) => {
+    (req: AuthedRequest, res) => {
+      const host = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+        .split(',')[0]
+        .trim();
+      const proto = isSecureRequest(req) ? 'https' : 'http';
+      const requestOrigin = host ? `${proto}://${host}` : undefined;
+
       const zipfile = new yazl.ZipFile();
-      const files = getBrowserExtensionFiles();
+      const files = getBrowserExtensionFiles(requestOrigin);
       for (const f of files) {
-        zipfile.addBuffer(Buffer.from(f.content, 'utf8'), `ged-scanner-extension/${f.name}`);
+        zipfile.addBuffer(Buffer.from(f.content, 'utf8'), `arch-scan/${f.name}`);
       }
       res.setHeader('Content-Type', 'application/zip');
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Cache-Control', 'private, no-store');
-      res.setHeader('Content-Disposition', 'attachment; filename="GED-Scanner-Extension.zip"');
+      res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
+      res.setHeader('Content-Disposition', 'attachment; filename="Arch-Scan.zip"');
       zipfile.outputStream.pipe(res);
       zipfile.end();
     }
@@ -4147,9 +4336,7 @@ async function startServer() {
     res.setHeader('Content-Type', contentType);
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'private, no-store');
-    if (isDownload || contentType.startsWith('text/') || ext === '.doc' || ext === '.docx') {
-      res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
-    }
+    res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
     res.setHeader(
       'Content-Disposition',
       buildContentDispositionHeader(isDownload ? 'attachment' : 'inline', row.original_filename)
@@ -4924,18 +5111,20 @@ async function startServer() {
               throw new TrashActionError(403, 'Vous n’avez pas le droit de restaurer un compte utilisateur.');
             }
             const row = db
-              .prepare(
-                'SELECT id, username, full_name, is_admin, is_super_admin FROM users WHERE id = ? AND deleted_at IS NOT NULL'
-              )
-              .get(item.id) as
-              | { id: string; username: string; full_name: string; is_admin: number; is_super_admin: number }
-              | undefined;
+              .prepare('SELECT * FROM users WHERE id = ? AND deleted_at IS NOT NULL')
+              .get(item.id) as any;
             if (!row) continue;
             if (row.is_super_admin && !user.isSuperAdmin) {
               throw new TrashActionError(403, 'Seul un super administrateur peut restaurer un compte super administrateur.');
             }
             if (row.is_admin && !user.isAdmin && !user.isSuperAdmin) {
               throw new TrashActionError(403, 'Seul un administrateur peut restaurer un compte administrateur.');
+            }
+            if (!canManageTargetUser(user, parseUserRow(row))) {
+              throw new TrashActionError(
+                403,
+                'Vous ne pouvez pas restaurer un utilisateur disposant de droits ou d’un périmètre supérieurs aux vôtres.'
+              );
             }
             const dup = db
               .prepare('SELECT id FROM users WHERE lower(username) = lower(?) AND deleted_at IS NULL AND id != ?')
@@ -5016,8 +5205,8 @@ async function startServer() {
           return;
         }
         const targetRow = db
-          .prepare('SELECT is_admin, is_super_admin FROM users WHERE id = ? AND deleted_at IS NOT NULL')
-          .get(item.id) as { is_admin: number; is_super_admin: number } | undefined;
+          .prepare('SELECT * FROM users WHERE id = ? AND deleted_at IS NOT NULL')
+          .get(item.id) as any;
         if (targetRow?.is_super_admin && !user.isSuperAdmin) {
           res.status(403).json({
             error: 'Seul un super administrateur peut supprimer définitivement un compte super administrateur.',
@@ -5027,6 +5216,13 @@ async function startServer() {
         if (targetRow?.is_admin && !user.isAdmin && !user.isSuperAdmin) {
           res.status(403).json({
             error: 'Seul un administrateur peut supprimer définitivement un compte administrateur.',
+          });
+          return;
+        }
+        if (targetRow && !canManageTargetUser(user, parseUserRow(targetRow))) {
+          res.status(403).json({
+            error:
+              'Vous ne pouvez pas supprimer définitivement un utilisateur disposant de droits ou d’un périmètre supérieurs aux vôtres.',
           });
           return;
         }
@@ -5617,9 +5813,7 @@ async function startServer() {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('Referrer-Policy', 'no-referrer');
-    if (isDownload || contentType.startsWith('text/') || ext === '.doc' || ext === '.docx') {
-      res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
-    }
+    res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
     res.setHeader(
       'Content-Disposition',
       buildContentDispositionHeader(isDownload ? 'attachment' : 'inline', docRow.original_filename)
@@ -5636,17 +5830,17 @@ async function startServer() {
   });
 
   app.post('/api/super-admin/users', requireAuth, requireSuperAdmin, (req: AuthedRequest, res) => {
-    const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
-    const fullName = typeof req.body?.fullName === 'string' ? req.body.fullName.trim() : '';
+    const username = typeof req.body?.username === 'string' ? req.body.username.trim().slice(0, 60) : '';
+    const fullName = typeof req.body?.fullName === 'string' ? req.body.fullName.trim().slice(0, 120) : '';
     const roleLabel =
       typeof req.body?.roleLabel === 'string' && req.body.roleLabel.trim()
-        ? req.body.roleLabel.trim()
+        ? req.body.roleLabel.trim().slice(0, 80)
         : 'Super Administrateur';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
     const isActive = req.body?.isActive !== false;
 
-    if (username.length < 3 || !/^[a-zA-Z0-9._-]+$/.test(username)) {
-      res.status(400).json({ error: 'Identifiant invalide (minimum 3 caractères alphanumériques).' });
+    if (username.length < 3 || username.length > 60 || !/^[a-zA-Z0-9._-]+$/.test(username)) {
+      res.status(400).json({ error: 'Identifiant invalide (3 à 60 caractères alphanumériques).' });
       return;
     }
     if (!fullName) {
@@ -5724,10 +5918,10 @@ async function startServer() {
 
     const nextUsername =
       typeof req.body?.username === 'string' && req.body.username.trim()
-        ? req.body.username.trim()
+        ? req.body.username.trim().slice(0, 60)
         : existing.username;
-    if (nextUsername.length < 3 || !/^[a-zA-Z0-9._-]+$/.test(nextUsername)) {
-      res.status(400).json({ error: 'Identifiant invalide (minimum 3 caractères alphanumériques).' });
+    if (nextUsername.length < 3 || nextUsername.length > 60 || !/^[a-zA-Z0-9._-]+$/.test(nextUsername)) {
+      res.status(400).json({ error: 'Identifiant invalide (3 à 60 caractères alphanumériques).' });
       return;
     }
     if (nextUsername.toLowerCase() !== String(existing.username).toLowerCase()) {
@@ -5741,10 +5935,12 @@ async function startServer() {
     }
 
     const fullName =
-      typeof req.body?.fullName === 'string' && req.body.fullName.trim() ? req.body.fullName.trim() : existing.full_name;
+      typeof req.body?.fullName === 'string' && req.body.fullName.trim()
+        ? req.body.fullName.trim().slice(0, 120)
+        : existing.full_name;
     const roleLabel =
       typeof req.body?.roleLabel === 'string' && req.body.roleLabel.trim()
-        ? req.body.roleLabel.trim()
+        ? req.body.roleLabel.trim().slice(0, 80)
         : existing.role_label;
 
     const newPassword = typeof req.body?.password === 'string' ? req.body.password : '';
@@ -5833,23 +6029,25 @@ async function startServer() {
     res.json({ ok: true, retentionDays: TRASH_RETENTION_DAYS });
   });
 
-  // ADMIN: Users & RBAC management (non-Super-Admin accounts; accessible to Admins and Gestionnaires with adminUsers)
-  app.get('/api/admin/users', requireAuth, requireAdminOrSub('adminUsers'), (_req, res) => {
+  // ADMIN: Users & RBAC management (non-Super-Admin accounts; strictly bounded for delegated managers)
+  app.get('/api/admin/users', requireAuth, requireAdminOrSub('adminUsers'), (req: AuthedRequest, res) => {
+    const actor = req.user!;
     const rows = db
       .prepare(
         'SELECT * FROM users WHERE is_super_admin = 0 AND deleted_at IS NULL ORDER BY is_admin DESC, created_at ASC'
       )
       .all() as any[];
-    res.json({ users: rows.map(parseUserRow) });
+    const users = rows.map(parseUserRow).filter((u) => canManageTargetUser(actor, u));
+    res.json({ users });
   });
 
   app.post('/api/admin/users', requireAuth, requireAdminOrSub('adminUsers'), (req: AuthedRequest, res) => {
     const actor = req.user!;
-    const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
-    const fullName = typeof req.body?.fullName === 'string' ? req.body.fullName.trim() : '';
+    const username = typeof req.body?.username === 'string' ? req.body.username.trim().slice(0, 60) : '';
+    const fullName = typeof req.body?.fullName === 'string' ? req.body.fullName.trim().slice(0, 120) : '';
     const roleLabel =
       typeof req.body?.roleLabel === 'string' && req.body.roleLabel.trim()
-        ? req.body.roleLabel.trim()
+        ? req.body.roleLabel.trim().slice(0, 80)
         : 'Collaborateur';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
     const requestedIsAdmin = Boolean(req.body?.isAdmin);
@@ -5861,35 +6059,34 @@ async function startServer() {
     const isActive = req.body?.isActive !== false;
     let scopeMode: 'all' | 'restricted' = !isAdmin && req.body?.scopeMode === 'restricted' ? 'restricted' : 'all';
     let allowedSiteIds = Array.isArray(req.body?.allowedSiteIds)
-      ? req.body.allowedSiteIds.filter((v: unknown): v is string => typeof v === 'string')
+      ? req.body.allowedSiteIds.filter((v: unknown): v is string => typeof v === 'string').slice(0, MAX_BATCH_IDS)
       : [];
     let allowedClassificationIds = Array.isArray(req.body?.allowedClassificationIds)
-      ? req.body.allowedClassificationIds.filter((v: unknown): v is string => typeof v === 'string')
+      ? req.body.allowedClassificationIds.filter((v: unknown): v is string => typeof v === 'string').slice(0, MAX_BATCH_IDS)
       : [];
     let allowedCompanyIds = Array.isArray(req.body?.allowedCompanyIds)
-      ? req.body.allowedCompanyIds.filter((v: unknown): v is string => typeof v === 'string')
+      ? req.body.allowedCompanyIds.filter((v: unknown): v is string => typeof v === 'string').slice(0, MAX_BATCH_IDS)
       : [];
     let allowedSubCompanyIds = Array.isArray(req.body?.allowedSubCompanyIds)
-      ? req.body.allowedSubCompanyIds.filter((v: unknown): v is string => typeof v === 'string')
+      ? req.body.allowedSubCompanyIds.filter((v: unknown): v is string => typeof v === 'string').slice(0, MAX_BATCH_IDS)
       : [];
 
     if (!actor.isAdmin && !actor.isSuperAdmin && actor.scopeMode === 'restricted') {
       scopeMode = 'restricted';
-      const actorSiteSet = new Set(actor.allowedSiteIds);
-      const actorClsSet = new Set(actor.allowedClassificationIds);
-      const actorCompSet = new Set(actor.allowedCompanyIds);
-      const actorSubSet = new Set(actor.allowedSubCompanyIds);
-      allowedSiteIds =
-        allowedSiteIds.length > 0
-          ? allowedSiteIds.filter((id: string) => actorSiteSet.has(id))
-          : [...actor.allowedSiteIds];
-      allowedClassificationIds = allowedClassificationIds.filter((id: string) => actorClsSet.has(id));
-      allowedCompanyIds = allowedCompanyIds.filter((id: string) => actorCompSet.has(id));
-      allowedSubCompanyIds = allowedSubCompanyIds.filter((id: string) => actorSubSet.has(id));
+      const clampedScope = clampScopeForDelegatedAdmin(actor, {
+        allowedSiteIds,
+        allowedClassificationIds,
+        allowedCompanyIds,
+        allowedSubCompanyIds,
+      });
+      allowedSiteIds = clampedScope.allowedSiteIds;
+      allowedClassificationIds = clampedScope.allowedClassificationIds;
+      allowedCompanyIds = clampedScope.allowedCompanyIds;
+      allowedSubCompanyIds = clampedScope.allowedSubCompanyIds;
     }
 
-    if (username.length < 3 || !/^[a-zA-Z0-9._-]+$/.test(username)) {
-      res.status(400).json({ error: 'Identifiant invalide (minimum 3 caractères alphanumériques).' });
+    if (username.length < 3 || username.length > 60 || !/^[a-zA-Z0-9._-]+$/.test(username)) {
+      res.status(400).json({ error: 'Identifiant invalide (3 à 60 caractères alphanumériques).' });
       return;
     }
     if (!fullName) {
@@ -5973,6 +6170,13 @@ async function startServer() {
       res.status(403).json({ error: 'Seul un administrateur peut modifier un compte administrateur.' });
       return;
     }
+    const existingParsed = parseUserRow(existing);
+    if (!canManageTargetUser(actor, existingParsed)) {
+      res.status(403).json({
+        error: 'Vous ne pouvez pas modifier un utilisateur disposant de droits ou d’un périmètre supérieurs aux vôtres.',
+      });
+      return;
+    }
 
     const requestedIsAdmin =
       req.body?.isAdmin !== undefined ? Boolean(req.body.isAdmin) : Boolean(existing.is_admin);
@@ -5998,10 +6202,10 @@ async function startServer() {
 
     const nextUsername =
       typeof req.body?.username === 'string' && req.body.username.trim()
-        ? req.body.username.trim()
+        ? req.body.username.trim().slice(0, 60)
         : existing.username;
-    if (nextUsername.length < 3 || !/^[a-zA-Z0-9._-]+$/.test(nextUsername)) {
-      res.status(400).json({ error: 'Identifiant invalide (minimum 3 caractères alphanumériques).' });
+    if (nextUsername.length < 3 || nextUsername.length > 60 || !/^[a-zA-Z0-9._-]+$/.test(nextUsername)) {
+      res.status(400).json({ error: 'Identifiant invalide (3 à 60 caractères alphanumériques).' });
       return;
     }
     if (nextUsername.toLowerCase() !== String(existing.username).toLowerCase()) {
@@ -6015,38 +6219,39 @@ async function startServer() {
     }
 
     const fullName =
-      typeof req.body?.fullName === 'string' && req.body.fullName.trim() ? req.body.fullName.trim() : existing.full_name;
+      typeof req.body?.fullName === 'string' && req.body.fullName.trim()
+        ? req.body.fullName.trim().slice(0, 120)
+        : existing.full_name;
     const roleLabel =
       typeof req.body?.roleLabel === 'string' && req.body.roleLabel.trim()
-        ? req.body.roleLabel.trim()
+        ? req.body.roleLabel.trim().slice(0, 80)
         : existing.role_label;
     let scopeMode: 'all' | 'restricted' = !isAdmin && req.body?.scopeMode === 'restricted' ? 'restricted' : 'all';
     let allowedSiteIds = Array.isArray(req.body?.allowedSiteIds)
-      ? req.body.allowedSiteIds.filter((v: unknown): v is string => typeof v === 'string')
+      ? req.body.allowedSiteIds.filter((v: unknown): v is string => typeof v === 'string').slice(0, MAX_BATCH_IDS)
       : safeJsonArray(existing.allowed_site_ids_json);
     let allowedClassificationIds = Array.isArray(req.body?.allowedClassificationIds)
-      ? req.body.allowedClassificationIds.filter((v: unknown): v is string => typeof v === 'string')
+      ? req.body.allowedClassificationIds.filter((v: unknown): v is string => typeof v === 'string').slice(0, MAX_BATCH_IDS)
       : safeJsonArray(existing.allowed_classification_ids_json);
     let allowedCompanyIds = Array.isArray(req.body?.allowedCompanyIds)
-      ? req.body.allowedCompanyIds.filter((v: unknown): v is string => typeof v === 'string')
+      ? req.body.allowedCompanyIds.filter((v: unknown): v is string => typeof v === 'string').slice(0, MAX_BATCH_IDS)
       : safeJsonArray(existing.allowed_company_ids_json);
     let allowedSubCompanyIds = Array.isArray(req.body?.allowedSubCompanyIds)
-      ? req.body.allowedSubCompanyIds.filter((v: unknown): v is string => typeof v === 'string')
+      ? req.body.allowedSubCompanyIds.filter((v: unknown): v is string => typeof v === 'string').slice(0, MAX_BATCH_IDS)
       : safeJsonArray(existing.allowed_sub_company_ids_json);
 
     if (!actor.isAdmin && !actor.isSuperAdmin && actor.scopeMode === 'restricted') {
       scopeMode = 'restricted';
-      const actorSiteSet = new Set(actor.allowedSiteIds);
-      const actorClsSet = new Set(actor.allowedClassificationIds);
-      const actorCompSet = new Set(actor.allowedCompanyIds);
-      const actorSubSet = new Set(actor.allowedSubCompanyIds);
-      allowedSiteIds =
-        allowedSiteIds.length > 0
-          ? allowedSiteIds.filter((id: string) => actorSiteSet.has(id))
-          : [...actor.allowedSiteIds];
-      allowedClassificationIds = allowedClassificationIds.filter((id: string) => actorClsSet.has(id));
-      allowedCompanyIds = allowedCompanyIds.filter((id: string) => actorCompSet.has(id));
-      allowedSubCompanyIds = allowedSubCompanyIds.filter((id: string) => actorSubSet.has(id));
+      const clampedScope = clampScopeForDelegatedAdmin(actor, {
+        allowedSiteIds,
+        allowedClassificationIds,
+        allowedCompanyIds,
+        allowedSubCompanyIds,
+      });
+      allowedSiteIds = clampedScope.allowedSiteIds;
+      allowedClassificationIds = clampedScope.allowedClassificationIds;
+      allowedCompanyIds = clampedScope.allowedCompanyIds;
+      allowedSubCompanyIds = clampedScope.allowedSubCompanyIds;
     }
 
     const rawNormalized = isAdmin
@@ -6132,6 +6337,12 @@ async function startServer() {
     }
     if (target.is_admin && !actor.isAdmin && !actor.isSuperAdmin) {
       res.status(403).json({ error: 'Seul un administrateur peut supprimer un compte administrateur.' });
+      return;
+    }
+    if (!canManageTargetUser(actor, parseUserRow(target))) {
+      res.status(403).json({
+        error: 'Vous ne pouvez pas supprimer un utilisateur disposant de droits ou d’un périmètre supérieurs aux vôtres.',
+      });
       return;
     }
     if (target.is_admin) {
@@ -6447,10 +6658,10 @@ async function startServer() {
 
   // ADMIN: Customizable document types
   app.post('/api/admin/document-types', requireAuth, requireAdminOrSub('adminDocumentTypes'), (req: AuthedRequest, res) => {
-    const label = typeof req.body?.label === 'string' ? req.body.label.trim() : '';
+    const label = typeof req.body?.label === 'string' ? req.body.label.trim().slice(0, 80) : '';
     const color = isValidHexColor(req.body?.color) ? req.body.color : '#1D4ED8';
-    if (label.length < 2) {
-      res.status(400).json({ error: 'Le nom du type de document doit contenir au moins 2 caractères.' });
+    if (label.length < 2 || label.length > 80) {
+      res.status(400).json({ error: 'Le nom du type de document doit contenir entre 2 et 80 caractères.' });
       return;
     }
     const dup = db
@@ -6491,10 +6702,10 @@ async function startServer() {
       res.status(404).json({ error: 'Type de document introuvable.' });
       return;
     }
-    const label = typeof req.body?.label === 'string' ? req.body.label.trim() : '';
+    const label = typeof req.body?.label === 'string' ? req.body.label.trim().slice(0, 80) : '';
     const color = isValidHexColor(req.body?.color) ? req.body.color : null;
-    if (label.length < 2) {
-      res.status(400).json({ error: 'Libellé invalide.' });
+    if (label.length < 2 || label.length > 80) {
+      res.status(400).json({ error: 'Libellé invalide (entre 2 et 80 caractères).' });
       return;
     }
     const dup = db
@@ -6577,10 +6788,20 @@ async function startServer() {
     res.json({ documentTypes: getDocumentTypes(), retentionDays: TRASH_RETENTION_DAYS });
   });
 
-  // ADMIN: User activity audit trail (Traçabilité) with server-side pagination & filters
-  app.get('/api/admin/audit-logs', requireAuth, requireAdminOrSub('adminAudit'), (req, res) => {
+  // ADMIN: User activity audit trail (Traçabilité) with role-tier isolation & server-side pagination
+  app.get('/api/admin/audit-logs', requireAuth, requireAdminOrSub('adminAudit'), (req: AuthedRequest, res) => {
+    const actor = req.user!;
     const conditions: string[] = [];
     const params: any[] = [];
+
+    if (!actor.isSuperAdmin) {
+      conditions.push("action NOT LIKE 'super_admin.%'");
+      conditions.push("action NOT IN ('admin.brand_update', 'admin.brand_asset_upload', 'admin.brand_asset_delete', 'admin.reset')");
+      conditions.push('(user_id IS NULL OR user_id NOT IN (SELECT id FROM users WHERE is_super_admin = 1))');
+    }
+    if (!actor.isSuperAdmin && !actor.isAdmin) {
+      conditions.push('(user_id IS NULL OR user_id NOT IN (SELECT id FROM users WHERE is_admin = 1))');
+    }
 
     const { q, category, userId, dateFrom, dateTo } = req.query;
 
@@ -6601,7 +6822,7 @@ async function startServer() {
       params.push(dateTo);
     }
     if (typeof q === 'string' && q.trim()) {
-      const like = `%${q.trim().toLowerCase()}%`;
+      const like = `%${q.trim().slice(0, 120).toLowerCase()}%`;
       conditions.push(
         '(lower(user_full_name) LIKE ? OR lower(username) LIKE ? OR lower(action_label) LIKE ? OR lower(target_label) LIKE ? OR lower(details) LIKE ?)'
       );
@@ -6625,8 +6846,13 @@ async function startServer() {
       .prepare(`SELECT * FROM audit_logs ${whereClause} ORDER BY created_at DESC LIMIT ? OFFSET ?`)
       .all(...params, pageSize, offset) as any[];
 
+    const userFilterWhere = actor.isSuperAdmin
+      ? ''
+      : actor.isAdmin
+        ? 'WHERE is_super_admin = 0'
+        : 'WHERE is_super_admin = 0 AND is_admin = 0';
     const userRows = db
-      .prepare('SELECT id, username, full_name FROM users ORDER BY full_name ASC')
+      .prepare(`SELECT id, username, full_name FROM users ${userFilterWhere} ORDER BY full_name ASC`)
       .all() as Array<{ id: string; username: string; full_name: string }>;
 
     res.json({
@@ -6656,8 +6882,18 @@ async function startServer() {
     requireAdminOrSub('adminAudit'),
     requireSubPermission('download', 'exportCsv'),
     (req: AuthedRequest, res) => {
+      const actor = req.user!;
       const conditions: string[] = [];
       const params: any[] = [];
+      if (!actor.isSuperAdmin) {
+        conditions.push("action NOT LIKE 'super_admin.%'");
+        conditions.push("action NOT IN ('admin.brand_update', 'admin.brand_asset_upload', 'admin.brand_asset_delete', 'admin.reset')");
+        conditions.push('(user_id IS NULL OR user_id NOT IN (SELECT id FROM users WHERE is_super_admin = 1))');
+      }
+      if (!actor.isSuperAdmin && !actor.isAdmin) {
+        conditions.push('(user_id IS NULL OR user_id NOT IN (SELECT id FROM users WHERE is_admin = 1))');
+      }
+
       const { q, category, userId, dateFrom, dateTo } = req.query;
 
       if (typeof category === 'string' && ['auth', 'document', 'structure', 'share', 'admin'].includes(category)) {
@@ -6677,7 +6913,7 @@ async function startServer() {
         params.push(dateTo);
       }
       if (typeof q === 'string' && q.trim()) {
-        const like = `%${q.trim().toLowerCase()}%`;
+        const like = `%${q.trim().slice(0, 120).toLowerCase()}%`;
         conditions.push(
           '(lower(user_full_name) LIKE ? OR lower(username) LIKE ? OR lower(action_label) LIKE ? OR lower(target_label) LIKE ? OR lower(details) LIKE ?)'
         );
@@ -6853,15 +7089,15 @@ async function startServer() {
     (req: AuthedRequest, res) => {
       const entityType: CatalogEntityType | null =
         req.body?.entityType === 'assurance' || req.body?.entityType === 'centre' ? req.body.entityType : null;
-      const name = normalizeUppercaseEntityName(req.body?.name);
-      const notes = typeof req.body?.notes === 'string' ? req.body.notes.trim() : '';
+      const name = normalizeUppercaseEntityName(req.body?.name).slice(0, 100);
+      const notes = typeof req.body?.notes === 'string' ? req.body.notes.trim().slice(0, 240) : '';
 
       if (!entityType) {
         res.status(400).json({ error: 'Type d’entité invalide (assurance ou centre).' });
         return;
       }
-      if (name.length < 2) {
-        res.status(400).json({ error: 'Le nom doit contenir au moins 2 caractères.' });
+      if (name.length < 2 || name.length > 100) {
+        res.status(400).json({ error: 'Le nom doit contenir entre 2 et 100 caractères.' });
         return;
       }
       if (isReservedEntityName(name)) {
@@ -7246,10 +7482,10 @@ async function startServer() {
         return;
       }
 
-      const name = typeof req.body?.name === 'string' ? req.body.name.trim() : existing.name;
-      const notes = typeof req.body?.notes === 'string' ? req.body.notes.trim() : existing.notes;
-      if (name.length < 2) {
-        res.status(400).json({ error: 'Le nom doit contenir au moins 2 caractères.' });
+      const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 100) : existing.name;
+      const notes = typeof req.body?.notes === 'string' ? req.body.notes.trim().slice(0, 240) : existing.notes;
+      if (name.length < 2 || name.length > 100) {
+        res.status(400).json({ error: 'Le nom doit contenir entre 2 et 100 caractères.' });
         return;
       }
       if (name === INTERNAL_COMPANY_NAME || name === CENTRE_LEAF_GROUP_NAME) {
@@ -7570,10 +7806,10 @@ async function startServer() {
         return;
       }
 
-      const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
-      const notes = typeof req.body?.notes === 'string' ? req.body.notes.trim() : '';
-      if (name.length < 2) {
-        res.status(400).json({ error: 'Le nom du groupe doit contenir au moins 2 caractères.' });
+      const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 100) : '';
+      const notes = typeof req.body?.notes === 'string' ? req.body.notes.trim().slice(0, 240) : '';
+      if (name.length < 2 || name.length > 100) {
+        res.status(400).json({ error: 'Le nom du groupe doit contenir entre 2 et 100 caractères.' });
         return;
       }
       if (name === INTERNAL_COMPANY_NAME || name === CENTRE_LEAF_GROUP_NAME) {
@@ -7652,10 +7888,10 @@ async function startServer() {
         return;
       }
 
-      const name = typeof req.body?.name === 'string' ? req.body.name.trim() : existing.name;
-      const notes = typeof req.body?.notes === 'string' ? req.body.notes.trim() : existing.notes;
-      if (name.length < 2) {
-        res.status(400).json({ error: 'Le nom du groupe doit contenir au moins 2 caractères.' });
+      const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 100) : existing.name;
+      const notes = typeof req.body?.notes === 'string' ? req.body.notes.trim().slice(0, 240) : existing.notes;
+      if (name.length < 2 || name.length > 100) {
+        res.status(400).json({ error: 'Le nom du groupe doit contenir entre 2 et 100 caractères.' });
         return;
       }
       if (name === INTERNAL_COMPANY_NAME || name === CENTRE_LEAF_GROUP_NAME) {

@@ -1,7 +1,25 @@
 export const WINDOWS_SCANNER_BRIDGE_FILENAME = 'Passerelle-Scanner-GED.bat';
 export const UNIX_SCANNER_BRIDGE_FILENAME = 'passerelle-scanner-ged.py';
 
-export function buildWindowsScannerBridgeScript(): string {
+function sanitizeBridgeAppOrigin(rawOrigin?: string): string {
+  const candidate =
+    typeof rawOrigin === 'string' && rawOrigin.trim()
+      ? rawOrigin.trim()
+      : typeof window !== 'undefined' && window.location?.origin
+        ? window.location.origin
+        : '';
+  if (!candidate) return '';
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    return parsed.origin;
+  } catch {
+    return '';
+  }
+}
+
+export function buildWindowsScannerBridgeScript(appOrigin?: string): string {
+  const pinnedOrigin = sanitizeBridgeAppOrigin(appOrigin);
   return [
     '@echo off',
     'chcp 65001 >nul',
@@ -23,13 +41,13 @@ export function buildWindowsScannerBridgeScript(): string {
     '$MAX_BODY_BYTES = 65536',
     '$MAX_XML_BYTES = 524288',
     '$MAX_SCAN_BYTES = 26214400',
+    `$PINNED_APP_ORIGIN = "${pinnedOrigin}"`,
     '',
     'function Test-AllowedOrigin {',
     '  param([string]$Origin)',
     '  if ([string]::IsNullOrWhiteSpace($Origin)) { return $false }',
-    '  if ($Origin -match "^https://[a-zA-Z0-9.-]+(:\\d{1,5})?$") { return $true }',
+    '  if (-not [string]::IsNullOrWhiteSpace($PINNED_APP_ORIGIN) -and $Origin.Equals($PINNED_APP_ORIGIN, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }',
     '  if ($Origin -match "^http://(localhost|127\\.0\\.0\\.1)(:\\d{1,5})?$") { return $true }',
-    '  if ($Origin -match "^http://(192\\.168\\.\\d{1,3}\\.\\d{1,3}|10\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}|172\\.(1[6-9]|2\\d|3[01])\\.\\d{1,3}\\.\\d{1,3})(:\\d{1,5})?$") { return $true }',
     '  if ($Origin -match "^chrome-extension://[a-p]{32}$") { return $true }',
     '  return $false',
     '}',
@@ -354,7 +372,8 @@ export function buildWindowsScannerBridgeScript(): string {
   ].join('\r\n');
 }
 
-export function buildUnixScannerBridgeScript(): string {
+export function buildUnixScannerBridgeScript(appOrigin?: string): string {
+  const pinnedOrigin = sanitizeBridgeAppOrigin(appOrigin);
   return `#!/usr/bin/env python3
 """
 Passerelle Scanner Locale GED (127.0.0.1:8787)
@@ -376,6 +395,7 @@ PORT = 8787
 MAX_BODY_BYTES = 64 * 1024
 MAX_XML_BYTES = 512 * 1024
 MAX_SCAN_BYTES = 25 * 1024 * 1024
+PINNED_APP_ORIGIN = "${pinnedOrigin}"
 SSL_CTX = ssl._create_unverified_context()
 
 
@@ -393,13 +413,10 @@ URL_OPENER = urllib.request.build_opener(
 def is_allowed_origin(origin: str) -> bool:
     if not origin:
         return False
+    if PINNED_APP_ORIGIN and origin.lower() == PINNED_APP_ORIGIN.lower():
+        return True
     return bool(
-        re.match(r"^https://[a-zA-Z0-9.-]+(?::\\d{1,5})?$", origin)
-        or re.match(r"^http://(?:localhost|127\\.0\\.0\\.1)(?::\\d{1,5})?$", origin)
-        or re.match(
-            r"^http://(?:192\\.168\\.\\d{1,3}\\.\\d{1,3}|10\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}|172\\.(?:1[6-9]|2\\d|3[01])\\.\\d{1,3}\\.\\d{1,3})(?::\\d{1,5})?$",
-            origin,
-        )
+        re.match(r"^http://(?:localhost|127\\.0\\.0\\.1)(?::\\d{1,5})?$", origin)
         or re.match(r"^chrome-extension://[a-p]{32}$", origin)
     )
 
