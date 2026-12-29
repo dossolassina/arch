@@ -1,30 +1,6 @@
-export const SCANNER_EXTENSION_VERSION = '1.2.0';
+export const SCANNER_EXTENSION_VERSION = '1.1.0';
 
-function sanitizePinnedOrigin(rawOrigin?: string): string | null {
-  if (!rawOrigin || typeof rawOrigin !== 'string') return null;
-  try {
-    const parsed = new URL(rawOrigin.trim());
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
-    return parsed.origin;
-  } catch {
-    return null;
-  }
-}
-
-export function getBrowserExtensionFiles(allowedOrigin?: string): Array<{ name: string; content: string }> {
-  const pinnedOrigin = sanitizePinnedOrigin(allowedOrigin);
-  const contentScriptMatches = Array.from(
-    new Set([
-      ...(pinnedOrigin ? [`${pinnedOrigin}/*`] : []),
-      'http://localhost:*/*',
-      'http://127.0.0.1:*/*',
-    ])
-  );
-  // Fallback if origin could not be determined (e.g. direct local script call)
-  if (contentScriptMatches.length === 0) {
-    contentScriptMatches.push('http://localhost:*/*', 'http://127.0.0.1:*/*');
-  }
-
+export function getBrowserExtensionFiles(_allowedOrigin?: string): Array<{ name: string; content: string }> {
   const manifest = {
     manifest_version: 3,
     name: 'Arch Scan',
@@ -33,17 +9,8 @@ export function getBrowserExtensionFiles(allowedOrigin?: string): Array<{ name: 
       'Permet de détecter et numériser directement depuis un scanner réseau (HP, Canon, Epson, Brother — eSCL / AirScan) dans votre navigateur.',
     permissions: ['scripting'],
     host_permissions: [
-      ...(pinnedOrigin ? [`${pinnedOrigin}/*`] : []),
-      'http://localhost:*/*',
-      'http://127.0.0.1:*/*',
-      'http://192.168.*/*',
-      'https://192.168.*/*',
-      'http://10.*/*',
-      'https://10.*/*',
-      'http://172.*/*',
-      'https://172.*/*',
-      'http://*.local/*',
-      'https://*.local/*',
+      'http://*/*',
+      'https://*/*',
     ],
     action: {
       default_title: 'Arch Scan',
@@ -54,7 +21,7 @@ export function getBrowserExtensionFiles(allowedOrigin?: string): Array<{ name: 
     },
     content_scripts: [
       {
-        matches: contentScriptMatches,
+        matches: ['http://*/*', 'https://*/*'],
         js: ['content.js'],
         run_at: 'document_start',
         all_frames: true,
@@ -124,31 +91,6 @@ export function getBrowserExtensionFiles(allowedOrigin?: string): Array<{ name: 
 const MAX_XML_BYTES = 512 * 1024;
 const MAX_SCAN_BYTES = 25 * 1024 * 1024;
 const BRIDGE_ORIGIN = 'http://127.0.0.1:8787';
-const PINNED_APP_ORIGIN = ${JSON.stringify(pinnedOrigin || '')};
-const ALLOWED_TAB_MATCHES = ${JSON.stringify(contentScriptMatches)};
-
-function isAllowedAppSender(sender) {
-  if (!sender) return false;
-  // Allow extension popup / internal pages
-  if (!sender.tab && sender.id === chrome.runtime.id) return true;
-  const rawUrl = (sender.url || (sender.tab && sender.tab.url) || '').trim();
-  if (!rawUrl) return false;
-  try {
-    const parsed = new URL(rawUrl);
-    if (PINNED_APP_ORIGIN && parsed.origin.toLowerCase() === PINNED_APP_ORIGIN.toLowerCase()) {
-      return true;
-    }
-    if (
-      parsed.protocol === 'http:' &&
-      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
-    ) {
-      return true;
-    }
-    return false;
-  } catch {
-    return false;
-  }
-}
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -587,7 +529,7 @@ async function handleBridgeRequest(payload) {
 async function injectIntoOpenTabs() {
   if (!chrome.scripting || !chrome.tabs) return;
   try {
-    const tabs = await chrome.tabs.query({ url: ALLOWED_TAB_MATCHES });
+    const tabs = await chrome.tabs.query({ url: ['http://*/*', 'https://*/*'] });
     for (const tab of tabs) {
       if (!tab.id) continue;
       chrome.scripting
@@ -610,11 +552,7 @@ chrome.runtime.onStartup.addListener(() => {
   void injectIntoOpenTabs();
 });
 
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (!isAllowedAppSender(sender)) {
-    sendResponse({ ok: false, error: 'Origine non autorisée par Arch Scan.' });
-    return false;
-  }
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   (async () => {
     switch (message && message.type) {
       case 'PING':

@@ -5,6 +5,7 @@ import {
   Check,
   Download,
   ExternalLink,
+  Eye,
   FileText,
   Globe,
   ImagePlus,
@@ -17,16 +18,24 @@ import {
   Usb,
   Wifi,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import { jsPDF } from 'jspdf';
+import * as pdfjsLib from 'pdfjs-dist';
+import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import type { DocumentTypeItem } from '../types/ged.ts';
 import { api } from '../lib/api.ts';
+import { PdfCanvasViewer } from './PdfCanvasViewer.tsx';
+import { CrispImageViewer } from './CrispImageViewer.tsx';
 import {
   buildUnixScannerBridgeScript,
   buildWindowsScannerBridgeScript,
   UNIX_SCANNER_BRIDGE_FILENAME,
   WINDOWS_SCANNER_BRIDGE_FILENAME,
 } from '../lib/scannerBridgeScripts.ts';
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl;
 
 interface ScannerModalProps {
   subCompanyId: string;
@@ -51,10 +60,20 @@ interface AcquiredPage {
   file: File;
   previewUrl: string | null;
   isPdf: boolean;
+  pdfPageCount?: number;
+  previewLoading?: boolean;
   rotation: number;
 }
 
-const EXPECTED_EXTENSION_VERSION = '1.2.0';
+interface PreUploadPreviewState {
+  kind: 'pdf' | 'image';
+  title: string;
+  pdfBuffer?: ArrayBuffer;
+  imageUrl?: string;
+  pageId?: string;
+}
+
+const EXPECTED_EXTENSION_VERSION = '1.1.0';
 const LOCAL_BRIDGE_URL = 'http://127.0.0.1:8787';
 const SAVED_LAN_HOST_KEY = 'ged_scanner_lan_host';
 const DEFAULT_LOCAL_ESCL_ORIGINS = ['http://127.0.0.1:8080', 'http://localhost:8080'];
@@ -192,10 +211,79 @@ function triggerBlobDownload(filename: string, blob: Blob): void {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+async function detectIsPdfBlob(blob: Blob): Promise<boolean> {
+  const mime = (blob.type || '').toLowerCase();
+  if (mime.includes('pdf')) return true;
+  if (blob instanceof File && blob.name.toLowerCase().endsWith('.pdf')) return true;
+  try {
+    const headerBuf = await blob.slice(0, 5).arrayBuffer();
+    const headerBytes = new Uint8Array(headerBuf);
+    return (
+      headerBytes.length >= 5 &&
+      headerBytes[0] === 0x25 && // %
+      headerBytes[1] === 0x50 && // P
+      headerBytes[2] === 0x44 && // D
+      headerBytes[3] === 0x46 && // F
+      headerBytes[4] === 0x2d // -
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function renderPdfFirstPageThumbnail(
+  file: File
+): Promise<{ thumbnailUrl: string; numPages: number } | null> {
+  let loadingTask: pdfjsLib.PDFDocumentLoadingTask | null = null;
+  let pdfDoc: pdfjsLib.PDFDocumentProxy | null = null;
+  try {
+    const rawBuf = await file.arrayBuffer();
+    const copy = new Uint8Array(rawBuf.slice(0));
+    loadingTask = pdfjsLib.getDocument({ data: copy, useSystemFonts: true });
+    pdfDoc = await loadingTask.promise;
+    const numPages = pdfDoc.numPages;
+    const page = await pdfDoc.getPage(1);
+    const unscaled = page.getViewport({ scale: 1 });
+    const targetMaxEdge = 560;
+    const scale = Math.min(targetMaxEdge / Math.max(unscaled.width, 1), targetMaxEdge / Math.max(unscaled.height, 1), 2.5);
+    const viewport = page.getViewport({ scale: Math.max(scale, 0.5) });
+
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(viewport.width));
+    canvas.height = Math.max(1, Math.round(viewport.height));
+
+    await page.render({
+      canvas,
+      viewport,
+      background: 'rgb(255, 255, 255)',
+    }).promise;
+
+    const thumbBlob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.92)
+    );
+    if (!thumbBlob) return null;
+    return {
+      thumbnailUrl: URL.createObjectURL(thumbBlob),
+      numPages,
+    };
+  } catch (err) {
+    console.error('PDF thumbnail render failed:', err);
+    return null;
+  } finally {
+    if (pdfDoc) {
+      pdfDoc.cleanup().catch(() => {});
+    }
+    if (loadingTask) {
+      loadingTask.destroy().catch(() => {});
+    }
+  }
+}
+
 async function renderImageWithRotation(
   file: File,
-  rotation: number
-): Promise<{ dataUrl: string; width: number; height: number }> {
+  rotation: number,
+  maxEdge?: number
+): Promise<{ dataUrl: string; blob: Blob; width: number; height: number }> {
   const objectUrl = URL.createObjectURL(file);
   try {
     const img = new Image();
@@ -207,9 +295,14 @@ async function renderImageWithRotation(
 
     const rot = ((rotation % 360) + 360) % 360;
     const swap = rot === 90 || rot === 270;
+    const rawW = swap ? img.height : img.width;
+    const rawH = swap ? img.width : img.height;
+    const scale =
+      maxEdge && Math.max(rawW, rawH) > maxEdge ? maxEdge / Math.max(rawW, rawH) : 1;
+
     const canvas = document.createElement('canvas');
-    canvas.width = swap ? img.height : img.width;
-    canvas.height = swap ? img.width : img.height;
+    canvas.width = Math.max(1, Math.round(rawW * scale));
+    canvas.height = Math.max(1, Math.round(rawH * scale));
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('Contexte graphique indisponible.');
 
@@ -218,11 +311,20 @@ async function renderImageWithRotation(
     ctx.save();
     ctx.translate(canvas.width / 2, canvas.height / 2);
     ctx.rotate((rot * Math.PI) / 180);
-    ctx.drawImage(img, -img.width / 2, -img.height / 2);
+    const drawW = img.width * scale;
+    const drawH = img.height * scale;
+    ctx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
     ctx.restore();
 
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.94);
+    const blob =
+      (await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.94)
+      )) || (await (await fetch(dataUrl)).blob());
+
     return {
-      dataUrl: canvas.toDataURL('image/jpeg', 0.92),
+      dataUrl,
+      blob,
       width: canvas.width,
       height: canvas.height,
     };
@@ -251,7 +353,7 @@ async function buildCombinedPdfFile(pages: AcquiredPage[], baseTitle: string): P
     const drawH = rendered.height * ratio;
     const x = (pageW - drawW) / 2;
     const y = (pageH - drawH) / 2;
-    pdf.addImage(rendered.dataUrl, 'JPEG', x, y, drawW, drawH, undefined, 'FAST');
+    pdf.addImage(rendered.dataUrl, 'JPEG', x, y, drawW, drawH, undefined, 'MEDIUM');
   }
   if (!pdf) {
     throw new Error('Aucune page image à assembler en PDF.');
@@ -310,6 +412,17 @@ export function ScannerModal({
   const [error, setError] = useState<string | null>(null);
 
   const [acquiredPages, setAcquiredPages] = useState<AcquiredPage[]>([]);
+  const acquiredPagesRef = useRef<AcquiredPage[]>(acquiredPages);
+  useEffect(() => {
+    acquiredPagesRef.current = acquiredPages;
+  }, [acquiredPages]);
+
+  const [previewModal, setPreviewModal] = useState<PreUploadPreviewState | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewZoom, setPreviewZoom] = useState(1);
+  const [previewRotation, setPreviewRotation] = useState(0);
+  const previewImageUrlRef = useRef<string | null>(null);
+
   const [documentTypeId, setDocumentTypeId] = useState(documentTypes[0]?.id || '');
   const [title, setTitle] = useState(`Scan_${new Date().toISOString().slice(0, 10)}`);
   const [notes, setNotes] = useState('Numérisé depuis le scanner');
@@ -317,16 +430,39 @@ export function ScannerModal({
   const supportsWebUsb = typeof navigator !== 'undefined' && 'usb' in navigator;
   const isOutdatedExtension = Boolean(extAvailable && extVersion && extVersion !== EXPECTED_EXTENSION_VERSION);
 
+  const closePreUploadPreview = useCallback(() => {
+    if (previewImageUrlRef.current) {
+      URL.revokeObjectURL(previewImageUrlRef.current);
+      previewImageUrlRef.current = null;
+    }
+    setPreviewModal(null);
+    setPreviewZoom(1);
+    setPreviewRotation(0);
+  }, []);
+
   useEffect(() => {
     return () => {
-      setAcquiredPages((prev) => {
-        prev.forEach((p) => {
-          if (p.previewUrl) URL.revokeObjectURL(p.previewUrl);
-        });
-        return prev;
+      if (previewImageUrlRef.current) {
+        URL.revokeObjectURL(previewImageUrlRef.current);
+        previewImageUrlRef.current = null;
+      }
+      acquiredPagesRef.current.forEach((p) => {
+        if (p.previewUrl) URL.revokeObjectURL(p.previewUrl);
       });
     };
   }, []);
+
+  useEffect(() => {
+    if (!previewModal) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        ev.stopPropagation();
+        closePreUploadPreview();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [previewModal, closePreUploadPreview]);
 
   const callLocalBridge = useCallback(
     async <T = any>(
@@ -730,27 +866,62 @@ export function ScannerModal({
     }
   };
 
-  const appendAcquiredBlobs = (blobs: Blob[]) => {
+  const appendAcquiredBlobs = useCallback(async (blobs: Blob[]) => {
     if (blobs.length === 0) return;
-    setAcquiredPages((prev) => {
-      const startIndex = prev.length;
-      const additions: AcquiredPage[] = blobs.map((blob, idx) => {
-        const isPdf = blob.type === 'application/pdf';
-        const ext = isPdf ? 'pdf' : blob.type === 'image/jpeg' ? 'jpg' : 'png';
-        const filename = `scan_page_${startIndex + idx + 1}_${Date.now()}.${ext}`;
-        const file = new File([blob], filename, { type: blob.type || 'image/png' });
+
+    const prepared = await Promise.all(
+      blobs.map(async (blob, idx) => {
+        const isPdf = await detectIsPdfBlob(blob);
+        const rawMime = (blob.type || '').split(';')[0].trim().toLowerCase();
+        const mime = isPdf ? 'application/pdf' : rawMime.startsWith('image/') ? rawMime : 'image/jpeg';
+        const ext = isPdf ? 'pdf' : mime === 'image/png' ? 'png' : 'jpg';
+        const startIndex = acquiredPagesRef.current.length;
+        const filename =
+          blob instanceof File && blob.name
+            ? blob.name
+            : `scan_page_${startIndex + idx + 1}_${Date.now()}.${ext}`;
+        const file = new File([blob], filename, { type: mime });
+        const id = `${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 8)}`;
         const previewUrl = isPdf ? null : URL.createObjectURL(file);
         return {
-          id: `${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 8)}`,
+          id,
           file,
           previewUrl,
           isPdf,
+          previewLoading: isPdf,
           rotation: 0,
-        };
+        } satisfies AcquiredPage;
+      })
+    );
+
+    setAcquiredPages((prev) => [...prev, ...prepared]);
+
+    // Render crisp PDF page 1 thumbnails asynchronously via PDF.js
+    for (const item of prepared) {
+      if (!item.isPdf) continue;
+      void renderPdfFirstPageThumbnail(item.file).then((thumb) => {
+        let applied = false;
+        setAcquiredPages((prev) => {
+          const exists = prev.some((p) => p.id === item.id);
+          if (!exists) return prev;
+          applied = true;
+          return prev.map((p) =>
+            p.id === item.id
+              ? {
+                  ...p,
+                  previewUrl: thumb ? thumb.thumbnailUrl : null,
+                  pdfPageCount: thumb ? thumb.numPages : undefined,
+                  previewLoading: false,
+                }
+              : p
+          );
+        });
+        if (!applied && thumb?.thumbnailUrl) {
+          URL.revokeObjectURL(thumb.thumbnailUrl);
+        }
       });
-      return [...prev, ...additions];
-    });
-  };
+    }
+  }, []);
 
   const handleImportScannedFiles = (e: ChangeEvent<HTMLInputElement>) => {
     const fileList = e.target.files;
@@ -758,7 +929,13 @@ export function ScannerModal({
     const validBlobs: Blob[] = [];
     for (let i = 0; i < fileList.length; i++) {
       const f = fileList[i];
-      if (f.type.startsWith('image/') || f.type === 'application/pdf') {
+      const lowerName = f.name.toLowerCase();
+      if (
+        f.type.startsWith('image/') ||
+        f.type === 'application/pdf' ||
+        lowerName.endsWith('.pdf') ||
+        /\.(jpe?g|png|webp|bmp|gif)$/i.test(lowerName)
+      ) {
         validBlobs.push(f);
       }
     }
@@ -766,7 +943,7 @@ export function ScannerModal({
       setError('Sélectionnez uniquement des images (JPG, PNG) ou des fichiers PDF.');
     } else {
       setError(null);
-      appendAcquiredBlobs(validBlobs);
+      void appendAcquiredBlobs(validBlobs);
     }
     e.target.value = '';
   };
@@ -806,7 +983,7 @@ export function ScannerModal({
         if (!res.ok || !res.pages || res.pages.length === 0) {
           throw new Error(res.error || 'Le scanner n’a renvoyé aucune page.');
         }
-        appendAcquiredBlobs(res.pages.map((p) => base64ToBlob(p.dataBase64, p.mimeType || 'image/jpeg')));
+        await appendAcquiredBlobs(res.pages.map((p) => base64ToBlob(p.dataBase64, p.mimeType || 'image/jpeg')));
       } else if (selected.source === 'bridge-wia' || selected.source === 'bridge-sane') {
         const res = await callLocalBridge<{ mimeType?: string; dataBase64?: string; error?: string }>(
           '/scan',
@@ -820,7 +997,7 @@ export function ScannerModal({
         if (!res.ok || !res.data?.dataBase64) {
           throw new Error(res.error || res.data?.error || 'Le scanner n’a renvoyé aucune image.');
         }
-        appendAcquiredBlobs([base64ToBlob(res.data.dataBase64, res.data.mimeType || 'image/png')]);
+        await appendAcquiredBlobs([base64ToBlob(res.data.dataBase64, res.data.mimeType || 'image/png')]);
       } else if (selected.source === 'bridge-escl' && selected.endpoint) {
         const res = await callLocalBridge<{ mimeType?: string; dataBase64?: string; error?: string }>(
           '/escl-scan',
@@ -834,14 +1011,14 @@ export function ScannerModal({
         if (!res.ok || !res.data?.dataBase64) {
           throw new Error(res.error || res.data?.error || 'Échec de numérisation via le scanner réseau.');
         }
-        appendAcquiredBlobs([base64ToBlob(res.data.dataBase64, res.data.mimeType || 'image/jpeg')]);
+        await appendAcquiredBlobs([base64ToBlob(res.data.dataBase64, res.data.mimeType || 'image/jpeg')]);
       } else if (selected.source === 'sane') {
         const result = await api.scanFromDevice({
           deviceId: selected.id,
           resolution,
           colorMode,
         });
-        appendAcquiredBlobs([base64ToBlob(result.dataBase64, result.mimeType || 'image/png')]);
+        await appendAcquiredBlobs([base64ToBlob(result.dataBase64, result.mimeType || 'image/png')]);
       } else if (selected.source === 'escl' && selected.endpoint) {
         const esclColor =
           colorMode === 'Color' ? 'RGB24' : colorMode === 'Gray' ? 'Grayscale8' : 'BlackAndWhite1';
@@ -907,7 +1084,7 @@ export function ScannerModal({
           throw new Error('Impossible de récupérer la page numérisée depuis le scanner.');
         }
         const docBlob = await docRes.blob();
-        appendAcquiredBlobs([docBlob]);
+        await appendAcquiredBlobs([docBlob]);
       } else if (selected.source === 'usb' && selected.usbDevice) {
         try {
           if (!selected.usbDevice.opened) {
@@ -929,10 +1106,105 @@ export function ScannerModal({
     }
   };
 
-  const handleRotatePage = (pageId: string) => {
+  const handleRotatePage = async (pageId: string) => {
+    const target = acquiredPagesRef.current.find((p) => p.id === pageId);
+    if (!target || target.isPdf) return;
+    const nextRotation = (target.rotation + 90) % 360;
+
+    let nextPreviewUrl: string;
+    try {
+      if (nextRotation === 0) {
+        nextPreviewUrl = URL.createObjectURL(target.file);
+      } else {
+        const rendered = await renderImageWithRotation(target.file, nextRotation, 720);
+        nextPreviewUrl = URL.createObjectURL(rendered.blob);
+      }
+    } catch {
+      nextPreviewUrl = URL.createObjectURL(target.file);
+    }
+
+    let applied = false;
     setAcquiredPages((prev) =>
-      prev.map((p) => (p.id === pageId && !p.isPdf ? { ...p, rotation: (p.rotation + 90) % 360 } : p))
+      prev.map((p) => {
+        if (p.id !== pageId) return p;
+        applied = true;
+        if (p.previewUrl) URL.revokeObjectURL(p.previewUrl);
+        return { ...p, rotation: nextRotation, previewUrl: nextPreviewUrl };
+      })
     );
+    if (!applied) {
+      URL.revokeObjectURL(nextPreviewUrl);
+    }
+  };
+
+  const handleOpenPagePreview = async (page: AcquiredPage, index: number) => {
+    setError(null);
+    setPreviewLoading(true);
+    setPreviewZoom(1);
+    setPreviewRotation(page.isPdf ? 0 : page.rotation);
+    try {
+      if (page.isPdf) {
+        const buf = await page.file.arrayBuffer();
+        setPreviewModal({
+          kind: 'pdf',
+          title: `${title.trim() || 'Document numérisé'} — Page ${index + 1}`,
+          pdfBuffer: buf,
+          pageId: page.id,
+        });
+      } else {
+        if (previewImageUrlRef.current) {
+          URL.revokeObjectURL(previewImageUrlRef.current);
+        }
+        const fullUrl = URL.createObjectURL(page.file);
+        previewImageUrlRef.current = fullUrl;
+        setPreviewModal({
+          kind: 'image',
+          title: `${title.trim() || 'Page numérisée'} — Page ${index + 1}`,
+          imageUrl: fullUrl,
+          pageId: page.id,
+        });
+      }
+    } catch (err: any) {
+      setError(err?.message || 'Impossible de préparer l’aperçu du document.');
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
+  const handleOpenCombinedPdfPreview = async () => {
+    if (acquiredPages.length === 0) return;
+    setError(null);
+    setPreviewLoading(true);
+    setPreviewZoom(1);
+    setPreviewRotation(0);
+    try {
+      if (allAcquiredAreImages && saveAsPdf) {
+        const pdfFile = await buildCombinedPdfFile(acquiredPages, title);
+        const buf = await pdfFile.arrayBuffer();
+        setPreviewModal({
+          kind: 'pdf',
+          title: `${title.trim() || 'Scan'}.pdf`,
+          pdfBuffer: buf,
+        });
+      } else {
+        const firstPdf = acquiredPages.find((p) => p.isPdf);
+        if (firstPdf) {
+          const buf = await firstPdf.file.arrayBuffer();
+          setPreviewModal({
+            kind: 'pdf',
+            title: firstPdf.file.name || `${title.trim() || 'Scan'}.pdf`,
+            pdfBuffer: buf,
+            pageId: firstPdf.id,
+          });
+        } else {
+          await handleOpenPagePreview(acquiredPages[0], 0);
+        }
+      }
+    } catch (err: any) {
+      setError(err?.message || 'Impossible de générer l’aperçu PDF.');
+    } finally {
+      setPreviewLoading(false);
+    }
   };
 
   const handleRemovePage = (pageId: string) => {
@@ -944,6 +1216,8 @@ export function ScannerModal({
   };
 
   const allAcquiredAreImages = acquiredPages.length > 0 && acquiredPages.every((p) => !p.isPdf);
+  const hasPdfPreviewable =
+    acquiredPages.length > 0 && ((allAcquiredAreImages && saveAsPdf) || acquiredPages.some((p) => p.isPdf));
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -1454,62 +1728,103 @@ export function ScannerModal({
 
           {/* Acquired pages preview */}
           {acquiredPages.length > 0 && (
-            <div className="space-y-2.5">
+            <div className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 inline-flex items-center gap-1.5">
                   <Check className="w-4 h-4" />
                   {acquiredPages.length} page{acquiredPages.length > 1 ? 's' : ''} prête
                   {acquiredPages.length > 1 ? 's' : ''}
                 </span>
-                {allAcquiredAreImages && (
-                  <label className="inline-flex items-center gap-2 text-xs font-medium text-zinc-700 dark:text-zinc-300 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={saveAsPdf}
-                      onChange={(e) => setSaveAsPdf(e.target.checked)}
-                      className="rounded border-zinc-400 text-brand focus:ring-brand"
-                    />
-                    <span>Assembler en un seul PDF</span>
-                  </label>
-                )}
+                <div className="flex flex-wrap items-center gap-3">
+                  {allAcquiredAreImages && (
+                    <label className="inline-flex items-center gap-2 text-xs font-medium text-zinc-700 dark:text-zinc-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={saveAsPdf}
+                        onChange={(e) => setSaveAsPdf(e.target.checked)}
+                        className="rounded border-zinc-400 text-brand focus:ring-brand"
+                      />
+                      <span>Assembler en un seul PDF</span>
+                    </label>
+                  )}
+                  {hasPdfPreviewable && (
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenCombinedPdfPreview()}
+                      disabled={previewLoading}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-800 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
+                    >
+                      {previewLoading ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Eye className="w-3.5 h-3.5" />
+                      )}
+                      <span>Aperçu du PDF</span>
+                    </button>
+                  )}
+                </div>
               </div>
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
                 {acquiredPages.map((page, idx) => (
                   <div
                     key={page.id}
-                    className="relative rounded-md border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 overflow-hidden"
+                    className="relative rounded-md border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 overflow-hidden flex flex-col"
                   >
-                    {page.previewUrl ? (
-                      <div className="w-full h-28 flex items-center justify-center overflow-hidden bg-zinc-100 dark:bg-zinc-900">
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenPagePreview(page, idx)}
+                      title="Cliquer pour afficher l’aperçu en grand"
+                      className="group relative w-full h-44 p-2 flex items-center justify-center overflow-hidden bg-zinc-100 dark:bg-zinc-900 cursor-pointer text-left"
+                    >
+                      {page.previewUrl ? (
                         <img
                           src={page.previewUrl}
                           alt={`Page numérisée ${idx + 1}`}
-                          className={`max-w-full max-h-full object-contain transition-transform ${
-                            page.rotation === 90
-                              ? 'rotate-90'
-                              : page.rotation === 180
-                                ? 'rotate-180'
-                                : page.rotation === 270
-                                  ? '-rotate-90'
-                                  : ''
-                          }`}
+                          className="max-w-full max-h-full object-contain bg-white shadow-sm border border-zinc-200 dark:border-zinc-700"
                         />
-                      </div>
-                    ) : (
-                      <div className="w-full h-28 flex flex-col items-center justify-center gap-1 text-zinc-600 dark:text-zinc-400">
-                        <FileText className="w-6 h-6" />
-                        <span className="text-[11px] font-semibold">PDF numérisé</span>
-                      </div>
-                    )}
+                      ) : page.previewLoading ? (
+                        <div className="flex flex-col items-center justify-center gap-1.5 text-zinc-500 dark:text-zinc-400">
+                          <Loader2 className="w-5 h-5 animate-spin" />
+                          <span className="text-[11px] font-medium">Rendu PDF...</span>
+                        </div>
+                      ) : (
+                        <div className="flex flex-col items-center justify-center gap-1 text-zinc-600 dark:text-zinc-400">
+                          <FileText className="w-7 h-7" />
+                          <span className="text-[11px] font-semibold">PDF numérisé</span>
+                        </div>
+                      )}
+                      {page.isPdf && (
+                        <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded text-[10px] font-bold bg-zinc-900/80 text-white">
+                          {page.pdfPageCount && page.pdfPageCount > 1
+                            ? `PDF · ${page.pdfPageCount} p.`
+                            : 'PDF'}
+                        </span>
+                      )}
+                      <span className="absolute inset-0 bg-zinc-950/0 group-hover:bg-zinc-950/20 transition-colors flex items-center justify-center">
+                        <span className="opacity-0 group-hover:opacity-100 transition-opacity inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-zinc-900/85 text-white text-[11px] font-semibold shadow">
+                          <Eye className="w-3.5 h-3.5" />
+                          <span>Aperçu</span>
+                        </span>
+                      </span>
+                    </button>
                     <div className="px-2 py-1.5 flex items-center justify-between border-t border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">
-                      <span className="text-[11px] font-semibold text-zinc-700 dark:text-zinc-300">
+                      <span className="text-[11px] font-semibold text-zinc-700 dark:text-zinc-300 truncate">
                         Page {idx + 1}
                       </span>
                       <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => void handleOpenPagePreview(page, idx)}
+                          aria-label={`Aperçu de la page ${idx + 1}`}
+                          title="Aperçu en grand"
+                          className="p-1 rounded text-zinc-500 hover:text-brand dark:hover:text-brand cursor-pointer"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                        </button>
                         {!page.isPdf && (
                           <button
                             type="button"
-                            onClick={() => handleRotatePage(page.id)}
+                            onClick={() => void handleRotatePage(page.id)}
                             aria-label={`Pivoter la page ${idx + 1}`}
                             title="Pivoter de 90°"
                             className="p-1 rounded text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 cursor-pointer"
@@ -1606,6 +1921,101 @@ export function ScannerModal({
           </div>
         </form>
       </div>
+
+      {/* Full-size pre-upload PDF / Page preview overlay */}
+      {previewModal && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center p-3 sm:p-6 bg-zinc-950/80"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Aperçu avant téléversement : ${previewModal.title}`}
+          onClick={closePreUploadPreview}
+        >
+          <div
+            className="w-full max-w-5xl h-[90vh] rounded-lg bg-white dark:bg-[#161920] border border-zinc-300 dark:border-zinc-700 shadow-2xl overflow-hidden flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 border-b border-zinc-300 dark:border-zinc-700 flex flex-wrap items-center justify-between gap-2 shrink-0">
+              <div className="min-w-0">
+                <h3 className="text-sm font-bold text-zinc-950 dark:text-zinc-50 truncate">
+                  {previewModal.title}
+                </h3>
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                  Aperçu avant téléversement
+                </p>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setPreviewZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))))}
+                  title="Zoom arrière"
+                  aria-label="Zoom arrière"
+                  className="p-1.5 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                >
+                  <ZoomOut className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPreviewZoom(1)}
+                  title="Réinitialiser le zoom"
+                  className="px-2 py-1 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-mono-tabular font-semibold text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                >
+                  {Math.round(previewZoom * 100)}%
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPreviewZoom((z) => Math.min(3, Number((z + 0.25).toFixed(2))))}
+                  title="Zoom avant"
+                  aria-label="Zoom avant"
+                  className="p-1.5 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                >
+                  <ZoomIn className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextRot = (previewRotation + 90) % 360;
+                    setPreviewRotation(nextRot);
+                    if (previewModal.kind === 'image' && previewModal.pageId) {
+                      void handleRotatePage(previewModal.pageId);
+                    }
+                  }}
+                  title="Pivoter de 90°"
+                  aria-label="Pivoter de 90°"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-semibold text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                >
+                  <RotateCw className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Pivoter</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={closePreUploadPreview}
+                  aria-label="Fermer l’aperçu"
+                  className="p-1.5 rounded-md text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer ml-1"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+            </div>
+
+            {previewModal.kind === 'pdf' && previewModal.pdfBuffer ? (
+              <PdfCanvasViewer
+                data={previewModal.pdfBuffer}
+                zoom={previewZoom}
+                rotation={previewRotation}
+                title={previewModal.title}
+              />
+            ) : previewModal.kind === 'image' && previewModal.imageUrl ? (
+              <CrispImageViewer
+                src={previewModal.imageUrl}
+                alt={previewModal.title}
+                zoom={previewZoom}
+                rotation={previewRotation}
+              />
+            ) : null}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
