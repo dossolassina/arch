@@ -8121,6 +8121,28 @@ async function startServer() {
     }
   );
 
+  // Serve PDF.js v5 decoder assets (WASM for CCITT/JBIG2/JPEG2000/QCMS, CMaps, standard fonts, ICCs)
+  const pdfjsSubdirs = ['wasm', 'cmaps', 'standard_fonts', 'iccs'] as const;
+  for (const subdir of pdfjsSubdirs) {
+    const nodeModDir = path.resolve(process.cwd(), 'node_modules/pdfjs-dist', subdir);
+    const distPdfDir = path.resolve(process.cwd(), 'dist/pdfjs', subdir);
+    const targetDir = fs.existsSync(nodeModDir) ? nodeModDir : distPdfDir;
+    if (fs.existsSync(targetDir)) {
+      app.use(
+        `/pdfjs/${subdir}`,
+        express.static(targetDir, {
+          maxAge: '1d',
+          setHeaders: (res, filePath) => {
+            res.setHeader('X-Content-Type-Options', 'nosniff');
+            if (filePath.endsWith('.wasm')) {
+              res.setHeader('Content-Type', 'application/wasm');
+            }
+          },
+        })
+      );
+    }
+  }
+
   // Mount Vite middleware in dev or serve built SPA in prod
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {

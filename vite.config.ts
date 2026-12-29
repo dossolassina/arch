@@ -25,6 +25,13 @@ export default defineConfig(() => {
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
+          for (const subdir of ['wasm', 'cmaps', 'standard_fonts', 'iccs']) {
+            const srcDir = path.resolve(__dirname, 'node_modules/pdfjs-dist', subdir);
+            const destDir = path.resolve(distDir, 'pdfjs', subdir);
+            if (fs.existsSync(distDir) && fs.existsSync(srcDir)) {
+              fs.cpSync(srcDir, destDir, {recursive: true, force: true});
+            }
+          }
         },
       },
     ],

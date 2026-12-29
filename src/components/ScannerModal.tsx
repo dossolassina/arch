@@ -22,10 +22,9 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { jsPDF } from 'jspdf';
-import * as pdfjsLib from 'pdfjs-dist';
-import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import type { DocumentTypeItem } from '../types/ged.ts';
 import { api } from '../lib/api.ts';
+import { createPdfLoadingTask, type pdfjsLib } from '../lib/pdfjs.ts';
 import { PdfCanvasViewer } from './PdfCanvasViewer.tsx';
 import { CrispImageViewer } from './CrispImageViewer.tsx';
 import {
@@ -34,8 +33,6 @@ import {
   UNIX_SCANNER_BRIDGE_FILENAME,
   WINDOWS_SCANNER_BRIDGE_FILENAME,
 } from '../lib/scannerBridgeScripts.ts';
-
-pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl;
 
 interface ScannerModalProps {
   subCompanyId: string;
@@ -238,13 +235,12 @@ async function renderPdfFirstPageThumbnail(
   let pdfDoc: pdfjsLib.PDFDocumentProxy | null = null;
   try {
     const rawBuf = await file.arrayBuffer();
-    const copy = new Uint8Array(rawBuf.slice(0));
-    loadingTask = pdfjsLib.getDocument({ data: copy, useSystemFonts: true });
+    loadingTask = createPdfLoadingTask(rawBuf);
     pdfDoc = await loadingTask.promise;
     const numPages = pdfDoc.numPages;
     const page = await pdfDoc.getPage(1);
     const unscaled = page.getViewport({ scale: 1 });
-    const targetMaxEdge = 560;
+    const targetMaxEdge = 640;
     const scale = Math.min(targetMaxEdge / Math.max(unscaled.width, 1), targetMaxEdge / Math.max(unscaled.height, 1), 2.5);
     const viewport = page.getViewport({ scale: Math.max(scale, 0.5) });
 
@@ -259,7 +255,7 @@ async function renderPdfFirstPageThumbnail(
     }).promise;
 
     const thumbBlob = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.92)
+      canvas.toBlob((b) => resolve(b), 'image/png')
     );
     if (!thumbBlob) return null;
     return {

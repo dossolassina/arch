@@ -1,11 +1,8 @@
 import mammoth from 'mammoth';
-import * as pdfjsLib from 'pdfjs-dist';
-import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import type { DocumentRecord } from '../types/ged.ts';
 import { fetchAuthenticatedBlob } from './api.ts';
 import { formatBreadcrumbPath, formatDateTimeFr } from './format.ts';
-
-pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl;
+import { createPdfLoadingTask } from './pdfjs.ts';
 
 const PRINT_ROOT_ID = 'arch-print-root';
 
@@ -84,7 +81,7 @@ export async function printDocument(doc: DocumentRecord): Promise<void> {
   try {
     if (doc.format === 'pdf') {
       const ab = await blob.arrayBuffer();
-      const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(ab), useSystemFonts: true });
+      const loadingTask = createPdfLoadingTask(ab);
       const pdf = await loadingTask.promise;
 
       const imgs: HTMLImageElement[] = [];

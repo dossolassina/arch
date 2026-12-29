@@ -1,9 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import * as pdfjsLib from 'pdfjs-dist';
-import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { ChevronLeft, ChevronRight, FileWarning } from 'lucide-react';
-
-pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl;
+import { createPdfLoadingTask, type pdfjsLib } from '../lib/pdfjs.ts';
 
 interface PdfCanvasViewerProps {
   data: ArrayBuffer | null;
@@ -13,10 +10,10 @@ interface PdfCanvasViewerProps {
 }
 
 const MAX_CANVAS_DIM = 4096;
-const MAX_CANVAS_PIXELS = 16_000_000;
+const MAX_CANVAS_PIXELS = 24_000_000;
 
 function computeSafeOutputScale(cssWidth: number, cssHeight: number): number {
-  const desired = Math.max(window.devicePixelRatio || 1, 2);
+  const desired = Math.max(window.devicePixelRatio || 1, 3);
   const maxByDim = Math.min(MAX_CANVAS_DIM / Math.max(cssWidth, 1), MAX_CANVAS_DIM / Math.max(cssHeight, 1));
   const maxByArea = Math.sqrt(MAX_CANVAS_PIXELS / Math.max(cssWidth * cssHeight, 1));
   return Math.max(1, Math.min(desired, maxByDim, maxByArea));
@@ -60,11 +57,7 @@ export function PdfCanvasViewer({ data, zoom, rotation, title }: PdfCanvasViewer
     setNumPages(0);
     setCurrentPage(1);
 
-    const copy = new Uint8Array(data.slice(0));
-    const loadingTask = pdfjsLib.getDocument({
-      data: copy,
-      useSystemFonts: true,
-    });
+    const loadingTask = createPdfLoadingTask(data);
 
     loadingTask.promise
       .then((pdf) => {
@@ -116,10 +109,11 @@ export function PdfCanvasViewer({ data, zoom, rotation, title }: PdfCanvasViewer
         const page = await pdf.getPage(pageNum);
         if (cancelled) return;
 
-        const unscaled = page.getViewport({ scale: 1, rotation });
+        const effectiveRotation = (((page.rotate || 0) + rotation) % 360 + 360) % 360;
+        const unscaled = page.getViewport({ scale: 1, rotation: effectiveRotation });
         const fitScale = targetFitWidth / Math.max(unscaled.width, 1);
         const displayScale = Math.max(0.4, fitScale * zoom);
-        const viewport = page.getViewport({ scale: displayScale, rotation });
+        const viewport = page.getViewport({ scale: displayScale, rotation: effectiveRotation });
 
         const cssWidth = Math.round(viewport.width);
         const cssHeight = Math.round(viewport.height);
@@ -135,6 +129,12 @@ export function PdfCanvasViewer({ data, zoom, rotation, title }: PdfCanvasViewer
         canvas.style.width = `${cssWidth}px`;
         canvas.style.height = `${cssHeight}px`;
         canvas.className = 'bg-white shadow-md border border-zinc-300 dark:border-zinc-700 block shrink-0';
+
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'high';
+        }
 
         const caption = document.createElement('span');
         caption.className =
