@@ -740,7 +740,17 @@ const brandUpload = multer({
 });
 
 const SESSION_COOKIE_NAME = 'arch_session';
-const SESSION_TTL_SECONDS = 24 * 60 * 60;
+const SESSION_TTL_SECONDS = 5 * 60;
+const SESSION_IDLE_TIMEOUT_MS = SESSION_TTL_SECONDS * 1000;
+
+function normalizeUppercaseEntityName(value: unknown): string {
+  return typeof value === 'string' ? value.trim().toLocaleUpperCase('fr-FR') : '';
+}
+
+function isReservedEntityName(value: string): boolean {
+  const lower = value.trim().toLowerCase();
+  return lower === INTERNAL_COMPANY_NAME.toLowerCase() || lower === CENTRE_LEAF_GROUP_NAME.toLowerCase();
+}
 
 function parseCookieValue(req: Request, name: string): string {
   const raw = req.headers.cookie;
@@ -840,16 +850,26 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
     res.status(401).json({ error: 'Session invalide ou expirée.' });
     return;
   }
-  if (new Date(sessionRow.expires_at).getTime() < Date.now()) {
+  if (new Date(sessionRow.expires_at).getTime() <= Date.now()) {
     db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
     if (usingCookieAuth) setSessionCookie(req, res, '', 0);
-    res.status(401).json({ error: 'Session expirée. Veuillez vous reconnecter.' });
+    res.status(401).json({
+      error: 'Session expirée après 5 minutes d’inactivité. Veuillez vous reconnecter.',
+      code: 'SESSION_EXPIRED',
+    });
     return;
   }
   if (!sessionRow.is_active) {
     if (usingCookieAuth) setSessionCookie(req, res, '', 0);
     res.status(403).json({ error: 'Ce compte utilisateur est désactivé.' });
     return;
+  }
+
+  // Sliding 5-minute inactivity window: extend session expiration on each active request
+  const nextExpiresAt = new Date(Date.now() + SESSION_IDLE_TIMEOUT_MS).toISOString();
+  db.prepare('UPDATE sessions SET expires_at = ? WHERE token = ?').run(nextExpiresAt, token);
+  if (usingCookieAuth) {
+    setSessionCookie(req, res, token, SESSION_TTL_SECONDS);
   }
 
   req.user = parseUserRow(sessionRow);
@@ -1029,7 +1049,7 @@ async function startServer() {
 
     const token = crypto.randomBytes(32).toString('hex');
     const now = new Date();
-    const expiresAt = new Date(now.getTime() + 24 * 60 * 60 * 1000).toISOString();
+    const expiresAt = new Date(now.getTime() + SESSION_IDLE_TIMEOUT_MS).toISOString();
     db.prepare('INSERT INTO sessions (token, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)').run(
       token,
       row.id,
@@ -1086,6 +1106,11 @@ async function startServer() {
       brand: getBrandSettings(),
       documentTypes: getDocumentTypes(),
     });
+  });
+
+  app.post('/api/auth/ping', requireAuth, (_req: AuthedRequest, res) => {
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.json({ ok: true });
   });
 
   app.put('/api/auth/palette', requireAuth, (req: AuthedRequest, res) => {
@@ -1894,7 +1919,7 @@ async function startServer() {
       res.status(403).json({ error: 'Les utilisateurs à périmètre restreint ne peuvent pas créer un nouveau site.' });
       return;
     }
-    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const name = normalizeUppercaseEntityName(req.body?.name);
     if (name.length < 2 || name.length > 80) {
       res.status(400).json({ error: 'Le nom du site doit contenir entre 2 et 80 caractères.' });
       return;
@@ -2030,7 +2055,7 @@ async function startServer() {
   });
 
   app.post('/api/classifications', requireAuth, requireSubPermission('manageClassifications', 'classificationCreate'), (req: AuthedRequest, res) => {
-    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const name = normalizeUppercaseEntityName(req.body?.name);
     const rawType = typeof req.body?.type === 'string' ? req.body.type.trim().toLowerCase() : 'assurance';
     const type: ClassificationType = rawType === 'centre' ? 'centre' : 'assurance';
     const requestedSiteId = typeof req.body?.siteId === 'string' ? req.body.siteId.trim() : '';
@@ -2608,12 +2633,12 @@ async function startServer() {
 
   app.post('/api/structure/companies', requireAuth, requireSubPermission('manageEntities', 'entityCreate'), (req: AuthedRequest, res) => {
     const monthId = typeof req.body?.monthId === 'string' ? req.body.monthId : '';
-    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const name = normalizeUppercaseEntityName(req.body?.name);
     if (!monthId || name.length < 2) {
       res.status(400).json({ error: 'Le nom de l’assurance doit contenir au moins 2 caractères.' });
       return;
     }
-    if (name === INTERNAL_COMPANY_NAME || name === CENTRE_LEAF_GROUP_NAME) {
+    if (isReservedEntityName(name)) {
       res.status(400).json({ error: 'Ce nom d’assurance est réservé.' });
       return;
     }
@@ -2778,18 +2803,19 @@ async function startServer() {
   app.post('/api/structure/sub-companies', requireAuth, requireSubPermission('manageEntities', 'entityCreate'), (req: AuthedRequest, res) => {
     let companyId = typeof req.body?.companyId === 'string' ? req.body.companyId : '';
     const monthId = typeof req.body?.monthId === 'string' ? req.body.monthId : '';
-    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
-    if ((!companyId && !monthId) || name.length < 2) {
+    const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    if ((!companyId && !monthId) || rawName.length < 2) {
       res.status(400).json({ error: 'Le nom doit contenir au moins 2 caractères.' });
       return;
     }
-    if (name === CENTRE_LEAF_GROUP_NAME || name === INTERNAL_COMPANY_NAME) {
+    if (isReservedEntityName(rawName)) {
       res.status(400).json({ error: 'Ce nom est réservé.' });
       return;
     }
 
     let isCentre = false;
     let parentCompanyName = '';
+    let name = rawName;
     if (monthId) {
       const monthRow = db
         .prepare(
@@ -2816,6 +2842,7 @@ async function startServer() {
         return;
       }
       isCentre = true;
+      name = normalizeUppercaseEntityName(rawName);
       const dupInMonth = db
         .prepare(
           `SELECT sc.id FROM sub_companies sc
@@ -2870,6 +2897,9 @@ async function startServer() {
         return;
       }
       isCentre = compInfo.classification_type === 'centre';
+      if (isCentre) {
+        name = normalizeUppercaseEntityName(rawName);
+      }
       parentCompanyName = compInfo.company_name;
       const dup = db
         .prepare('SELECT id FROM sub_companies WHERE company_id = ? AND lower(name) = lower(?) AND deleted_at IS NULL')
@@ -5932,7 +5962,7 @@ async function startServer() {
     (req: AuthedRequest, res) => {
       const entityType: CatalogEntityType | null =
         req.body?.entityType === 'assurance' || req.body?.entityType === 'centre' ? req.body.entityType : null;
-      const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+      const name = normalizeUppercaseEntityName(req.body?.name);
       const notes = typeof req.body?.notes === 'string' ? req.body.notes.trim() : '';
 
       if (!entityType) {
@@ -5943,7 +5973,7 @@ async function startServer() {
         res.status(400).json({ error: 'Le nom doit contenir au moins 2 caractères.' });
         return;
       }
-      if (name === INTERNAL_COMPANY_NAME || name === CENTRE_LEAF_GROUP_NAME) {
+      if (isReservedEntityName(name)) {
         res.status(400).json({ error: 'Ce nom est réservé par le système.' });
         return;
       }

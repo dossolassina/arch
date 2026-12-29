@@ -171,7 +171,8 @@ export function CatalogEntitiesView({
   };
 
   const handleSaveForm = async () => {
-    const trimmed = nameInput.trim();
+    const isCreate = formDialog?.mode === 'create';
+    const trimmed = isCreate ? nameInput.trim().toLocaleUpperCase('fr-FR') : nameInput.trim();
     if (trimmed.length < 2) {
       onToast('error', 'Le nom doit contenir au moins 2 caractères.');
       return;
@@ -884,16 +885,24 @@ export function CatalogEntitiesView({
                   type="text"
                   autoFocus
                   value={nameInput}
-                  onChange={(e) => setNameInput(e.target.value)}
+                  onChange={(e) =>
+                    setNameInput(
+                      formDialog.mode === 'create'
+                        ? e.target.value.toLocaleUpperCase('fr-FR')
+                        : e.target.value
+                    )
+                  }
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') handleSaveForm();
                   }}
                   placeholder={
                     isCentre
-                      ? 'ex. Hôpital Mère-Enfant de Bingerville'
-                      : 'ex. SUNU Assurances, AXA Côte d’Ivoire'
+                      ? 'EX. HÔPITAL MÈRE-ENFANT DE BINGERVILLE'
+                      : 'EX. SUNU ASSURANCES, AXA CÔTE D’IVOIRE'
                   }
-                  className="w-full px-3 py-2.5 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm font-medium text-zinc-950 dark:text-zinc-50"
+                  className={`w-full px-3 py-2.5 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm font-medium text-zinc-950 dark:text-zinc-50 ${
+                    formDialog.mode === 'create' ? 'uppercase' : ''
+                  }`}
                 />
               </div>
 

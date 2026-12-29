@@ -22,6 +22,7 @@ import type {
 } from '../types/ged.ts';
 
 let memoryToken: string | null = null;
+let unauthorizedHandler: ((message?: string) => void) | null = null;
 
 export function setAuthToken(token: string | null): void {
   memoryToken = token;
@@ -29,6 +30,20 @@ export function setAuthToken(token: string | null): void {
 
 export function getAuthToken(): string | null {
   return memoryToken;
+}
+
+export function setUnauthorizedHandler(handler: ((message?: string) => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
+function shouldNotifyUnauthorized(path: string): boolean {
+  return (
+    !path.startsWith('/api/auth/login') &&
+    !path.startsWith('/api/auth/logout') &&
+    !path.startsWith('/api/auth/me') &&
+    !path.startsWith('/api/brand/public') &&
+    !path.startsWith('/api/share/public/')
+  );
 }
 
 async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
@@ -54,6 +69,9 @@ async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T
     } catch {
       // ignore non-JSON errors
     }
+    if (response.status === 401 && shouldNotifyUnauthorized(path)) {
+      unauthorizedHandler?.(message);
+    }
     throw new Error(message);
   }
   return response.json() as Promise<T>;
@@ -75,6 +93,9 @@ export async function fetchAuthenticatedBlob(
       if (data?.error) message = data.error;
     } catch {
       // ignore
+    }
+    if (response.status === 401 && shouldNotifyUnauthorized(url)) {
+      unauthorizedHandler?.(message);
     }
     throw new Error(message);
   }
@@ -98,6 +119,8 @@ export const api = {
 
   me: () =>
     apiRequest<{ user: UserProfile; brand: BrandSettings; documentTypes: DocumentTypeItem[] }>('/api/auth/me'),
+
+  pingSession: () => apiRequest<{ ok: boolean }>('/api/auth/ping', { method: 'POST' }),
 
   updateUserPalette: (payload: { primaryColor?: string; secondaryColor?: string; reset?: boolean }) =>
     apiRequest<{ user: UserProfile; brand: BrandSettings }>('/api/auth/palette', {

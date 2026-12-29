@@ -262,7 +262,7 @@ export function AdminBrandView({
   // Sites CRUD handlers
   const handleAddSite = async (e: FormEvent) => {
     e.preventDefault();
-    const trimmed = newSiteName.trim();
+    const trimmed = newSiteName.trim().toLocaleUpperCase('fr-FR');
     if (trimmed.length < 2) {
       onToast('error', 'Le nom du site doit contenir au moins 2 caractères.');
       return;
@@ -308,7 +308,7 @@ export function AdminBrandView({
   // Classeurs CRUD handlers
   const handleAddClassification = async (e: FormEvent) => {
     e.preventDefault();
-    const trimmed = newClassificationName.trim();
+    const trimmed = newClassificationName.trim().toLocaleUpperCase('fr-FR');
     if (trimmed.length < 2) {
       onToast('error', 'Le nom du classeur doit contenir au moins 2 caractères.');
       return;
@@ -579,7 +579,7 @@ export function AdminBrandView({
       onToast('error', 'Veuillez d’abord sélectionner ou créer une année et un mois.');
       return;
     }
-    const trimmed = newPrimaryName.trim();
+    const trimmed = newPrimaryName.trim().toLocaleUpperCase('fr-FR');
     if (trimmed.length < 2) {
       onToast(
         'error',
@@ -706,9 +706,9 @@ export function AdminBrandView({
               type="text"
               required
               value={newSiteName}
-              onChange={(e) => setNewSiteName(e.target.value)}
-              placeholder="ex. Siège Plateau Abidjan, Antenne Bouaké, Site Yamoussoukro..."
-              className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
+              onChange={(e) => setNewSiteName(e.target.value.toLocaleUpperCase('fr-FR'))}
+              placeholder="EX. SIÈGE PLATEAU ABIDJAN, ANTENNE BOUAKÉ, SITE YAMOUSSOUKRO..."
+              className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm uppercase text-zinc-950 dark:text-zinc-50"
             />
           </div>
           <button
@@ -822,9 +822,9 @@ export function AdminBrandView({
                 type="text"
                 required
                 value={newClassificationName}
-                onChange={(e) => setNewClassificationName(e.target.value)}
-                placeholder="ex. Archives RH Abidjan, Facturation Plateau, Comptabilité..."
-                className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
+                onChange={(e) => setNewClassificationName(e.target.value.toLocaleUpperCase('fr-FR'))}
+                placeholder="EX. ARCHIVES RH ABIDJAN, FACTURATION PLATEAU, COMPTABILITÉ..."
+                className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm uppercase text-zinc-950 dark:text-zinc-50"
               />
             </div>
             {sites.length > 0 && (
@@ -1138,9 +1138,13 @@ export function AdminBrandView({
               type="text"
               required
               value={newPrimaryName}
-              onChange={(e) => setNewPrimaryName(e.target.value)}
-              placeholder={activeClsIsCentre ? 'ex. PISAM Cocody, Polyclinique Farah Marcory' : 'ex. NSIA Assurances, Allianz Côte d’Ivoire, SUNU'}
-              className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
+              onChange={(e) => setNewPrimaryName(e.target.value.toLocaleUpperCase('fr-FR'))}
+              placeholder={
+                activeClsIsCentre
+                  ? 'EX. PISAM COCODY, POLYCLINIQUE FARAH MARCORY'
+                  : 'EX. NSIA ASSURANCES, ALLIANZ CÔTE D’IVOIRE, SUNU'
+              }
+              className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm uppercase text-zinc-950 dark:text-zinc-50"
             />
           </div>
 

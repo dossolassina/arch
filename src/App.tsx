@@ -28,7 +28,7 @@ import type {
   UserProfile,
   YearNode,
 } from './types/ged.ts';
-import { api, setAuthToken } from './lib/api.ts';
+import { api, setAuthToken, setUnauthorizedHandler } from './lib/api.ts';
 import { exportFullTreeZip } from './lib/documentActions.ts';
 import { formatFooterLegalText, getSuggestedNextYear, TRASH_RETENTION_DAYS } from './lib/format.ts';
 import { hasSubPermission } from './lib/permissions.ts';
@@ -71,6 +71,9 @@ const USER_COLOR_PRESETS = [
   { name: 'Bordeaux', primary: '#881337', secondary: '#1C1917' },
   { name: 'Bleu Pétrole', primary: '#0F5C73', secondary: '#0E2431' },
 ];
+
+const SESSION_INACTIVITY_TIMEOUT_MS = 5 * 60 * 1000;
+const SESSION_KEEP_ALIVE_INTERVAL_MS = 2 * 60 * 1000;
 
 export default function App() {
   const shareMatch = window.location.pathname.match(/^\/share\/([^/]+)$/);
@@ -316,21 +319,121 @@ function ArchApp() {
     };
   }, [userMenuOpen]);
 
-  const handleLogout = async () => {
+  const clearSessionState = useCallback(() => {
     setUserMenuOpen(false);
+    setMobileMenuOpen(false);
+    setAuthToken(null);
+    setUser(null);
+    setClipboard(null);
+    setPreviewDoc(null);
+    setShareDoc(null);
+    setUploadTarget(null);
+    setScannerTarget(null);
+    setPhysicalScannerTarget(null);
+    setMoveCopyDialog(null);
+    setQuickYearTarget(null);
+    setQuickSiteOpen(false);
+    setQuickClassificationOpen(false);
+    setPendingTrashDocs(null);
+    setSites([]);
+    setClassifications([]);
+    setTree([]);
+    setCatalogEntities([]);
+    setStats(null);
+  }, []);
+
+  const idleLogoutTriggeredRef = useRef(false);
+
+  const handleSessionExpired = useCallback(
+    (reason = 'Votre session a expiré après 5 minutes d’inactivité.') => {
+      if (idleLogoutTriggeredRef.current) return;
+      idleLogoutTriggeredRef.current = true;
+      api.logout().catch(() => {});
+      clearSessionState();
+      addToast('info', reason);
+    },
+    [clearSessionState, addToast]
+  );
+
+  // Enforce 5-minute inactivity timeout (client idle tracking + active-only server keep-alive)
+  useEffect(() => {
+    if (!user) {
+      setUnauthorizedHandler(null);
+      idleLogoutTriggeredRef.current = false;
+      return;
+    }
+
+    idleLogoutTriggeredRef.current = false;
+    let lastActivityAt = Date.now();
+    let lastKeepAliveAt = Date.now();
+
+    setUnauthorizedHandler((msg) => {
+      handleSessionExpired(msg || 'Votre session a expiré après 5 minutes d’inactivité.');
+    });
+
+    const checkInactivity = (): boolean => {
+      if (Date.now() - lastActivityAt >= SESSION_INACTIVITY_TIMEOUT_MS) {
+        handleSessionExpired('Votre session a expiré après 5 minutes d’inactivité.');
+        return true;
+      }
+      return false;
+    };
+
+    const recordActivity = () => {
+      if (checkInactivity()) return;
+      const now = Date.now();
+      lastActivityAt = now;
+      if (now - lastKeepAliveAt >= SESSION_KEEP_ALIVE_INTERVAL_MS) {
+        lastKeepAliveAt = now;
+        api.pingSession().catch(() => {});
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        if (!checkInactivity()) {
+          const now = Date.now();
+          if (now - lastKeepAliveAt >= SESSION_KEEP_ALIVE_INTERVAL_MS) {
+            lastKeepAliveAt = now;
+            api.pingSession().catch(() => {});
+          }
+        }
+      }
+    };
+
+    const activityEvents: Array<keyof WindowEventMap> = [
+      'mousemove',
+      'mousedown',
+      'keydown',
+      'touchstart',
+      'scroll',
+      'click',
+      'pointerdown',
+    ];
+    for (const evt of activityEvents) {
+      window.addEventListener(evt, recordActivity, { passive: true });
+    }
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    const intervalId = window.setInterval(checkInactivity, 5000);
+
+    return () => {
+      setUnauthorizedHandler(null);
+      for (const evt of activityEvents) {
+        window.removeEventListener(evt, recordActivity);
+      }
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.clearInterval(intervalId);
+    };
+  }, [user, handleSessionExpired]);
+
+  const handleLogout = async () => {
+    idleLogoutTriggeredRef.current = true;
     try {
       await api.logout();
     } catch {
       // ignore
     }
-    setAuthToken(null);
-    setUser(null);
-    setClipboard(null);
-    setPreviewDoc(null);
-    setSites([]);
-    setClassifications([]);
-    setTree([]);
-    setStats(null);
+    clearSessionState();
     addToast('info', 'Vous avez été déconnecté.');
   };
 
@@ -396,7 +499,7 @@ function ArchApp() {
   };
 
   const handleCreateQuickSite = async () => {
-    const trimmed = quickSiteInput.trim();
+    const trimmed = quickSiteInput.trim().toLocaleUpperCase('fr-FR');
     if (trimmed.length < 2) {
       addToast('error', 'Veuillez saisir au moins 2 caractères.');
       return;
@@ -424,7 +527,7 @@ function ArchApp() {
   );
 
   const handleCreateQuickClassification = async () => {
-    const trimmed = quickClassificationInput.trim();
+    const trimmed = quickClassificationInput.trim().toLocaleUpperCase('fr-FR');
     if (trimmed.length < 2) {
       addToast('error', 'Veuillez saisir au moins 2 caractères.');
       return;
@@ -1078,12 +1181,12 @@ function ArchApp() {
               type="text"
               autoFocus
               value={quickSiteInput}
-              onChange={(e) => setQuickSiteInput(e.target.value)}
+              onChange={(e) => setQuickSiteInput(e.target.value.toLocaleUpperCase('fr-FR'))}
               onKeyDown={(e) => {
                 if (e.key === 'Enter') handleCreateQuickSite();
               }}
-              placeholder="ex. Siège Plateau Abidjan, Antenne Bouaké, Site San-Pédro"
-              className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
+              placeholder="EX. SIÈGE PLATEAU ABIDJAN, ANTENNE BOUAKÉ, SITE SAN-PÉDRO"
+              className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm uppercase text-zinc-950 dark:text-zinc-50"
             />
             <div className="flex justify-end gap-2">
               <button
@@ -1124,12 +1227,12 @@ function ArchApp() {
                   type="text"
                   autoFocus
                   value={quickClassificationInput}
-                  onChange={(e) => setQuickClassificationInput(e.target.value)}
+                  onChange={(e) => setQuickClassificationInput(e.target.value.toLocaleUpperCase('fr-FR'))}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') handleCreateQuickClassification();
                   }}
-                  placeholder="ex. Archives RH Abidjan, Direction Juridique Plateau"
-                  className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
+                  placeholder="EX. ARCHIVES RH ABIDJAN, DIRECTION JURIDIQUE PLATEAU"
+                  className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm uppercase text-zinc-950 dark:text-zinc-50"
                 />
               </div>
               <ClassificationTypeCheckboxes

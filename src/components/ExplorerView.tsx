@@ -596,7 +596,7 @@ export function ExplorerView({
           (folderDialog.targetType === 'company' || (folderDialog.targetType === 'sub_company' && isCentre)) &&
           folderDialog.parentId
         ) {
-          const typedName = folderInput.trim();
+          const typedName = folderInput.trim().toLocaleUpperCase('fr-FR');
           if (selectedCatalogIds.length === 0 && !typedName) {
             onToast(
               'error',
@@ -1870,16 +1870,16 @@ export function ExplorerView({
                   <input
                     type="text"
                     value={folderInput}
-                    onChange={(e) => setFolderInput(e.target.value)}
+                    onChange={(e) => setFolderInput(e.target.value.toLocaleUpperCase('fr-FR'))}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter') handleSaveFolderDialog();
                     }}
                     placeholder={
                       isCentre
-                        ? 'ex. Hôpital Mère-Enfant de Bingerville'
-                        : 'ex. SUNU Assurances, AXA Côte d’Ivoire'
+                        ? 'EX. HÔPITAL MÈRE-ENFANT DE BINGERVILLE'
+                        : 'EX. SUNU ASSURANCES, AXA CÔTE D’IVOIRE'
                     }
-                    className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm font-medium text-zinc-950 dark:text-zinc-50"
+                    className="w-full px-3 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm font-medium uppercase text-zinc-950 dark:text-zinc-50"
                   />
                 </div>
               </div>
@@ -2004,7 +2004,13 @@ export function ExplorerView({
                 type="text"
                 autoFocus
                 value={folderInput}
-                onChange={(e) => setFolderInput(e.target.value)}
+                onChange={(e) => {
+                  const shouldUppercase =
+                    folderDialog.kind === 'create' &&
+                    (folderDialog.targetType === 'company' ||
+                      (folderDialog.targetType === 'sub_company' && isCentre));
+                  setFolderInput(shouldUppercase ? e.target.value.toLocaleUpperCase('fr-FR') : e.target.value);
+                }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') handleSaveFolderDialog();
                 }}
@@ -2012,12 +2018,17 @@ export function ExplorerView({
                   folderDialog.targetType === 'year'
                     ? `ex. ${folderDialog.initialValue || getSuggestedNextYear(resolved.classification?.years || [])}`
                     : folderDialog.targetType === 'company'
-                      ? 'ex. NSIA Assurances, Allianz Côte d’Ivoire'
+                      ? 'EX. NSIA ASSURANCES, ALLIANZ CÔTE D’IVOIRE'
                       : isCentre
-                        ? 'ex. PISAM Cocody, Polyclinique Farah'
+                        ? 'EX. PISAM COCODY, POLYCLINIQUE FARAH'
                         : 'ex. Agence Plateau, Entreprises Zone Industrielle'
                 }
-                className="w-full px-3 py-2.5 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm font-medium text-zinc-950 dark:text-zinc-50"
+                className={`w-full px-3 py-2.5 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm font-medium text-zinc-950 dark:text-zinc-50 ${
+                  folderDialog.kind === 'create' &&
+                  (folderDialog.targetType === 'company' || (folderDialog.targetType === 'sub_company' && isCentre))
+                    ? 'uppercase'
+                    : ''
+                }`}
               />
             )}
 
