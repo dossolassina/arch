@@ -111,6 +111,7 @@ export const ALL_SUB_PERMISSIONS: UserSubPermissions = {
   editMetadata: true,
   downloadFiles: true,
   exportZip: true,
+  exportCsv: true,
   shareCreate: true,
   shareRevoke: true,
   copyDocuments: true,
@@ -134,7 +135,13 @@ export const ALL_SUB_PERMISSIONS: UserSubPermissions = {
   catalogManage: true,
   catalogGroups: true,
   catalogLink: true,
+  catalogImportCsv: true,
+  catalogExportCsv: true,
   catalogDelete: true,
+  adminUsers: true,
+  adminStructure: true,
+  adminDocumentTypes: true,
+  adminAudit: true,
 };
 
 export const ALL_PERMISSIONS: UserPermissions = {
@@ -151,22 +158,26 @@ export const ALL_PERMISSIONS: UserPermissions = {
   manageEntities: true,
   manageCatalog: true,
   manageStructure: true,
+  manageAdmin: true,
   sub: { ...ALL_SUB_PERMISSIONS },
 };
 
 function resolveGroupSub<K extends keyof UserSubPermissions>(
   rawSub: Record<string, unknown>,
   parentEnabled: boolean,
-  keys: K[]
+  keys: K[],
+  fallbackByKey?: Partial<Record<K, boolean>>
 ): { parent: boolean; values: Pick<UserSubPermissions, K> } {
   const hasAnyExplicit = keys.some((k) => rawSub[k] !== undefined);
   const values = {} as Pick<UserSubPermissions, K>;
   for (const k of keys) {
-    values[k] = hasAnyExplicit
-      ? rawSub[k] !== undefined
-        ? Boolean(rawSub[k])
-        : parentEnabled
-      : parentEnabled;
+    if (rawSub[k] !== undefined) {
+      values[k] = Boolean(rawSub[k]);
+    } else if (fallbackByKey && fallbackByKey[k] !== undefined) {
+      values[k] = Boolean(fallbackByKey[k]);
+    } else {
+      values[k] = hasAnyExplicit ? parentEnabled : parentEnabled;
+    }
   }
   const parent = keys.some((k) => values[k]);
   return { parent, values };
@@ -191,6 +202,7 @@ export function normalizeUserPermissions(raw: unknown): UserPermissions {
   const baseManageEntities = hasGranularStructure ? Boolean(parsed.manageEntities) : legacyStructure;
   const baseManageCatalog =
     parsed.manageCatalog !== undefined ? Boolean(parsed.manageCatalog) : baseManageEntities;
+  const baseManageAdmin = Boolean(parsed.manageAdmin);
 
   const readGroup = resolveGroupSub(rawSub, Boolean(parsed.read), ['readBrowse', 'readPreview']);
   const uploadGroup = resolveGroupSub(rawSub, Boolean(parsed.uploadScan), [
@@ -198,7 +210,14 @@ export function normalizeUserPermissions(raw: unknown): UserPermissions {
     'scanDocuments',
     'editMetadata',
   ]);
-  const downloadGroup = resolveGroupSub(rawSub, Boolean(parsed.download), ['downloadFiles', 'exportZip']);
+  const fallbackExportCsv =
+    rawSub.exportZip !== undefined ? Boolean(rawSub.exportZip) : Boolean(parsed.download);
+  const downloadGroup = resolveGroupSub(
+    rawSub,
+    Boolean(parsed.download),
+    ['downloadFiles', 'exportZip', 'exportCsv'],
+    { exportCsv: fallbackExportCsv }
+  );
   const shareGroup = resolveGroupSub(rawSub, Boolean(parsed.share), ['shareCreate', 'shareRevoke']);
   const moveCopyGroup = resolveGroupSub(rawSub, Boolean(parsed.moveCopy), ['copyDocuments', 'moveDocuments']);
   const trashGroup = resolveGroupSub(rawSub, Boolean(parsed.trashManage), [
@@ -214,12 +233,30 @@ export function normalizeUserPermissions(raw: unknown): UserPermissions {
   ]);
   const periodsGroup = resolveGroupSub(rawSub, baseManagePeriods, ['periodCreate', 'periodRename', 'periodDelete']);
   const entitiesGroup = resolveGroupSub(rawSub, baseManageEntities, ['entityCreate', 'entityRename', 'entityDelete']);
-  const catalogGroup = resolveGroupSub(rawSub, baseManageCatalog, [
-    'catalogView',
-    'catalogManage',
-    'catalogGroups',
-    'catalogLink',
-    'catalogDelete',
+  const fallbackCatalogCsv =
+    rawSub.catalogManage !== undefined ? Boolean(rawSub.catalogManage) : baseManageCatalog;
+  const catalogGroup = resolveGroupSub(
+    rawSub,
+    baseManageCatalog,
+    [
+      'catalogView',
+      'catalogManage',
+      'catalogGroups',
+      'catalogLink',
+      'catalogImportCsv',
+      'catalogExportCsv',
+      'catalogDelete',
+    ],
+    {
+      catalogImportCsv: fallbackCatalogCsv,
+      catalogExportCsv: fallbackCatalogCsv,
+    }
+  );
+  const adminGroup = resolveGroupSub(rawSub, baseManageAdmin, [
+    'adminUsers',
+    'adminStructure',
+    'adminDocumentTypes',
+    'adminAudit',
   ]);
 
   const sub: UserSubPermissions = {
@@ -234,6 +271,7 @@ export function normalizeUserPermissions(raw: unknown): UserPermissions {
     ...periodsGroup.values,
     ...entitiesGroup.values,
     ...catalogGroup.values,
+    ...adminGroup.values,
   };
 
   return {
@@ -255,6 +293,7 @@ export function normalizeUserPermissions(raw: unknown): UserPermissions {
       periodsGroup.parent ||
       entitiesGroup.parent ||
       catalogGroup.parent,
+    manageAdmin: adminGroup.parent,
     sub,
   };
 }
@@ -270,7 +309,8 @@ export function parseUserRow(row: any): UserProfile {
   } catch {
     // fallback
   }
-  const isAdmin = Boolean(row.is_admin);
+  const isSuperAdmin = Boolean(row.is_super_admin);
+  const isAdmin = isSuperAdmin || Boolean(row.is_admin);
   if (isAdmin) {
     permissions = {
       ...ALL_PERMISSIONS,
@@ -283,6 +323,7 @@ export function parseUserRow(row: any): UserProfile {
     fullName: row.full_name,
     roleLabel: row.role_label,
     isAdmin,
+    isSuperAdmin,
     isActive: Boolean(row.is_active),
     permissions,
     scopeMode: isAdmin ? 'all' : row.scope_mode === 'restricted' ? 'restricted' : 'all',
@@ -1261,6 +1302,7 @@ export function initDatabase(): void {
       role_label TEXT NOT NULL DEFAULT 'Collaborateur',
       password_hash TEXT NOT NULL,
       is_admin INTEGER NOT NULL DEFAULT 0,
+      is_super_admin INTEGER NOT NULL DEFAULT 0,
       is_active INTEGER NOT NULL DEFAULT 1,
       permissions_json TEXT NOT NULL,
       scope_mode TEXT NOT NULL DEFAULT 'all',
@@ -1466,6 +1508,9 @@ export function initDatabase(): void {
   if (!userCols.some((c) => c.name === 'preferred_secondary_color')) {
     db.exec('ALTER TABLE users ADD COLUMN preferred_secondary_color TEXT');
   }
+  if (!userCols.some((c) => c.name === 'is_super_admin')) {
+    db.exec('ALTER TABLE users ADD COLUMN is_super_admin INTEGER NOT NULL DEFAULT 0');
+  }
 
   // Seed default site only on genuine initial installation (never re-create after a full reset)
   const initialStructureSeeded = db
@@ -1664,6 +1709,7 @@ export function initDatabase(): void {
         role_label TEXT NOT NULL DEFAULT 'Collaborateur',
         password_hash TEXT NOT NULL,
         is_admin INTEGER NOT NULL DEFAULT 0,
+        is_super_admin INTEGER NOT NULL DEFAULT 0,
         is_active INTEGER NOT NULL DEFAULT 1,
         permissions_json TEXT NOT NULL,
         scope_mode TEXT NOT NULL DEFAULT 'all',
@@ -1671,12 +1717,14 @@ export function initDatabase(): void {
         allowed_classification_ids_json TEXT NOT NULL DEFAULT '[]',
         allowed_company_ids_json TEXT NOT NULL DEFAULT '[]',
         allowed_sub_company_ids_json TEXT NOT NULL DEFAULT '[]',
+        preferred_primary_color TEXT,
+        preferred_secondary_color TEXT,
         created_at TEXT NOT NULL,
         deleted_at TEXT,
         deleted_by_name TEXT
       );`,
       columnsCsv:
-        'id, username, full_name, role_label, password_hash, is_admin, is_active, permissions_json, scope_mode, allowed_site_ids_json, allowed_classification_ids_json, allowed_company_ids_json, allowed_sub_company_ids_json, created_at, deleted_at, deleted_by_name',
+        'id, username, full_name, role_label, password_hash, is_admin, is_super_admin, is_active, permissions_json, scope_mode, allowed_site_ids_json, allowed_classification_ids_json, allowed_company_ids_json, allowed_sub_company_ids_json, preferred_primary_color, preferred_secondary_color, created_at, deleted_at, deleted_by_name',
     },
     {
       table: 'document_types',
@@ -1871,9 +1919,9 @@ export function initDatabase(): void {
   if (userCount === 0) {
     db.prepare(
       `INSERT INTO users (
-        id, username, full_name, role_label, password_hash, is_admin, is_active,
+        id, username, full_name, role_label, password_hash, is_admin, is_super_admin, is_active,
         permissions_json, scope_mode, allowed_company_ids_json, allowed_sub_company_ids_json, created_at
-      ) VALUES (?, ?, ?, ?, ?, 1, 1, ?, 'all', '[]', '[]', ?)`
+      ) VALUES (?, ?, ?, ?, ?, 1, 1, 1, ?, 'all', '[]', '[]', ?)`
     ).run(
       adminId,
       'administrateur',
@@ -2033,13 +2081,17 @@ export function initDatabase(): void {
           managePeriods: false,
           manageEntities: false,
           manageCatalog: true,
+          manageAdmin: false,
           sub: {
             downloadFiles: true,
             exportZip: false,
+            exportCsv: false,
             catalogView: true,
             catalogManage: false,
             catalogGroups: false,
             catalogLink: true,
+            catalogImportCsv: false,
+            catalogExportCsv: false,
             catalogDelete: false,
           },
         }),
@@ -2063,10 +2115,25 @@ export function initDatabase(): void {
           managePeriods: true,
           manageEntities: true,
           manageCatalog: true,
+          manageAdmin: true,
           sub: {
+            downloadFiles: true,
+            exportZip: true,
+            exportCsv: true,
             trashPut: true,
             trashRestore: true,
             trashPurge: false,
+            catalogView: true,
+            catalogManage: true,
+            catalogGroups: true,
+            catalogLink: true,
+            catalogImportCsv: true,
+            catalogExportCsv: true,
+            catalogDelete: true,
+            adminUsers: true,
+            adminStructure: true,
+            adminDocumentTypes: true,
+            adminAudit: true,
           },
         }),
       },
@@ -2086,6 +2153,68 @@ export function initDatabase(): void {
       }
     }
     db.prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('default_role_accounts_seeded_v1', '1')").run();
+  }
+
+  // One-time migration: ensure at least one Super Admin exists and grant Gestionnaire accounts Administration + CSV permissions
+  const superAdminRbacMigrated = db
+    .prepare("SELECT value FROM app_meta WHERE key = 'super_admin_and_manager_rbac_v1'")
+    .get() as { value: string } | undefined;
+  if (!superAdminRbacMigrated) {
+    const existingSuperCount = (
+      db.prepare('SELECT COUNT(*) as c FROM users WHERE is_super_admin = 1 AND deleted_at IS NULL').get() as any
+    ).c;
+    if (existingSuperCount === 0) {
+      db.prepare(
+        `UPDATE users
+         SET is_super_admin = 1, is_admin = 1
+         WHERE deleted_at IS NULL
+           AND is_admin = 1
+           AND (id = 'usr_admin' OR lower(username) = 'administrateur' OR lower(role_label) LIKE '%super%')`
+      ).run();
+      const afterPrimarySuperCount = (
+        db.prepare('SELECT COUNT(*) as c FROM users WHERE is_super_admin = 1 AND deleted_at IS NULL').get() as any
+      ).c;
+      if (afterPrimarySuperCount === 0) {
+        db.prepare('UPDATE users SET is_super_admin = 1 WHERE deleted_at IS NULL AND is_admin = 1').run();
+      }
+    }
+
+    const managerRows = db
+      .prepare(
+        `SELECT id, permissions_json FROM users
+         WHERE deleted_at IS NULL AND is_admin = 0 AND is_super_admin = 0
+           AND (id = 'usr_role_manager' OR lower(role_label) LIKE '%gestionnaire%')`
+      )
+      .all() as Array<{ id: string; permissions_json: string }>;
+    const updatePermsStmt = db.prepare('UPDATE users SET permissions_json = ? WHERE id = ?');
+    for (const row of managerRows) {
+      let currentPerms: Record<string, unknown> = {};
+      try {
+        currentPerms = JSON.parse(row.permissions_json || '{}');
+      } catch {
+        currentPerms = {};
+      }
+      const existingSub =
+        currentPerms.sub && typeof currentPerms.sub === 'object' && !Array.isArray(currentPerms.sub)
+          ? (currentPerms.sub as Record<string, unknown>)
+          : {};
+      const upgraded = normalizeUserPermissions({
+        ...currentPerms,
+        manageAdmin: true,
+        sub: {
+          ...existingSub,
+          exportCsv: true,
+          catalogImportCsv: true,
+          catalogExportCsv: true,
+          adminUsers: true,
+          adminStructure: true,
+          adminDocumentTypes: true,
+          adminAudit: true,
+        },
+      });
+      updatePermsStmt.run(JSON.stringify(upgraded), row.id);
+    }
+    db.prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('super_admin_and_manager_rbac_v1', '1')").run();
   }
 
   // Synchronize the complete folder hierarchy inside /data/uploads (including migrating legacy flat files)

@@ -6,6 +6,7 @@ export interface UserSubPermissions {
   editMetadata: boolean;
   downloadFiles: boolean;
   exportZip: boolean;
+  exportCsv: boolean;
   shareCreate: boolean;
   shareRevoke: boolean;
   copyDocuments: boolean;
@@ -29,7 +30,13 @@ export interface UserSubPermissions {
   catalogManage: boolean;
   catalogGroups: boolean;
   catalogLink: boolean;
+  catalogImportCsv: boolean;
+  catalogExportCsv: boolean;
   catalogDelete: boolean;
+  adminUsers: boolean;
+  adminStructure: boolean;
+  adminDocumentTypes: boolean;
+  adminAudit: boolean;
 }
 
 export interface UserPermissions {
@@ -46,6 +53,7 @@ export interface UserPermissions {
   manageEntities: boolean;
   manageCatalog: boolean;
   manageStructure: boolean;
+  manageAdmin: boolean;
   sub?: UserSubPermissions;
 }
 
@@ -57,6 +65,7 @@ export interface UserProfile {
   fullName: string;
   roleLabel: string;
   isAdmin: boolean;
+  isSuperAdmin: boolean;
   isActive: boolean;
   permissions: UserPermissions;
   scopeMode: ScopeMode;

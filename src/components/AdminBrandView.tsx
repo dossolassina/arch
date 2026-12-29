@@ -1,61 +1,55 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
-  AlertTriangle,
   Building2,
   Edit2,
   FolderPlus,
   Layers,
   MapPin,
   Plus,
-  RotateCcw,
-  Save,
   Trash2,
-  Upload,
 } from 'lucide-react';
 import {
   FRENCH_MONTHS,
-  type BrandSettings,
   type ClassificationType,
   type DocumentTypeItem,
   type GedClassification,
   type GedSite,
+  type UserProfile,
   type YearNode,
 } from '../types/ged.ts';
 import { api } from '../lib/api.ts';
-import { formatFooterLegalText, getSuggestedNextYear } from '../lib/format.ts';
+import { getSuggestedNextYear } from '../lib/format.ts';
+import { canAccessAdminDocumentTypes } from '../lib/permissions.ts';
 import { ClassificationTypeCheckboxes } from './ClassificationTypeCheckboxes.tsx';
 
 interface AdminBrandViewProps {
-  brand: BrandSettings;
+  user: UserProfile;
   documentTypes: DocumentTypeItem[];
   sites: GedSite[];
   classifications: GedClassification[];
   tree: YearNode[];
-  onBrandUpdated: (brand: BrandSettings) => void;
   onDocumentTypesUpdated: (types: DocumentTypeItem[]) => void;
   onStructureUpdated: () => void;
-  onSystemReset?: () => void;
   onToast: (type: 'success' | 'error' | 'info', message: string) => void;
 }
 
 export function AdminBrandView({
-  brand,
+  user,
   documentTypes,
   sites,
   classifications,
-  onBrandUpdated,
   onDocumentTypesUpdated,
   onStructureUpdated,
-  onSystemReset,
   onToast,
 }: AdminBrandViewProps) {
-  const logoInputRef = useRef<HTMLInputElement | null>(null);
-  const faviconInputRef = useRef<HTMLInputElement | null>(null);
-
-  const [appName, setAppName] = useState(brand.appName);
-  const [welcomeMessage, setWelcomeMessage] = useState(brand.welcomeMessage);
-  const [footerLegalText, setFooterLegalText] = useState(() => formatFooterLegalText(brand.footerLegalText));
-  const [savingBrand, setSavingBrand] = useState(false);
+  const canViewSites = user.isSuperAdmin || user.isAdmin || Boolean(user.permissions.manageSites);
+  const canViewClassifications =
+    user.isSuperAdmin || user.isAdmin || Boolean(user.permissions.manageClassifications);
+  const canViewPeriodsEntities =
+    user.isSuperAdmin ||
+    user.isAdmin ||
+    Boolean(user.permissions.managePeriods || user.permissions.manageEntities);
+  const canViewDocumentTypes = canAccessAdminDocumentTypes(user);
 
   // Document types state
   const [newTypeLabel, setNewTypeLabel] = useState('');
@@ -81,30 +75,6 @@ export function AdminBrandView({
   const [editingClassificationId, setEditingClassificationId] = useState<string | null>(null);
   const [editingClassificationName, setEditingClassificationName] = useState('');
   const [confirmDeleteClassification, setConfirmDeleteClassification] = useState<GedClassification | null>(null);
-
-  // Full data reset modal state (10-char alphanumeric code + 30s cancellable countdown)
-  const [resetModalOpen, setResetModalOpen] = useState(false);
-  const [resetStage, setResetStage] = useState<'loading' | 'verify' | 'countdown' | 'executing'>('loading');
-  const [resetChallengeCode, setResetChallengeCode] = useState('');
-  const [resetCodeInput, setResetCodeInput] = useState('');
-  const [resetError, setResetError] = useState<string | null>(null);
-  const [resetCountdown, setResetCountdown] = useState(30);
-  const resetExecutingRef = useRef(false);
-  const resetDeadlineRef = useRef<number | null>(null);
-  const resetCallbacksRef = useRef({
-    onBrandUpdated,
-    onDocumentTypesUpdated,
-    onStructureUpdated,
-    onSystemReset,
-    onToast,
-  });
-  resetCallbacksRef.current = {
-    onBrandUpdated,
-    onDocumentTypesUpdated,
-    onStructureUpdated,
-    onSystemReset,
-    onToast,
-  };
 
   // Assurances, Groups & Centres management directly inside Personnalisation
   const [selectedClassificationId, setSelectedClassificationId] = useState<string>('');
@@ -181,48 +151,7 @@ export function AdminBrandView({
     }
   }, [addingPeriod, suggestedNextYear]);
 
-  const handleSaveBrand = async (e: FormEvent) => {
-    e.preventDefault();
-    setSavingBrand(true);
-    try {
-      const normalizedFooter = formatFooterLegalText(footerLegalText);
-      const res = await api.updateBrand({
-        appName,
-        primaryColor: brand.primaryColor,
-        secondaryColor: brand.secondaryColor,
-        themeMode: brand.themeMode,
-        welcomeMessage,
-        footerLegalText: normalizedFooter,
-      });
-      setFooterLegalText(formatFooterLegalText(res.brand.footerLegalText));
-      onBrandUpdated(res.brand);
-      onToast('success', 'Paramètres de marque blanche appliqués en temps réel.');
-    } catch (err: any) {
-      onToast('error', err?.message || 'Erreur lors de la sauvegarde.');
-    } finally {
-      setSavingBrand(false);
-    }
-  };
 
-  const handleUploadAsset = async (kind: 'logo' | 'favicon', file: File) => {
-    try {
-      const res = await api.uploadBrandAsset(kind, file);
-      onBrandUpdated(res.brand);
-      onToast('success', kind === 'logo' ? 'Logo personnalisé mis à jour.' : 'Favicon personnalisé mis à jour.');
-    } catch (err: any) {
-      onToast('error', err?.message || 'Téléversement impossible.');
-    }
-  };
-
-  const handleDeleteAsset = async (kind: 'logo' | 'favicon') => {
-    try {
-      const res = await api.deleteBrandAsset(kind);
-      onBrandUpdated(res.brand);
-      onToast('info', kind === 'logo' ? 'Logo réinitialisé par défaut.' : 'Favicon réinitialisé.');
-    } catch (err: any) {
-      onToast('error', err?.message || 'Réinitialisation impossible.');
-    }
-  };
 
   const handleAddType = async (e: FormEvent) => {
     e.preventDefault();
@@ -396,128 +325,7 @@ export function AdminBrandView({
     }
   };
 
-  // Full data reset workflow handlers
-  const openResetModal = async () => {
-    setResetModalOpen(true);
-    setResetStage('loading');
-    setResetChallengeCode('');
-    setResetCodeInput('');
-    setResetError(null);
-    setResetCountdown(30);
-    resetDeadlineRef.current = null;
-    resetExecutingRef.current = false;
-    try {
-      const res = await api.requestResetChallenge();
-      setResetChallengeCode(res.code);
-      setResetStage('verify');
-    } catch (err: any) {
-      setResetModalOpen(false);
-      onToast('error', err?.message || 'Impossible de démarrer la réinitialisation.');
-    }
-  };
 
-  const handleCancelReset = (fromCountdown = false) => {
-    if (resetStage === 'executing' || resetExecutingRef.current) return;
-    setResetModalOpen(false);
-    setResetStage('loading');
-    setResetChallengeCode('');
-    setResetCodeInput('');
-    setResetError(null);
-    setResetCountdown(30);
-    resetDeadlineRef.current = null;
-    resetExecutingRef.current = false;
-    api.cancelResetChallenge().catch(() => {});
-    if (fromCountdown) {
-      onToast('info', 'Réinitialisation annulée. Aucune donnée n’a été supprimée.');
-    }
-  };
-
-  const handleValidateResetCode = (e: FormEvent) => {
-    e.preventDefault();
-    const cleaned = resetCodeInput.trim().toUpperCase();
-    if (!/^[A-Z0-9]{10}$/.test(cleaned)) {
-      setResetError('Le code doit contenir exactement 10 caractères alphanumériques.');
-      return;
-    }
-    if (cleaned !== resetChallengeCode) {
-      setResetError('Le code saisi ne correspond pas au code de confirmation affiché.');
-      return;
-    }
-    setResetError(null);
-    setResetCountdown(30);
-    resetExecutingRef.current = false;
-    resetDeadlineRef.current = Date.now() + 30_000;
-    setResetStage('countdown');
-  };
-
-  // 30-second wall-clock countdown that reliably triggers reset at 0 unless cancelled
-  useEffect(() => {
-    if (!resetModalOpen || resetStage !== 'countdown') return;
-
-    const triggerReset = async () => {
-      if (resetExecutingRef.current) return;
-      resetExecutingRef.current = true;
-      resetDeadlineRef.current = null;
-      setResetCountdown(0);
-      setResetStage('executing');
-      try {
-        const res = await api.executeSystemReset(resetChallengeCode);
-        const cbs = resetCallbacksRef.current;
-        setAppName(res.brand.appName);
-        setWelcomeMessage(res.brand.welcomeMessage);
-        setFooterLegalText(formatFooterLegalText(res.brand.footerLegalText));
-        cbs.onBrandUpdated(res.brand);
-        cbs.onDocumentTypesUpdated(res.documentTypes);
-        if (cbs.onSystemReset) {
-          cbs.onSystemReset();
-        } else {
-          cbs.onStructureUpdated();
-        }
-        setResetModalOpen(false);
-        setResetStage('loading');
-        setResetChallengeCode('');
-        setResetCodeInput('');
-        setResetCountdown(30);
-        resetExecutingRef.current = false;
-        cbs.onToast('success', 'Toutes les données enregistrées ont été supprimées et l’application a été réinitialisée.');
-      } catch (err: any) {
-        const msg = err?.message || 'Erreur lors de la réinitialisation.';
-        resetExecutingRef.current = false;
-        resetCallbacksRef.current.onToast('error', msg);
-        setResetError(msg);
-        setResetCodeInput('');
-        setResetCountdown(30);
-        try {
-          const fresh = await api.requestResetChallenge();
-          setResetChallengeCode(fresh.code);
-        } catch {
-          // keep verify stage with error message
-        }
-        setResetStage('verify');
-      }
-    };
-
-    const tick = () => {
-      const deadline = resetDeadlineRef.current;
-      if (deadline === null) return;
-      const remainingMs = deadline - Date.now();
-      if (remainingMs <= 0) {
-        window.clearInterval(intervalId);
-        void triggerReset();
-        return;
-      }
-      const nextSeconds = Math.ceil(remainingMs / 1000);
-      setResetCountdown((prev) => (prev !== nextSeconds ? nextSeconds : prev));
-    };
-
-    if (resetDeadlineRef.current === null) {
-      resetDeadlineRef.current = Date.now() + 30_000;
-    }
-
-    const intervalId = window.setInterval(tick, 200);
-    tick();
-    return () => window.clearInterval(intervalId);
-  }, [resetModalOpen, resetStage, resetChallengeCode]);
 
   // Companies CRUD inside Personnalisation
   const handleCreatePeriod = async (e: FormEvent) => {
@@ -680,19 +488,12 @@ export function AdminBrandView({
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <h1 className="font-display text-2xl font-bold tracking-tight text-zinc-950 dark:text-zinc-50">
-          Personnalisation
+          Administration · Personnalisation
         </h1>
-        <button
-          type="button"
-          onClick={openResetModal}
-          className="inline-flex items-center gap-2 px-3.5 py-2 rounded-md text-sm font-semibold border border-red-300 dark:border-red-900/70 bg-white dark:bg-[#161920] text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer whitespace-nowrap"
-        >
-          <RotateCcw className="w-4 h-4" />
-          <span>Réinitialiser les données</span>
-        </button>
       </div>
 
       {/* SECTION 0A: Gestion des Sites */}
+      {canViewSites && (
       <section className="p-6 rounded-lg bg-white dark:bg-[#161920] border border-zinc-300 dark:border-zinc-700 space-y-5">
         <div className="flex items-center gap-3 pb-4 border-b border-zinc-200 dark:border-zinc-800">
           <MapPin className="w-5 h-5 text-brand shrink-0" />
@@ -798,8 +599,10 @@ export function AdminBrandView({
           })}
         </div>
       </section>
+      )}
 
       {/* SECTION 0B: Gestion de Classeurs */}
+      {canViewClassifications && (
       <section className="p-6 rounded-lg bg-white dark:bg-[#161920] border border-zinc-300 dark:border-zinc-700 space-y-5">
         <div className="flex items-center gap-3 pb-4 border-b border-zinc-200 dark:border-zinc-800">
           <Layers className="w-5 h-5 text-brand shrink-0" />
@@ -995,8 +798,10 @@ export function AdminBrandView({
           })}
         </div>
       </section>
+      )}
 
       {/* SECTION 1: Gestion des assurances, groupes & centres */}
+      {canViewPeriodsEntities && (
       <section className="p-6 rounded-lg bg-white dark:bg-[#161920] border border-zinc-300 dark:border-zinc-700 space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-zinc-200 dark:border-zinc-800">
           <div className="flex items-center gap-3">
@@ -1434,173 +1239,16 @@ export function AdminBrandView({
           </div>
         )}
       </section>
+      )}
 
-      {/* SECTION 2 & 3: Identity / Theme + Customizable Document Types */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-        <form
-          onSubmit={handleSaveBrand}
-          className="xl:col-span-7 p-6 rounded-lg bg-white dark:bg-[#161920] border border-zinc-300 dark:border-zinc-700 space-y-6"
-        >
-          <div className="space-y-4">
-            <h2 className="font-display text-base font-bold text-zinc-950 dark:text-zinc-50">
-              Identité & Apparence
-            </h2>
-
-            <div className="space-y-1.5">
-              <label className="block text-xs font-semibold text-zinc-800 dark:text-zinc-200">
-                Nom de l’application (titre, barre latérale, page de connexion)
-              </label>
-              <input
-                type="text"
-                required
-                value={appName}
-                onChange={(e) => setAppName(e.target.value)}
-                className="w-full px-3.5 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm font-medium text-zinc-950 dark:text-zinc-50"
-              />
-            </div>
-
-            {/* Logo & Favicon Uploads */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
-              <div className="p-4 rounded-md border border-zinc-300 dark:border-zinc-700 space-y-3">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold text-zinc-900 dark:text-zinc-100">Logo personnalisé</span>
-                  {brand.logoUrl && (
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteAsset('logo')}
-                      className="text-xs font-semibold text-red-700 dark:text-red-400 hover:underline cursor-pointer"
-                    >
-                      Réinitialiser
-                    </button>
-                  )}
-                </div>
-                <div className="flex items-center gap-3">
-                  <div className="h-12 w-12 rounded-md border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 flex items-center justify-center overflow-hidden shrink-0">
-                    {brand.logoUrl ? (
-                      <img src={brand.logoUrl} alt="Logo" className="h-full w-full object-contain p-1" />
-                    ) : (
-                      <span className="text-[11px] font-medium text-zinc-600 dark:text-zinc-400">Défaut</span>
-                    )}
-                  </div>
-                  <div>
-                    <input
-                      ref={logoInputRef}
-                      type="file"
-                      accept=".png,.jpg,.jpeg,.webp"
-                      className="hidden"
-                      onChange={(e) => {
-                        const f = e.target.files?.[0];
-                        if (f) handleUploadAsset('logo', f);
-                        e.target.value = '';
-                      }}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => logoInputRef.current?.click()}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold border border-zinc-400 dark:border-zinc-600 text-zinc-900 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
-                    >
-                      <Upload className="w-3.5 h-3.5" />
-                      <span>Téléverser</span>
-                    </button>
-                    <p className="text-xs text-zinc-600 dark:text-zinc-400 mt-1">PNG, JPG ou WEBP</p>
-                  </div>
-                </div>
-              </div>
-
-              <div className="p-4 rounded-md border border-zinc-300 dark:border-zinc-700 space-y-3">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold text-zinc-900 dark:text-zinc-100">Favicon navigateur</span>
-                  {brand.faviconUrl && (
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteAsset('favicon')}
-                      className="text-xs font-semibold text-red-700 dark:text-red-400 hover:underline cursor-pointer"
-                    >
-                      Réinitialiser
-                    </button>
-                  )}
-                </div>
-                <div className="flex items-center gap-3">
-                  <div className="h-12 w-12 rounded-md border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 flex items-center justify-center overflow-hidden shrink-0">
-                    {brand.faviconUrl ? (
-                      <img src={brand.faviconUrl} alt="Favicon" className="h-7 w-7 object-contain" />
-                    ) : (
-                      <span className="text-[11px] font-medium text-zinc-600 dark:text-zinc-400">Défaut</span>
-                    )}
-                  </div>
-                  <div>
-                    <input
-                      ref={faviconInputRef}
-                      type="file"
-                      accept=".png,.ico,.jpg,.webp"
-                      className="hidden"
-                      onChange={(e) => {
-                        const f = e.target.files?.[0];
-                        if (f) handleUploadAsset('favicon', f);
-                        e.target.value = '';
-                      }}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => faviconInputRef.current?.click()}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold border border-zinc-400 dark:border-zinc-600 text-zinc-900 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
-                    >
-                      <Upload className="w-3.5 h-3.5" />
-                      <span>Téléverser</span>
-                    </button>
-                    <p className="text-xs text-zinc-600 dark:text-zinc-400 mt-1">ICO ou PNG carré</p>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {/* Welcome & Legal texts */}
-            <div className="space-y-4 pt-3 border-t border-zinc-200 dark:border-zinc-800">
-              <div className="space-y-1.5">
-                <label className="block text-xs font-semibold text-zinc-800 dark:text-zinc-200">
-                  Message d’accueil (page de connexion)
-                </label>
-                <textarea
-                  rows={2}
-                  value={welcomeMessage}
-                  onChange={(e) => setWelcomeMessage(e.target.value)}
-                  className="w-full px-3.5 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <label className="block text-xs font-semibold text-zinc-800 dark:text-zinc-200">
-                  Mention légale / Copyright (pied de page)
-                </label>
-                <input
-                  type="text"
-                  value={footerLegalText}
-                  onChange={(e) => setFooterLegalText(e.target.value)}
-                  className="w-full px-3.5 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
-                />
-              </div>
-            </div>
-          </div>
-
-          <div className="pt-2 flex justify-end">
-            <button
-              type="submit"
-              disabled={savingBrand}
-              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-md text-sm font-semibold text-white bg-brand disabled:opacity-50 cursor-pointer"
-            >
-              <Save className="w-4 h-4" />
-              <span>{savingBrand ? 'Enregistrement...' : 'Appliquer la personnalisation'}</span>
-            </button>
-          </div>
-        </form>
-
-        {/* Customizable Document Types */}
-        <section className="xl:col-span-5 p-6 rounded-lg bg-white dark:bg-[#161920] border border-zinc-300 dark:border-zinc-700 space-y-5">
-          <div>
-            <h2 className="font-display text-base font-bold text-zinc-950 dark:text-zinc-50">
-              Types de documents
-            </h2>
-          </div>
+      {/* SECTION 2: Customizable Document Types (Identité & Apparence is managed under Super Administration) */}
+      {canViewDocumentTypes && (
+      <section className="p-6 rounded-lg bg-white dark:bg-[#161920] border border-zinc-300 dark:border-zinc-700 space-y-5">
+        <div>
+          <h2 className="font-display text-base font-bold text-zinc-950 dark:text-zinc-50">
+            Types de documents
+          </h2>
+        </div>
 
           <div className="divide-y divide-zinc-200 dark:divide-zinc-800 border border-zinc-300 dark:border-zinc-700 rounded-md">
             {documentTypes.map((dt) => {
@@ -1699,8 +1347,8 @@ export function AdminBrandView({
               <span>Ajouter</span>
             </button>
           </form>
-        </section>
-      </div>
+      </section>
+      )}
       {/* Confirm delete site modal */}
       {confirmDeleteSite && (
         <div
@@ -1765,129 +1413,6 @@ export function AdminBrandView({
                 Mettre à la corbeille
               </button>
             </div>
-          </div>
-        </div>
-      )}
-
-      {/* Full data reset modal (10-char alphanumeric code + 30s cancellable countdown) */}
-      {resetModalOpen && (
-        <div
-          className="fixed inset-0 z-[55] flex items-center justify-center p-4 bg-zinc-950/70"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Réinitialisation complète des données"
-        >
-          <div className="w-full max-w-md rounded-lg bg-white dark:bg-[#161920] border border-zinc-300 dark:border-zinc-700 p-6 space-y-4 shadow-2xl">
-            <div className="flex items-start gap-3">
-              <AlertTriangle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
-              <div className="space-y-1">
-                <h3 className="font-display text-base font-bold text-zinc-950 dark:text-zinc-50">
-                  Réinitialiser toutes les données
-                </h3>
-                <p className="text-xs font-medium text-zinc-700 dark:text-zinc-300 leading-relaxed">
-                  Cette action supprimera définitivement tous les documents, sites (y compris le site principal),
-                  classeurs (y compris le classeur principal), années, assurances, centres, groupes, partages,
-                  utilisateurs secondaires, l’historique de traçabilité et les réglages de personnalisation. Seul
-                  votre compte administrateur actif sera conservé.
-                </p>
-              </div>
-            </div>
-
-            {resetStage === 'loading' && (
-              <div className="py-6 text-center text-sm font-medium text-zinc-600 dark:text-zinc-400">
-                Génération du code de validation...
-              </div>
-            )}
-
-            {resetStage === 'verify' && (
-              <form onSubmit={handleValidateResetCode} className="space-y-4">
-                <div className="p-3.5 rounded-md bg-zinc-100 dark:bg-zinc-900 border border-zinc-300 dark:border-zinc-700 text-center space-y-1.5">
-                  <p className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
-                    Saisissez le code alphanumérique ci-dessous (10 caractères) pour confirmer :
-                  </p>
-                  <p className="font-mono-tabular text-xl font-bold tracking-[0.22em] text-red-700 dark:text-red-400 select-all">
-                    {resetChallengeCode}
-                  </p>
-                </div>
-
-                <div className="space-y-1.5">
-                  <label className="block text-xs font-semibold text-zinc-800 dark:text-zinc-200">
-                    Code de validation (10 caractères alphanumériques)
-                  </label>
-                  <input
-                    type="text"
-                    autoFocus
-                    maxLength={10}
-                    value={resetCodeInput}
-                    onChange={(e) => {
-                      const next = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10);
-                      setResetCodeInput(next);
-                      if (resetError) setResetError(null);
-                    }}
-                    placeholder="EX: A1B2C3D4E5"
-                    className="w-full px-3.5 py-2.5 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 font-mono-tabular text-base font-bold tracking-[0.18em] text-center uppercase text-zinc-950 dark:text-zinc-50 focus:outline-none focus:border-red-600"
-                  />
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-medium text-red-700 dark:text-red-400">{resetError || ''}</span>
-                    <span className="font-mono-tabular font-semibold text-zinc-600 dark:text-zinc-400">
-                      {resetCodeInput.length}/10
-                    </span>
-                  </div>
-                </div>
-
-                <div className="flex justify-end gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => handleCancelReset(false)}
-                    className="px-4 py-2 rounded-md text-sm font-semibold border border-zinc-400 dark:border-zinc-600 text-zinc-900 dark:text-zinc-100 cursor-pointer"
-                  >
-                    Annuler
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={resetCodeInput.length !== 10}
-                    className="px-4 py-2 rounded-md text-sm font-semibold text-white bg-red-600 hover:bg-red-700 disabled:opacity-45 cursor-pointer"
-                  >
-                    Valider la réinitialisation
-                  </button>
-                </div>
-              </form>
-            )}
-
-            {(resetStage === 'countdown' || resetStage === 'executing') && (
-              <div className="space-y-4">
-                <div className="p-4 rounded-md bg-red-50 dark:bg-red-950/35 border border-red-300 dark:border-red-900 text-center space-y-2.5">
-                  <p className="text-xs font-bold uppercase tracking-wider text-red-700 dark:text-red-400">
-                    {resetStage === 'executing'
-                      ? 'Suppression des données en cours...'
-                      : 'Réinitialisation imminente'}
-                  </p>
-                  <p className="font-mono-tabular text-4xl font-bold text-red-700 dark:text-red-400">
-                    {resetCountdown}
-                  </p>
-                  <div className="w-full h-2 rounded-full bg-red-200 dark:bg-red-950 overflow-hidden">
-                    <div
-                      className="h-full bg-red-600 transition-all duration-1000 ease-linear"
-                      style={{ width: `${Math.max(0, Math.min(100, (resetCountdown / 30) * 100))}%` }}
-                    />
-                  </div>
-                  <p className="text-xs font-medium text-red-900 dark:text-red-200">
-                    Vous pouvez encore annuler cette opération avant la fin du décompte.
-                  </p>
-                </div>
-
-                <div className="flex justify-end">
-                  <button
-                    type="button"
-                    disabled={resetStage === 'executing'}
-                    onClick={() => handleCancelReset(true)}
-                    className="w-full px-4 py-2.5 rounded-md text-sm font-bold border-2 border-zinc-900 dark:border-zinc-200 bg-white dark:bg-zinc-900 text-zinc-950 dark:text-zinc-50 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
-                  >
-                    Annuler la réinitialisation
-                  </button>
-                </div>
-              </div>
-            )}
           </div>
         </div>
       )}

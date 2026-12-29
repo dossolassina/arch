@@ -47,12 +47,13 @@ const DOCUMENT_PERMISSION_META: PermissionMetaItem[] = [
   },
   {
     key: 'download',
-    short: 'Téléch./ZIP',
+    short: 'Téléch./Export',
     label: 'Téléchargement & Export',
-    desc: 'Sauvegarder les fichiers ou exporter l’arborescence en ZIP',
+    desc: 'Sauvegarder les fichiers, exporter en ZIP ou en CSV',
     subItems: [
       { key: 'downloadFiles', label: 'Télécharger des fichiers' },
       { key: 'exportZip', label: 'Exporter l’archive complète (ZIP)' },
+      { key: 'exportCsv', label: 'Exporter en CSV (documents & traçabilité)' },
     ],
   },
   {
@@ -143,18 +144,39 @@ const STRUCTURE_PERMISSION_META: PermissionMetaItem[] = [
     key: 'manageCatalog',
     short: 'Référentiels',
     label: 'Assurances, Groupes & Centres (Référentiels)',
-    desc: 'Gérer les listes réutilisables et les lier aux mois',
+    desc: 'Gérer les listes réutilisables, importer/exporter en CSV et lier aux mois',
     subItems: [
       { key: 'catalogView', label: 'Consulter Assurances & Centres' },
       { key: 'catalogManage', label: 'Ajouter / modifier Assurances & Centres' },
       { key: 'catalogGroups', label: 'Gérer les groupes d’assurance' },
       { key: 'catalogLink', label: 'Lier aux mois' },
+      { key: 'catalogImportCsv', label: 'Importer en CSV' },
+      { key: 'catalogExportCsv', label: 'Exporter en CSV' },
       { key: 'catalogDelete', label: 'Mettre en corbeille' },
     ],
   },
 ];
 
-const ALL_PERMISSION_META = [...DOCUMENT_PERMISSION_META, ...STRUCTURE_PERMISSION_META];
+const ADMIN_PERMISSION_META: PermissionMetaItem[] = [
+  {
+    key: 'manageAdmin',
+    short: 'Administration',
+    label: 'Accès au menu Administration',
+    desc: 'Afficher le bouton Administration (Utilisateurs, Personnalisation structurelle, Traçabilité)',
+    subItems: [
+      { key: 'adminUsers', label: 'Gérer les utilisateurs & droits' },
+      { key: 'adminStructure', label: 'Personnalisation (Sites, Classeurs, Périodes)' },
+      { key: 'adminDocumentTypes', label: 'Gérer les types de documents' },
+      { key: 'adminAudit', label: 'Consulter la traçabilité' },
+    ],
+  },
+];
+
+const ALL_PERMISSION_META = [
+  ...DOCUMENT_PERMISSION_META,
+  ...STRUCTURE_PERMISSION_META,
+  ...ADMIN_PERMISSION_META,
+];
 
 const ALL_TRUE_SUB_PERMS: UserSubPermissions = {
   readBrowse: true,
@@ -164,6 +186,7 @@ const ALL_TRUE_SUB_PERMS: UserSubPermissions = {
   editMetadata: true,
   downloadFiles: true,
   exportZip: true,
+  exportCsv: true,
   shareCreate: true,
   shareRevoke: true,
   copyDocuments: true,
@@ -187,7 +210,13 @@ const ALL_TRUE_SUB_PERMS: UserSubPermissions = {
   catalogManage: true,
   catalogGroups: true,
   catalogLink: true,
+  catalogImportCsv: true,
+  catalogExportCsv: true,
   catalogDelete: true,
+  adminUsers: true,
+  adminStructure: true,
+  adminDocumentTypes: true,
+  adminAudit: true,
 };
 
 function withDerivedStructure(
@@ -209,6 +238,7 @@ function withDerivedStructure(
     managePeriods: perms.managePeriods,
     manageEntities: perms.manageEntities,
     manageCatalog: perms.manageCatalog,
+    manageAdmin: perms.manageAdmin,
   };
 
   for (const meta of ALL_PERMISSION_META) {
@@ -245,9 +275,11 @@ const DEFAULT_READER_PERMS: UserPermissions = withDerivedStructure({
   managePeriods: false,
   manageEntities: false,
   manageCatalog: false,
+  manageAdmin: false,
   sub: {
     downloadFiles: true,
     exportZip: false,
+    exportCsv: false,
   },
 });
 
@@ -264,6 +296,7 @@ const ALL_TRUE_PERMS: UserPermissions = withDerivedStructure({
   managePeriods: true,
   manageEntities: true,
   manageCatalog: true,
+  manageAdmin: true,
   sub: { ...ALL_TRUE_SUB_PERMS },
 });
 
@@ -357,6 +390,48 @@ export function AdminUsersView({
     setModalOpen(true);
   };
 
+  const actorIsFullAdmin = Boolean(currentUser.isAdmin || currentUser.isSuperAdmin);
+  const actorNormalizedPerms = actorIsFullAdmin
+    ? ALL_TRUE_PERMS
+    : withDerivedStructure({ ...currentUser.permissions });
+
+  const canActorGrantParent = (key: EditablePermissionKey): boolean => {
+    if (actorIsFullAdmin) return true;
+    return Boolean(actorNormalizedPerms[key]);
+  };
+
+  const canActorGrantSub = (parentKey: EditablePermissionKey, subKey: SubPermissionKey): boolean => {
+    if (actorIsFullAdmin) return true;
+    return Boolean(actorNormalizedPerms[parentKey] && actorNormalizedPerms.sub?.[subKey]);
+  };
+
+  const clampPermsToActor = (candidate: UserPermissions): UserPermissions => {
+    if (actorIsFullAdmin) return candidate;
+    const clampedSub = { ...ALL_TRUE_SUB_PERMS };
+    for (const meta of ALL_PERMISSION_META) {
+      if (!meta.subItems?.length) continue;
+      for (const s of meta.subItems) {
+        clampedSub[s.key] = Boolean(candidate.sub?.[s.key] && canActorGrantSub(meta.key, s.key));
+      }
+    }
+    return withDerivedStructure({
+      read: Boolean(candidate.read && actorNormalizedPerms.read),
+      uploadScan: Boolean(candidate.uploadScan && actorNormalizedPerms.uploadScan),
+      download: Boolean(candidate.download && actorNormalizedPerms.download),
+      share: Boolean(candidate.share && actorNormalizedPerms.share),
+      print: Boolean(candidate.print && actorNormalizedPerms.print),
+      moveCopy: Boolean(candidate.moveCopy && actorNormalizedPerms.moveCopy),
+      trashManage: Boolean(candidate.trashManage && actorNormalizedPerms.trashManage),
+      manageSites: Boolean(candidate.manageSites && actorNormalizedPerms.manageSites),
+      manageClassifications: Boolean(candidate.manageClassifications && actorNormalizedPerms.manageClassifications),
+      managePeriods: Boolean(candidate.managePeriods && actorNormalizedPerms.managePeriods),
+      manageEntities: Boolean(candidate.manageEntities && actorNormalizedPerms.manageEntities),
+      manageCatalog: Boolean(candidate.manageCatalog && actorNormalizedPerms.manageCatalog),
+      manageAdmin: Boolean(candidate.manageAdmin && actorNormalizedPerms.manageAdmin),
+      sub: clampedSub,
+    });
+  };
+
   const togglePermission = (item: PermissionMetaItem, checked: boolean) => {
     setPermissions((prev) => {
       const nextSub: UserSubPermissions = {
@@ -364,18 +439,21 @@ export function AdminUsersView({
       };
       if (item.subItems?.length) {
         for (const subItem of item.subItems) {
-          nextSub[subItem.key] = checked;
+          if (!checked || canActorGrantSub(item.key, subItem.key)) {
+            nextSub[subItem.key] = checked;
+          }
         }
       }
       return withDerivedStructure({
         ...prev,
-        [item.key]: checked,
+        [item.key]: checked && canActorGrantParent(item.key),
         sub: nextSub,
       });
     });
   };
 
   const toggleSubPermission = (item: PermissionMetaItem, subKey: SubPermissionKey, checked: boolean) => {
+    if (checked && !canActorGrantSub(item.key, subKey)) return;
     setPermissions((prev) => {
       const baseSub: UserSubPermissions = {
         ...(withDerivedStructure(prev).sub as UserSubPermissions),
@@ -612,15 +690,17 @@ export function AdminUsersView({
                     </td>
                     <td className="py-3.5 px-5 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => openEditModal(u)}
-                          title="Modifier les droits"
-                          className="p-1.5 rounded text-zinc-700 dark:text-zinc-200 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 cursor-pointer"
-                        >
-                          <Edit2 className="w-4 h-4" />
-                        </button>
-                        {u.id !== currentUser.id && (
+                        {(actorIsFullAdmin || !u.isAdmin) && (
+                          <button
+                            type="button"
+                            onClick={() => openEditModal(u)}
+                            title="Modifier les droits"
+                            className="p-1.5 rounded text-zinc-700 dark:text-zinc-200 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 cursor-pointer"
+                          >
+                            <Edit2 className="w-4 h-4" />
+                          </button>
+                        )}
+                        {u.id !== currentUser.id && (actorIsFullAdmin || !u.isAdmin) && (
                           <button
                             type="button"
                             onClick={() => setConfirmDeleteUser(u)}
@@ -714,15 +794,17 @@ export function AdminUsersView({
 
               {/* Admin & active switches */}
               <div className="flex flex-wrap items-center gap-6 py-3 px-4 rounded-md bg-zinc-50 dark:bg-zinc-950 border border-zinc-300 dark:border-zinc-700">
-                <label className="inline-flex items-center gap-2 text-sm font-semibold text-zinc-900 dark:text-zinc-100 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={isAdmin}
-                    onChange={(e) => setIsAdmin(e.target.checked)}
-                    className="rounded border-zinc-400"
-                  />
-                  <span>Administrateur (tous droits + personnalisation)</span>
-                </label>
+                {actorIsFullAdmin && (
+                  <label className="inline-flex items-center gap-2 text-sm font-semibold text-zinc-900 dark:text-zinc-100 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={isAdmin}
+                      onChange={(e) => setIsAdmin(e.target.checked)}
+                      className="rounded border-zinc-400"
+                    />
+                    <span>Administrateur (tous droits + administration)</span>
+                  </label>
+                )}
 
                 <label className="inline-flex items-center gap-2 text-sm font-semibold text-zinc-900 dark:text-zinc-100 cursor-pointer">
                   <input
@@ -822,20 +904,23 @@ export function AdminUsersView({
                           type="button"
                           onClick={() =>
                             setPermissions(
-                              withDerivedStructure({
-                                read: true,
-                                uploadScan: false,
-                                download: false,
-                                share: false,
-                                print: false,
-                                moveCopy: false,
-                                trashManage: false,
-                                manageSites: false,
-                                manageClassifications: false,
-                                managePeriods: false,
-                                manageEntities: false,
-                                manageCatalog: false,
-                              })
+                              clampPermsToActor(
+                                withDerivedStructure({
+                                  read: true,
+                                  uploadScan: false,
+                                  download: false,
+                                  share: false,
+                                  print: false,
+                                  moveCopy: false,
+                                  trashManage: false,
+                                  manageSites: false,
+                                  manageClassifications: false,
+                                  managePeriods: false,
+                                  manageEntities: false,
+                                  manageCatalog: false,
+                                  manageAdmin: false,
+                                })
+                              )
                             )
                           }
                           className="text-brand hover:underline cursor-pointer"
@@ -847,29 +932,35 @@ export function AdminUsersView({
                           type="button"
                           onClick={() =>
                             setPermissions(
-                              withDerivedStructure({
-                                read: true,
-                                uploadScan: true,
-                                download: true,
-                                share: true,
-                                print: true,
-                                moveCopy: true,
-                                trashManage: false,
-                                manageSites: false,
-                                manageClassifications: false,
-                                managePeriods: false,
-                                manageEntities: false,
-                                manageCatalog: true,
-                                sub: {
-                                  downloadFiles: true,
-                                  exportZip: false,
-                                  catalogView: true,
-                                  catalogManage: false,
-                                  catalogGroups: false,
-                                  catalogLink: true,
-                                  catalogDelete: false,
-                                },
-                              })
+                              clampPermsToActor(
+                                withDerivedStructure({
+                                  read: true,
+                                  uploadScan: true,
+                                  download: true,
+                                  share: true,
+                                  print: true,
+                                  moveCopy: true,
+                                  trashManage: false,
+                                  manageSites: false,
+                                  manageClassifications: false,
+                                  managePeriods: false,
+                                  manageEntities: false,
+                                  manageCatalog: true,
+                                  manageAdmin: false,
+                                  sub: {
+                                    downloadFiles: true,
+                                    exportZip: false,
+                                    exportCsv: false,
+                                    catalogView: true,
+                                    catalogManage: false,
+                                    catalogGroups: false,
+                                    catalogLink: true,
+                                    catalogImportCsv: false,
+                                    catalogExportCsv: false,
+                                    catalogDelete: false,
+                                  },
+                                })
+                              )
                             )
                           }
                           className="text-brand hover:underline cursor-pointer"
@@ -881,25 +972,42 @@ export function AdminUsersView({
                           type="button"
                           onClick={() =>
                             setPermissions(
-                              withDerivedStructure({
-                                read: true,
-                                uploadScan: true,
-                                download: true,
-                                share: true,
-                                print: true,
-                                moveCopy: true,
-                                trashManage: true,
-                                manageSites: false,
-                                manageClassifications: false,
-                                managePeriods: true,
-                                manageEntities: true,
-                                manageCatalog: true,
-                                sub: {
-                                  trashPut: true,
-                                  trashRestore: true,
-                                  trashPurge: false,
-                                },
-                              })
+                              clampPermsToActor(
+                                withDerivedStructure({
+                                  read: true,
+                                  uploadScan: true,
+                                  download: true,
+                                  share: true,
+                                  print: true,
+                                  moveCopy: true,
+                                  trashManage: true,
+                                  manageSites: false,
+                                  manageClassifications: false,
+                                  managePeriods: true,
+                                  manageEntities: true,
+                                  manageCatalog: true,
+                                  manageAdmin: true,
+                                  sub: {
+                                    downloadFiles: true,
+                                    exportZip: true,
+                                    exportCsv: true,
+                                    trashPut: true,
+                                    trashRestore: true,
+                                    trashPurge: false,
+                                    catalogView: true,
+                                    catalogManage: true,
+                                    catalogGroups: true,
+                                    catalogLink: true,
+                                    catalogImportCsv: true,
+                                    catalogExportCsv: true,
+                                    catalogDelete: true,
+                                    adminUsers: true,
+                                    adminStructure: true,
+                                    adminDocumentTypes: true,
+                                    adminAudit: true,
+                                  },
+                                })
+                              )
                             )
                           }
                           className="text-brand hover:underline cursor-pointer"
@@ -909,7 +1017,7 @@ export function AdminUsersView({
                         <span className="text-zinc-400 dark:text-zinc-600">·</span>
                         <button
                           type="button"
-                          onClick={() => setPermissions({ ...ALL_TRUE_PERMS })}
+                          onClick={() => setPermissions(clampPermsToActor({ ...ALL_TRUE_PERMS }))}
                           className="text-brand hover:underline cursor-pointer"
                         >
                           Tout cocher
@@ -920,7 +1028,7 @@ export function AdminUsersView({
                     {/* Documents actions */}
                     <div className="space-y-2">
                       <p className="text-[11px] font-bold uppercase tracking-wider text-zinc-600 dark:text-zinc-400">
-                        Documents
+                        Documents &amp; Exports
                       </p>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                         {DOCUMENT_PERMISSION_META.map((item) => (
@@ -928,6 +1036,8 @@ export function AdminUsersView({
                             key={item.key}
                             item={item}
                             permissions={permissions}
+                            canGrantParent={canActorGrantParent(item.key)}
+                            canGrantSub={(subKey) => canActorGrantSub(item.key, subKey)}
                             onToggleParent={(checked) => togglePermission(item, checked)}
                             onToggleSub={(subKey, checked) => toggleSubPermission(item, subKey, checked)}
                           />
@@ -938,7 +1048,7 @@ export function AdminUsersView({
                     {/* Arborescence & Référentiels structure actions */}
                     <div className="space-y-2">
                       <p className="text-[11px] font-bold uppercase tracking-wider text-zinc-600 dark:text-zinc-400">
-                        Arborescence & Référentiels (Sites, Classeurs, Périodes, Listes)
+                        Arborescence &amp; Référentiels (Sites, Classeurs, Périodes, Listes &amp; CSV)
                       </p>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                         {STRUCTURE_PERMISSION_META.map((item) => (
@@ -946,6 +1056,28 @@ export function AdminUsersView({
                             key={item.key}
                             item={item}
                             permissions={permissions}
+                            canGrantParent={canActorGrantParent(item.key)}
+                            canGrantSub={(subKey) => canActorGrantSub(item.key, subKey)}
+                            onToggleParent={(checked) => togglePermission(item, checked)}
+                            onToggleSub={(subKey, checked) => toggleSubPermission(item, subKey, checked)}
+                          />
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Delegated Administration menu access */}
+                    <div className="space-y-2">
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-zinc-600 dark:text-zinc-400">
+                        Administration (Bouton Administration)
+                      </p>
+                      <div className="grid grid-cols-1 gap-2.5">
+                        {ADMIN_PERMISSION_META.map((item) => (
+                          <PermissionCard
+                            key={item.key}
+                            item={item}
+                            permissions={permissions}
+                            canGrantParent={canActorGrantParent(item.key)}
+                            canGrantSub={(subKey) => canActorGrantSub(item.key, subKey)}
                             onToggleParent={(checked) => togglePermission(item, checked)}
                             onToggleSub={(subKey, checked) => toggleSubPermission(item, subKey, checked)}
                           />
@@ -1237,11 +1369,15 @@ export function AdminUsersView({
 function PermissionCard({
   item,
   permissions,
+  canGrantParent,
+  canGrantSub,
   onToggleParent,
   onToggleSub,
 }: {
   item: PermissionMetaItem;
   permissions: UserPermissions;
+  canGrantParent: boolean;
+  canGrantSub: (subKey: SubPermissionKey) => boolean;
   onToggleParent: (checked: boolean) => void;
   onToggleSub: (subKey: SubPermissionKey, checked: boolean) => void;
 }) {
@@ -1264,9 +1400,10 @@ function PermissionCard({
           : 'border-zinc-300 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800/50'
       }`}
     >
-      <label className="flex items-start gap-2.5 cursor-pointer">
+      <label className={`flex items-start gap-2.5 ${canGrantParent ? 'cursor-pointer' : 'cursor-not-allowed opacity-60'}`}>
         <input
           type="checkbox"
+          disabled={!canGrantParent}
           ref={(el) => {
             if (el) el.indeterminate = isPartial;
           }}
@@ -1291,13 +1428,17 @@ function PermissionCard({
         <div className="ml-6 mt-2 pt-2 border-t border-zinc-200 dark:border-zinc-800 flex flex-wrap gap-x-4 gap-y-1.5">
           {subItems.map((sub) => {
             const subChecked = permissions.sub ? Boolean(subValues[sub.key]) : Boolean(permissions[item.key]);
+            const grantable = canGrantSub(sub.key);
             return (
               <label
                 key={sub.key}
-                className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-zinc-800 dark:text-zinc-200 cursor-pointer"
+                className={`inline-flex items-center gap-1.5 text-[11px] font-semibold text-zinc-800 dark:text-zinc-200 ${
+                  grantable ? 'cursor-pointer' : 'cursor-not-allowed opacity-55'
+                }`}
               >
                 <input
                   type="checkbox"
+                  disabled={!grantable}
                   checked={subChecked}
                   onChange={(e) => onToggleSub(sub.key, e.target.checked)}
                   className="rounded border-zinc-400"

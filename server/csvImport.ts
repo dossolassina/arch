@@ -70,6 +70,26 @@ export function buildCatalogCsvTemplate(entityType: CatalogEntityType): {
   };
 }
 
+export function escapeSafeCsvCell(value: unknown): string {
+  let text = String(value ?? '')
+    .replace(DISALLOWED_CONTROL_CHARS_REGEX, '')
+    .replace(/\r\n|\r|\n/g, ' ')
+    .trim();
+  if (text && FORMULA_PREFIX_REGEX.test(text)) {
+    text = `'${text}`;
+  }
+  if (/[;"\r\n,]/.test(text)) {
+    return `"${text.replace(/"/g, '""')}"`;
+  }
+  return text;
+}
+
+export function buildSafeCsvContent(headers: string[], rows: Array<Array<unknown>>): string {
+  const headerLine = headers.map((h) => escapeSafeCsvCell(h)).join(';');
+  const dataLines = rows.map((row) => row.map((cell) => escapeSafeCsvCell(cell)).join(';'));
+  return `\uFEFF${[headerLine, ...dataLines].join('\r\n')}\r\n`;
+}
+
 function hasBinaryMagicSignature(buf: Buffer): boolean {
   if (buf.length >= 2) {
     // ZIP/XLSX/DOCX (PK), Windows PE (MZ), GZIP, JPEG

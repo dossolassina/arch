@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
-import { History, RefreshCw, RotateCcw, Search } from 'lucide-react';
-import type { AuditCategory, AuditLogRecord, PaginationMeta, ToastItem } from '../types/ged.ts';
+import { Download, History, RefreshCw, RotateCcw, Search } from 'lucide-react';
+import type { AuditCategory, AuditLogRecord, PaginationMeta, ToastItem, UserProfile } from '../types/ged.ts';
 import { api } from '../lib/api.ts';
+import { hasSubPermission } from '../lib/permissions.ts';
 import { PaginationBar } from './PaginationBar.tsx';
 
 interface AdminAuditViewProps {
+  user: UserProfile;
   onToast: (type: ToastItem['type'], message: string) => void;
 }
 
@@ -46,7 +48,7 @@ function formatAuditDateTime(iso: string): string {
   }
 }
 
-export function AdminAuditView({ onToast }: AdminAuditViewProps) {
+export function AdminAuditView({ user, onToast }: AdminAuditViewProps) {
   const [logs, setLogs] = useState<AuditLogRecord[]>([]);
   const [users, setUsers] = useState<Array<{ id: string; username: string; fullName: string }>>([]);
   const [pagination, setPagination] = useState<PaginationMeta>({
@@ -64,6 +66,9 @@ export function AdminAuditView({ onToast }: AdminAuditViewProps) {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(25);
   const [loading, setLoading] = useState(true);
+  const [exportingCsv, setExportingCsv] = useState(false);
+
+  const canExportCsv = hasSubPermission(user, 'download', 'exportCsv');
 
   const loadLogs = useCallback(async () => {
     setLoading(true);
@@ -105,6 +110,33 @@ export function AdminAuditView({ onToast }: AdminAuditViewProps) {
 
   const hasActiveFilters = Boolean(query.trim() || category || userId || dateFrom || dateTo);
 
+  const handleExportCsv = async () => {
+    if (exportingCsv) return;
+    setExportingCsv(true);
+    try {
+      const { blob, filename } = await api.exportAuditLogsCsv({
+        q: query.trim() || undefined,
+        category: category || undefined,
+        userId: userId || undefined,
+        dateFrom: dateFrom || undefined,
+        dateTo: dateTo || undefined,
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename || 'arch-tracabilite.csv';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      onToast('success', 'Export CSV de la traçabilité téléchargé.');
+    } catch (err: any) {
+      onToast('error', err?.message || 'Impossible d’exporter le journal en CSV.');
+    } finally {
+      setExportingCsv(false);
+    }
+  };
+
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-4">
@@ -114,15 +146,28 @@ export function AdminAuditView({ onToast }: AdminAuditViewProps) {
             Administration · Traçabilité
           </h1>
         </div>
-        <button
-          type="button"
-          onClick={loadLogs}
-          disabled={loading}
-          className="inline-flex items-center gap-2 px-3.5 py-2 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-[#161920] text-sm font-semibold text-zinc-900 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-60 cursor-pointer"
-        >
-          <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-          Actualiser
-        </button>
+        <div className="flex items-center gap-2">
+          {canExportCsv && (
+            <button
+              type="button"
+              onClick={handleExportCsv}
+              disabled={exportingCsv}
+              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-md border border-brand bg-brand-soft text-sm font-semibold text-brand hover:opacity-90 disabled:opacity-60 cursor-pointer"
+            >
+              <Download className="w-4 h-4" />
+              <span>{exportingCsv ? 'Export...' : 'Exporter CSV'}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={loadLogs}
+            disabled={loading}
+            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-[#161920] text-sm font-semibold text-zinc-900 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-60 cursor-pointer"
+          >
+            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+            Actualiser
+          </button>
+        </div>
       </div>
 
       {/* Filters bar */}

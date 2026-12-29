@@ -247,6 +247,8 @@ export const api = {
     }),
   downloadCatalogCsvTemplate: (entityType: CatalogEntityType) =>
     fetchAuthenticatedBlob(`/api/catalog-entities/csv-template?type=${encodeURIComponent(entityType)}`),
+  exportCatalogCsv: (entityType: CatalogEntityType) =>
+    fetchAuthenticatedBlob(`/api/catalog-entities/export-csv?type=${encodeURIComponent(entityType)}`),
   importCatalogCsv: (entityType: CatalogEntityType, file: File) => {
     const form = new FormData();
     form.append('entityType', entityType);
@@ -326,6 +328,17 @@ export const api = {
     return apiRequest<{ documents: DocumentRecord[]; pagination: PaginationMeta }>(
       `/api/documents${qs ? `?${qs}` : ''}`
     );
+  },
+
+  exportDocumentsCsv: (filters: Partial<SearchFilters>) => {
+    const params = new URLSearchParams();
+    Object.entries(filters).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== '' && k !== 'page' && k !== 'pageSize') {
+        params.set(k, String(v));
+      }
+    });
+    const qs = params.toString();
+    return fetchAuthenticatedBlob(`/api/documents/export-csv${qs ? `?${qs}` : ''}`);
   },
 
   uploadDocuments: (payload: {
@@ -458,6 +471,39 @@ export const api = {
       brand: BrandSettings;
     }>(`/api/share/public/${encodeURIComponent(token)}`),
 
+  // Super Admin: Super Administrator accounts
+  getSuperAdmins: () => apiRequest<{ users: UserProfile[] }>('/api/super-admin/users'),
+
+  createSuperAdmin: (payload: {
+    username: string;
+    fullName: string;
+    roleLabel?: string;
+    password: string;
+    isActive?: boolean;
+  }) =>
+    apiRequest<{ user: UserProfile }>('/api/super-admin/users', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateSuperAdmin: (
+    id: string,
+    payload: Partial<{
+      username: string;
+      fullName: string;
+      roleLabel: string;
+      password: string;
+      isActive: boolean;
+    }>
+  ) =>
+    apiRequest<{ user: UserProfile }>(`/api/super-admin/users/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteSuperAdmin: (id: string) =>
+    apiRequest<{ ok: boolean }>(`/api/super-admin/users/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
   // Admin: Users
   getUsers: () => apiRequest<{ users: UserProfile[] }>('/api/admin/users'),
 
@@ -557,6 +603,23 @@ export const api = {
       users: Array<{ id: string; username: string; fullName: string }>;
       pagination: PaginationMeta;
     }>(`/api/admin/audit-logs${qs ? `?${qs}` : ''}`);
+  },
+
+  exportAuditLogsCsv: (filters: {
+    q?: string;
+    category?: '' | AuditCategory;
+    userId?: string;
+    dateFrom?: string;
+    dateTo?: string;
+  }) => {
+    const params = new URLSearchParams();
+    Object.entries(filters).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== '') {
+        params.set(k, String(v));
+      }
+    });
+    const qs = params.toString();
+    return fetchAuthenticatedBlob(`/api/admin/audit-logs/export-csv${qs ? `?${qs}` : ''}`);
   },
 
   // Admin: Full system data reset

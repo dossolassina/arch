@@ -43,6 +43,7 @@ import {
 import { getBrowserExtensionFiles } from './server/scannerExtension.ts';
 import {
   buildCatalogCsvTemplate,
+  buildSafeCsvContent,
   CSV_MAX_FILE_BYTES,
   parseAssurancesCsv,
   parseCentresCsv,
@@ -953,7 +954,7 @@ function hasSubPermission(
   parent: keyof UserPermissions,
   subKey: keyof UserSubPermissions
 ): boolean {
-  if (user.isAdmin) return true;
+  if (user.isSuperAdmin || user.isAdmin) return true;
   if (!user.permissions[parent]) return false;
   if (!user.permissions.sub) return true;
   return Boolean(user.permissions.sub[subKey]);
@@ -965,7 +966,7 @@ function requirePermission(perm: keyof UserPermissions) {
       res.status(401).json({ error: 'Authentification requise.' });
       return;
     }
-    if (req.user.isAdmin || req.user.permissions[perm]) {
+    if (req.user.isSuperAdmin || req.user.isAdmin || req.user.permissions[perm]) {
       next();
       return;
     }
@@ -988,11 +989,62 @@ function requireSubPermission(parent: keyof UserPermissions, subKey: keyof UserS
 }
 
 function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction): void {
-  if (!req.user?.isAdmin) {
+  if (!req.user?.isAdmin && !req.user?.isSuperAdmin) {
     res.status(403).json({ error: 'Accès réservé aux administrateurs.' });
     return;
   }
   next();
+}
+
+function requireSuperAdmin(req: AuthedRequest, res: Response, next: NextFunction): void {
+  if (!req.user?.isSuperAdmin) {
+    res.status(403).json({ error: 'Accès réservé aux super administrateurs.' });
+    return;
+  }
+  next();
+}
+
+function requireAdminOrSub(subKey: 'adminUsers' | 'adminStructure' | 'adminDocumentTypes' | 'adminAudit') {
+  return (req: AuthedRequest, res: Response, next: NextFunction): void => {
+    if (!req.user) {
+      res.status(401).json({ error: 'Authentification requise.' });
+      return;
+    }
+    if (req.user.isSuperAdmin || req.user.isAdmin || hasSubPermission(req.user, 'manageAdmin', subKey)) {
+      next();
+      return;
+    }
+    res.status(403).json({ error: 'Vous ne disposez pas des droits d’administration requis pour cette action.' });
+  };
+}
+
+function clampPermissionsForDelegatedAdmin(actor: UserProfile, requested: UserPermissions): UserPermissions {
+  if (actor.isSuperAdmin || actor.isAdmin) return requested;
+  const actorPerms = actor.permissions;
+  const actorSub = actorPerms.sub;
+  const reqSub = requested.sub;
+  const clampedSub: Record<string, boolean> = {};
+  if (reqSub && actorSub) {
+    for (const key of Object.keys(reqSub) as Array<keyof UserSubPermissions>) {
+      clampedSub[key] = Boolean(reqSub[key]) && Boolean(actorSub[key]);
+    }
+  }
+  return normalizeUserPermissions({
+    read: requested.read && actorPerms.read,
+    uploadScan: requested.uploadScan && actorPerms.uploadScan,
+    download: requested.download && actorPerms.download,
+    share: requested.share && actorPerms.share,
+    print: requested.print && actorPerms.print,
+    moveCopy: requested.moveCopy && actorPerms.moveCopy,
+    trashManage: requested.trashManage && actorPerms.trashManage,
+    manageSites: requested.manageSites && actorPerms.manageSites,
+    manageClassifications: requested.manageClassifications && actorPerms.manageClassifications,
+    managePeriods: requested.managePeriods && actorPerms.managePeriods,
+    manageEntities: requested.manageEntities && actorPerms.manageEntities,
+    manageCatalog: requested.manageCatalog && actorPerms.manageCatalog,
+    manageAdmin: requested.manageAdmin && actorPerms.manageAdmin,
+    sub: clampedSub,
+  });
 }
 
 async function startServer() {
@@ -1598,24 +1650,29 @@ async function startServer() {
       }
     }
 
-    // 8 & 9. Soft-deleted Users & Document Types (Administrators only)
-    if (user.isAdmin) {
+    // 8. Soft-deleted Users (strictly bounded by caller's role level)
+    if (user.isSuperAdmin || user.isAdmin || hasSubPermission(user, 'manageAdmin', 'adminUsers')) {
       const userRows = db
         .prepare('SELECT * FROM users WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC')
         .all() as any[];
       for (const u of userRows) {
+        if (u.is_super_admin && !user.isSuperAdmin) continue;
+        if (u.is_admin && !user.isAdmin && !user.isSuperAdmin) continue;
         items.push({
           key: `user:${u.id}`,
           kind: 'user',
           id: u.id,
           title: `${u.full_name} (@${u.username})`,
-          subtitle: u.role_label || 'Utilisateur',
-          originPath: 'Administration / Utilisateurs',
+          subtitle: u.is_super_admin ? 'Super Administrateur' : u.role_label || 'Utilisateur',
+          originPath: u.is_super_admin ? 'Super Administration / Super Admins' : 'Administration / Utilisateurs',
           deletedAt: u.deleted_at,
           deletedByName: u.deleted_by_name || null,
         });
       }
+    }
 
+    // 9. Soft-deleted Document Types
+    if (user.isSuperAdmin || user.isAdmin || hasSubPermission(user, 'manageAdmin', 'adminDocumentTypes')) {
       const typeRows = db
         .prepare('SELECT * FROM document_types WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC')
         .all() as any[];
@@ -3307,6 +3364,159 @@ async function startServer() {
     });
   });
 
+  // Export filtered documents list as formula-safe CSV
+  app.get(
+    '/api/documents/export-csv',
+    requireAuth,
+    requireSubPermission('read', 'readBrowse'),
+    requireSubPermission('download', 'exportCsv'),
+    (req: AuthedRequest, res) => {
+      const user = req.user!;
+      const conditions: string[] = ['d.deleted_at IS NULL', ACTIVE_HIERARCHY_WHERE];
+      const params: any[] = [];
+
+      const {
+        q,
+        siteId,
+        classificationId,
+        yearId,
+        monthId,
+        companyId,
+        subCompanyId,
+        documentTypeId,
+        format,
+        dateFrom,
+        dateTo,
+        sortBy,
+        sortDir,
+      } = req.query;
+
+      if (typeof siteId === 'string' && siteId) {
+        conditions.push('gc.site_id = ?');
+        params.push(siteId);
+      }
+      if (typeof classificationId === 'string' && classificationId) {
+        conditions.push('gc.id = ?');
+        params.push(classificationId);
+      }
+      if (typeof yearId === 'string' && yearId) {
+        conditions.push('y.id = ?');
+        params.push(yearId);
+      }
+      if (typeof monthId === 'string' && monthId) {
+        conditions.push('m.id = ?');
+        params.push(monthId);
+      }
+      if (typeof companyId === 'string' && companyId) {
+        conditions.push('c.id = ?');
+        params.push(companyId);
+      }
+      if (typeof subCompanyId === 'string' && subCompanyId) {
+        conditions.push('sc.id = ?');
+        params.push(subCompanyId);
+      }
+      if (typeof documentTypeId === 'string' && documentTypeId) {
+        conditions.push('d.document_type_id = ?');
+        params.push(documentTypeId);
+      }
+      if (typeof format === 'string' && ['pdf', 'image', 'text'].includes(format)) {
+        conditions.push('d.format = ?');
+        params.push(format);
+      }
+      if (typeof dateFrom === 'string' && dateFrom) {
+        conditions.push('substr(d.created_at, 1, 10) >= ?');
+        params.push(dateFrom);
+      }
+      const tag = typeof req.query.tag === 'string' ? req.query.tag.trim() : '';
+      if (tag) {
+        conditions.push('lower(d.tags_json) LIKE ?');
+        params.push(`%${tag.toLowerCase()}%`);
+      }
+      if (typeof dateTo === 'string' && dateTo) {
+        conditions.push('substr(d.created_at, 1, 10) <= ?');
+        params.push(dateTo);
+      }
+      if (typeof q === 'string' && q.trim()) {
+        const like = `%${q.trim().toLowerCase()}%`;
+        conditions.push(
+          `(lower(d.title) LIKE ? OR lower(d.original_filename) LIKE ? OR lower(d.notes) LIKE ? OR lower(d.tags_json) LIKE ? OR (gc.classification_type = 'assurance' AND c.name != ? AND lower(c.name) LIKE ?) OR (sc.name != ? AND lower(sc.name) LIKE ?) OR lower(dt.label) LIKE ?)`
+        );
+        params.push(like, like, like, like, INTERNAL_COMPANY_NAME, like, CENTRE_LEAF_GROUP_NAME, like, like);
+      }
+
+      const scopeClause = buildDocumentScopeClause(user, params);
+      let rows: any[] = [];
+      if (scopeClause !== 'EMPTY') {
+        if (scopeClause) conditions.push(scopeClause);
+        const whereClause = `WHERE ${conditions.join(' AND ')}`;
+        const dir = sortDir === 'asc' ? 'ASC' : 'DESC';
+        const orderExpr =
+          sortBy === 'title'
+            ? `lower(d.title) ${dir}, d.created_at DESC`
+            : sortBy === 'type'
+              ? `lower(dt.label) ${dir}, d.created_at DESC`
+              : `d.created_at ${dir}`;
+        rows = db.prepare(`${DOC_SELECT_JOIN} ${whereClause} ORDER BY ${orderExpr} LIMIT 5000`).all(...params) as any[];
+      }
+
+      const csvHeaders = [
+        'Titre',
+        'Fichier',
+        'Type',
+        'Format',
+        'Site',
+        'Classeur',
+        'Année',
+        'Mois',
+        'Assurance',
+        'Groupe / Centre',
+        'Auteur',
+        'Date d’ajout',
+        'Tags',
+        'Notes',
+      ];
+      const csvRows = rows.map((r) => {
+        const doc = mapDocumentRow(r);
+        const isCentreCls = doc.classificationType === 'centre' || doc.companyName === INTERNAL_COMPANY_NAME;
+        return [
+          doc.title,
+          doc.originalFilename,
+          doc.documentTypeLabel,
+          doc.format.toUpperCase(),
+          r.site_name || '',
+          doc.classificationName || '',
+          doc.yearLabel,
+          doc.monthLabel,
+          isCentreCls ? '' : doc.companyName,
+          doc.subCompanyName,
+          doc.authorName,
+          doc.createdAt.slice(0, 19).replace('T', ' '),
+          doc.tags.map((t) => t.name).join(', '),
+          doc.notes,
+        ];
+      });
+
+      const content = buildSafeCsvContent(csvHeaders, csvRows);
+      const stamp = new Date().toISOString().slice(0, 10);
+      recordAuditLog({
+        userId: user.id,
+        username: user.username,
+        userFullName: user.fullName,
+        action: 'document.export_csv',
+        actionLabel: 'Export CSV des documents',
+        category: 'document',
+        targetType: 'document',
+        targetLabel: `${csvRows.length} document(s)`,
+      });
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="documents-arch-${stamp}.csv"`);
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
+      res.send(Buffer.from(content, 'utf8'));
+    }
+  );
+
   // Upload or save scanned documents (STRICTLY inside a sub-company)
   app.post('/api/documents/upload', requireAuth, requirePermission('uploadScan'), (req: AuthedRequest, res) => {
     documentUpload.array('files', 20)(req, res, (err) => {
@@ -4468,8 +4678,8 @@ async function startServer() {
             });
             count++;
           } else if (item.kind === 'document_type') {
-            if (!user.isAdmin) {
-              throw new TrashActionError(403, 'Seul un administrateur peut restaurer une catégorie de document.');
+            if (!user.isAdmin && !user.isSuperAdmin && !hasSubPermission(user, 'manageAdmin', 'adminDocumentTypes')) {
+              throw new TrashActionError(403, 'Vous n’avez pas le droit de restaurer une catégorie de document.');
             }
             const row = db
               .prepare('SELECT id, label FROM document_types WHERE id = ? AND deleted_at IS NOT NULL')
@@ -4643,13 +4853,23 @@ async function startServer() {
             });
             count++;
           } else if (item.kind === 'user') {
-            if (!user.isAdmin) {
-              throw new TrashActionError(403, 'Seul un administrateur peut restaurer un compte utilisateur.');
+            if (!user.isSuperAdmin && !user.isAdmin && !hasSubPermission(user, 'manageAdmin', 'adminUsers')) {
+              throw new TrashActionError(403, 'Vous n’avez pas le droit de restaurer un compte utilisateur.');
             }
             const row = db
-              .prepare('SELECT id, username, full_name FROM users WHERE id = ? AND deleted_at IS NOT NULL')
-              .get(item.id) as { id: string; username: string; full_name: string } | undefined;
+              .prepare(
+                'SELECT id, username, full_name, is_admin, is_super_admin FROM users WHERE id = ? AND deleted_at IS NOT NULL'
+              )
+              .get(item.id) as
+              | { id: string; username: string; full_name: string; is_admin: number; is_super_admin: number }
+              | undefined;
             if (!row) continue;
+            if (row.is_super_admin && !user.isSuperAdmin) {
+              throw new TrashActionError(403, 'Seul un super administrateur peut restaurer un compte super administrateur.');
+            }
+            if (row.is_admin && !user.isAdmin && !user.isSuperAdmin) {
+              throw new TrashActionError(403, 'Seul un administrateur peut restaurer un compte administrateur.');
+            }
             const dup = db
               .prepare('SELECT id FROM users WHERE lower(username) = lower(?) AND deleted_at IS NULL AND id != ?')
               .get(row.username, row.id);
@@ -4724,13 +4944,28 @@ async function startServer() {
     // Pre-validate access & foreign-key safety before mutating files or DB rows
     for (const item of ordered) {
       if (item.kind === 'user') {
-        if (!user.isAdmin) {
-          res.status(403).json({ error: 'Seul un administrateur peut supprimer définitivement un compte utilisateur.' });
+        if (!user.isSuperAdmin && !user.isAdmin && !hasSubPermission(user, 'manageAdmin', 'adminUsers')) {
+          res.status(403).json({ error: 'Vous n’avez pas le droit de supprimer définitivement un compte utilisateur.' });
+          return;
+        }
+        const targetRow = db
+          .prepare('SELECT is_admin, is_super_admin FROM users WHERE id = ? AND deleted_at IS NOT NULL')
+          .get(item.id) as { is_admin: number; is_super_admin: number } | undefined;
+        if (targetRow?.is_super_admin && !user.isSuperAdmin) {
+          res.status(403).json({
+            error: 'Seul un super administrateur peut supprimer définitivement un compte super administrateur.',
+          });
+          return;
+        }
+        if (targetRow?.is_admin && !user.isAdmin && !user.isSuperAdmin) {
+          res.status(403).json({
+            error: 'Seul un administrateur peut supprimer définitivement un compte administrateur.',
+          });
           return;
         }
       } else if (item.kind === 'document_type') {
-        if (!user.isAdmin) {
-          res.status(403).json({ error: 'Seul un administrateur peut supprimer définitivement une catégorie.' });
+        if (!user.isSuperAdmin && !user.isAdmin && !hasSubPermission(user, 'manageAdmin', 'adminDocumentTypes')) {
+          res.status(403).json({ error: 'Vous n’avez pas le droit de supprimer définitivement une catégorie.' });
           return;
         }
         const dtRow = db
@@ -5325,13 +5560,224 @@ async function startServer() {
     res.sendFile(filePath);
   });
 
-  // ADMIN: Users & RBAC management
-  app.get('/api/admin/users', requireAuth, requireAdmin, (_req, res) => {
-    const rows = db.prepare('SELECT * FROM users WHERE deleted_at IS NULL ORDER BY is_admin DESC, created_at ASC').all() as any[];
+  // SUPER ADMIN: Dedicated Super Administrator account management
+  app.get('/api/super-admin/users', requireAuth, requireSuperAdmin, (_req, res) => {
+    const rows = db
+      .prepare('SELECT * FROM users WHERE is_super_admin = 1 AND deleted_at IS NULL ORDER BY created_at ASC')
+      .all() as any[];
     res.json({ users: rows.map(parseUserRow) });
   });
 
-  app.post('/api/admin/users', requireAuth, requireAdmin, (req, res) => {
+  app.post('/api/super-admin/users', requireAuth, requireSuperAdmin, (req: AuthedRequest, res) => {
+    const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+    const fullName = typeof req.body?.fullName === 'string' ? req.body.fullName.trim() : '';
+    const roleLabel =
+      typeof req.body?.roleLabel === 'string' && req.body.roleLabel.trim()
+        ? req.body.roleLabel.trim()
+        : 'Super Administrateur';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const isActive = req.body?.isActive !== false;
+
+    if (username.length < 3 || !/^[a-zA-Z0-9._-]+$/.test(username)) {
+      res.status(400).json({ error: 'Identifiant invalide (minimum 3 caractères alphanumériques).' });
+      return;
+    }
+    if (!fullName) {
+      res.status(400).json({ error: 'Le nom complet est requis.' });
+      return;
+    }
+    if (password.length < 4 || password.length > MAX_PASSWORD_LENGTH) {
+      res.status(400).json({
+        error: `Le mot de passe doit contenir entre 4 et ${MAX_PASSWORD_LENGTH} caractères.`,
+      });
+      return;
+    }
+
+    const dup = db
+      .prepare('SELECT id FROM users WHERE lower(username) = lower(?) AND deleted_at IS NULL')
+      .get(username);
+    if (dup) {
+      res.status(409).json({ error: `L’identifiant « ${username} » est déjà utilisé.` });
+      return;
+    }
+
+    const id = createId('usr_sa');
+    const now = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO users (
+        id, username, full_name, role_label, password_hash, is_admin, is_super_admin, is_active,
+        permissions_json, scope_mode, allowed_site_ids_json, allowed_classification_ids_json,
+        allowed_company_ids_json, allowed_sub_company_ids_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, 1, 1, ?, ?, 'all', '[]', '[]', '[]', '[]', ?)`
+    ).run(id, username, fullName, roleLabel, hashPassword(password), isActive ? 1 : 0, JSON.stringify(ALL_PERMISSIONS), now);
+
+    const created = db.prepare('SELECT * FROM users WHERE id = ?').get(id) as any;
+    recordAuditLog({
+      userId: req.user!.id,
+      username: req.user!.username,
+      userFullName: req.user!.fullName,
+      action: 'super_admin.user_create',
+      actionLabel: 'Création de Super Administrateur',
+      category: 'admin',
+      targetType: 'user',
+      targetId: id,
+      targetLabel: `${fullName} (@${username})`,
+      details: `Rôle : ${roleLabel}`,
+    });
+    res.status(201).json({ user: parseUserRow(created) });
+  });
+
+  app.patch('/api/super-admin/users/:id', requireAuth, requireSuperAdmin, (req: AuthedRequest, res) => {
+    const existing = db
+      .prepare('SELECT * FROM users WHERE id = ? AND is_super_admin = 1 AND deleted_at IS NULL')
+      .get(req.params.id) as any;
+    if (!existing) {
+      res.status(404).json({ error: 'Compte Super Administrateur introuvable.' });
+      return;
+    }
+
+    const isActive = req.body?.isActive !== undefined ? Boolean(req.body.isActive) : Boolean(existing.is_active);
+    if (!isActive) {
+      if (req.user!.id === req.params.id) {
+        res.status(400).json({ error: 'Vous ne pouvez pas désactiver votre propre compte Super Administrateur.' });
+        return;
+      }
+      const otherSupers = (
+        db
+          .prepare(
+            'SELECT COUNT(*) as c FROM users WHERE is_super_admin = 1 AND is_active = 1 AND deleted_at IS NULL AND id != ?'
+          )
+          .get(req.params.id) as any
+      ).c;
+      if (otherSupers === 0) {
+        res.status(400).json({ error: 'Impossible de désactiver le dernier Super Administrateur actif.' });
+        return;
+      }
+    }
+
+    const nextUsername =
+      typeof req.body?.username === 'string' && req.body.username.trim()
+        ? req.body.username.trim()
+        : existing.username;
+    if (nextUsername.length < 3 || !/^[a-zA-Z0-9._-]+$/.test(nextUsername)) {
+      res.status(400).json({ error: 'Identifiant invalide (minimum 3 caractères alphanumériques).' });
+      return;
+    }
+    if (nextUsername.toLowerCase() !== String(existing.username).toLowerCase()) {
+      const dup = db
+        .prepare('SELECT id FROM users WHERE lower(username) = lower(?) AND deleted_at IS NULL AND id != ?')
+        .get(nextUsername, req.params.id);
+      if (dup) {
+        res.status(409).json({ error: `L’identifiant « ${nextUsername} » est déjà utilisé.` });
+        return;
+      }
+    }
+
+    const fullName =
+      typeof req.body?.fullName === 'string' && req.body.fullName.trim() ? req.body.fullName.trim() : existing.full_name;
+    const roleLabel =
+      typeof req.body?.roleLabel === 'string' && req.body.roleLabel.trim()
+        ? req.body.roleLabel.trim()
+        : existing.role_label;
+
+    const newPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (newPassword.length > 0 && (newPassword.length < 4 || newPassword.length > MAX_PASSWORD_LENGTH)) {
+      res.status(400).json({
+        error: `Le mot de passe doit contenir entre 4 et ${MAX_PASSWORD_LENGTH} caractères.`,
+      });
+      return;
+    }
+    const passwordHash = newPassword.length >= 4 ? hashPassword(newPassword) : existing.password_hash;
+
+    db.prepare(
+      `UPDATE users SET
+        username = ?, full_name = ?, role_label = ?, password_hash = ?, is_admin = 1, is_super_admin = 1,
+        is_active = ?, permissions_json = ?, scope_mode = 'all'
+       WHERE id = ?`
+    ).run(nextUsername, fullName, roleLabel, passwordHash, isActive ? 1 : 0, JSON.stringify(ALL_PERMISSIONS), req.params.id);
+
+    if (!isActive) {
+      db.prepare('DELETE FROM sessions WHERE user_id = ?').run(req.params.id);
+    } else if (newPassword.length >= 4) {
+      if (req.user?.id === req.params.id && req.authToken) {
+        db.prepare('DELETE FROM sessions WHERE user_id = ? AND token != ?').run(req.params.id, req.authToken);
+      } else {
+        db.prepare('DELETE FROM sessions WHERE user_id = ?').run(req.params.id);
+      }
+    }
+
+    const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(req.params.id) as any;
+    recordAuditLog({
+      userId: req.user!.id,
+      username: req.user!.username,
+      userFullName: req.user!.fullName,
+      action: 'super_admin.user_update',
+      actionLabel: 'Modification de Super Administrateur',
+      category: 'admin',
+      targetType: 'user',
+      targetId: req.params.id,
+      targetLabel: `${fullName} (@${nextUsername})`,
+      details: `Statut : ${isActive ? 'Actif' : 'Désactivé'} · Rôle : ${roleLabel}`,
+    });
+    res.json({ user: parseUserRow(updated) });
+  });
+
+  app.delete('/api/super-admin/users/:id', requireAuth, requireSuperAdmin, (req: AuthedRequest, res) => {
+    if (req.user!.id === req.params.id) {
+      res.status(400).json({ error: 'Vous ne pouvez pas supprimer votre propre compte connecté.' });
+      return;
+    }
+    const target = db
+      .prepare('SELECT * FROM users WHERE id = ? AND is_super_admin = 1 AND deleted_at IS NULL')
+      .get(req.params.id) as any;
+    if (!target) {
+      res.status(404).json({ error: 'Compte Super Administrateur introuvable.' });
+      return;
+    }
+    const otherSupers = (
+      db
+        .prepare(
+          'SELECT COUNT(*) as c FROM users WHERE is_super_admin = 1 AND is_active = 1 AND deleted_at IS NULL AND id != ?'
+        )
+        .get(req.params.id) as any
+    ).c;
+    if (otherSupers === 0) {
+      res.status(400).json({ error: 'Impossible de supprimer le dernier Super Administrateur actif.' });
+      return;
+    }
+    const now = new Date().toISOString();
+    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(req.params.id);
+    db.prepare('UPDATE users SET deleted_at = ?, deleted_by_name = ?, is_active = 0 WHERE id = ?').run(
+      now,
+      req.user!.fullName,
+      req.params.id
+    );
+    recordAuditLog({
+      userId: req.user!.id,
+      username: req.user!.username,
+      userFullName: req.user!.fullName,
+      action: 'super_admin.user_trash',
+      actionLabel: 'Mise à la corbeille de Super Administrateur',
+      category: 'admin',
+      targetType: 'user',
+      targetId: req.params.id,
+      targetLabel: `${target.full_name} (@${target.username})`,
+    });
+    res.json({ ok: true, retentionDays: TRASH_RETENTION_DAYS });
+  });
+
+  // ADMIN: Users & RBAC management (non-Super-Admin accounts; accessible to Admins and Gestionnaires with adminUsers)
+  app.get('/api/admin/users', requireAuth, requireAdminOrSub('adminUsers'), (_req, res) => {
+    const rows = db
+      .prepare(
+        'SELECT * FROM users WHERE is_super_admin = 0 AND deleted_at IS NULL ORDER BY is_admin DESC, created_at ASC'
+      )
+      .all() as any[];
+    res.json({ users: rows.map(parseUserRow) });
+  });
+
+  app.post('/api/admin/users', requireAuth, requireAdminOrSub('adminUsers'), (req: AuthedRequest, res) => {
+    const actor = req.user!;
     const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
     const fullName = typeof req.body?.fullName === 'string' ? req.body.fullName.trim() : '';
     const roleLabel =
@@ -5339,21 +5785,41 @@ async function startServer() {
         ? req.body.roleLabel.trim()
         : 'Collaborateur';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    const isAdmin = Boolean(req.body?.isAdmin);
+    const requestedIsAdmin = Boolean(req.body?.isAdmin);
+    if (requestedIsAdmin && !actor.isAdmin && !actor.isSuperAdmin) {
+      res.status(403).json({ error: 'Seul un administrateur peut créer un compte administrateur.' });
+      return;
+    }
+    const isAdmin = requestedIsAdmin && (actor.isAdmin || actor.isSuperAdmin);
     const isActive = req.body?.isActive !== false;
-    const scopeMode = !isAdmin && req.body?.scopeMode === 'restricted' ? 'restricted' : 'all';
-    const allowedSiteIds = Array.isArray(req.body?.allowedSiteIds)
+    let scopeMode: 'all' | 'restricted' = !isAdmin && req.body?.scopeMode === 'restricted' ? 'restricted' : 'all';
+    let allowedSiteIds = Array.isArray(req.body?.allowedSiteIds)
       ? req.body.allowedSiteIds.filter((v: unknown): v is string => typeof v === 'string')
       : [];
-    const allowedClassificationIds = Array.isArray(req.body?.allowedClassificationIds)
+    let allowedClassificationIds = Array.isArray(req.body?.allowedClassificationIds)
       ? req.body.allowedClassificationIds.filter((v: unknown): v is string => typeof v === 'string')
       : [];
-    const allowedCompanyIds = Array.isArray(req.body?.allowedCompanyIds)
+    let allowedCompanyIds = Array.isArray(req.body?.allowedCompanyIds)
       ? req.body.allowedCompanyIds.filter((v: unknown): v is string => typeof v === 'string')
       : [];
-    const allowedSubCompanyIds = Array.isArray(req.body?.allowedSubCompanyIds)
+    let allowedSubCompanyIds = Array.isArray(req.body?.allowedSubCompanyIds)
       ? req.body.allowedSubCompanyIds.filter((v: unknown): v is string => typeof v === 'string')
       : [];
+
+    if (!actor.isAdmin && !actor.isSuperAdmin && actor.scopeMode === 'restricted') {
+      scopeMode = 'restricted';
+      const actorSiteSet = new Set(actor.allowedSiteIds);
+      const actorClsSet = new Set(actor.allowedClassificationIds);
+      const actorCompSet = new Set(actor.allowedCompanyIds);
+      const actorSubSet = new Set(actor.allowedSubCompanyIds);
+      allowedSiteIds =
+        allowedSiteIds.length > 0
+          ? allowedSiteIds.filter((id: string) => actorSiteSet.has(id))
+          : [...actor.allowedSiteIds];
+      allowedClassificationIds = allowedClassificationIds.filter((id: string) => actorClsSet.has(id));
+      allowedCompanyIds = allowedCompanyIds.filter((id: string) => actorCompSet.has(id));
+      allowedSubCompanyIds = allowedSubCompanyIds.filter((id: string) => actorSubSet.has(id));
+    }
 
     if (username.length < 3 || !/^[a-zA-Z0-9._-]+$/.test(username)) {
       res.status(400).json({ error: 'Identifiant invalide (minimum 3 caractères alphanumériques).' });
@@ -5376,19 +5842,20 @@ async function startServer() {
       return;
     }
 
+    const rawNormalized = isAdmin ? { ...ALL_PERMISSIONS } : normalizeUserPermissions(req.body?.permissions || {});
     const permissions: UserPermissions = isAdmin
       ? { ...ALL_PERMISSIONS }
-      : normalizeUserPermissions(req.body?.permissions || {});
+      : clampPermissionsForDelegatedAdmin(actor, rawNormalized);
 
     const id = createId('usr');
     const now = new Date().toISOString();
 
     db.prepare(
       `INSERT INTO users (
-        id, username, full_name, role_label, password_hash, is_admin, is_active,
+        id, username, full_name, role_label, password_hash, is_admin, is_super_admin, is_active,
         permissions_json, scope_mode, allowed_site_ids_json, allowed_classification_ids_json,
         allowed_company_ids_json, allowed_sub_company_ids_json, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       id,
       username,
@@ -5408,9 +5875,9 @@ async function startServer() {
 
     const created = db.prepare('SELECT * FROM users WHERE id = ?').get(id) as any;
     recordAuditLog({
-      userId: (req as AuthedRequest).user!.id,
-      username: (req as AuthedRequest).user!.username,
-      userFullName: (req as AuthedRequest).user!.fullName,
+      userId: actor.id,
+      username: actor.username,
+      userFullName: actor.fullName,
       action: 'admin.user_create',
       actionLabel: 'Création d’utilisateur',
       category: 'admin',
@@ -5422,17 +5889,34 @@ async function startServer() {
     res.status(201).json({ user: parseUserRow(created) });
   });
 
-  app.patch('/api/admin/users/:id', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  app.patch('/api/admin/users/:id', requireAuth, requireAdminOrSub('adminUsers'), (req: AuthedRequest, res) => {
+    const actor = req.user!;
     const existing = db.prepare('SELECT * FROM users WHERE id = ? AND deleted_at IS NULL').get(req.params.id) as any;
     if (!existing) {
       res.status(404).json({ error: 'Utilisateur introuvable.' });
       return;
     }
+    if (existing.is_super_admin) {
+      res.status(403).json({
+        error: 'Les comptes Super Administrateur doivent être gérés depuis le menu Super Administration.',
+      });
+      return;
+    }
+    if (existing.is_admin && !actor.isAdmin && !actor.isSuperAdmin) {
+      res.status(403).json({ error: 'Seul un administrateur peut modifier un compte administrateur.' });
+      return;
+    }
 
-    const isAdmin = req.body?.isAdmin !== undefined ? Boolean(req.body.isAdmin) : Boolean(existing.is_admin);
+    const requestedIsAdmin =
+      req.body?.isAdmin !== undefined ? Boolean(req.body.isAdmin) : Boolean(existing.is_admin);
+    if (requestedIsAdmin && !actor.isAdmin && !actor.isSuperAdmin) {
+      res.status(403).json({ error: 'Seul un administrateur peut attribuer le rôle administrateur.' });
+      return;
+    }
+    const isAdmin = requestedIsAdmin && (actor.isAdmin || actor.isSuperAdmin);
     const isActive = req.body?.isActive !== undefined ? Boolean(req.body.isActive) : Boolean(existing.is_active);
 
-    // Prevent removing admin/active status from the last active administrator
+    // Prevent removing admin/active status from the last active administrator (including super admins)
     if (Boolean(existing.is_admin) && (!isAdmin || !isActive)) {
       const otherAdmins = (
         db
@@ -5469,23 +5953,41 @@ async function startServer() {
       typeof req.body?.roleLabel === 'string' && req.body.roleLabel.trim()
         ? req.body.roleLabel.trim()
         : existing.role_label;
-    const scopeMode = !isAdmin && req.body?.scopeMode === 'restricted' ? 'restricted' : 'all';
-    const allowedSiteIds = Array.isArray(req.body?.allowedSiteIds)
+    let scopeMode: 'all' | 'restricted' = !isAdmin && req.body?.scopeMode === 'restricted' ? 'restricted' : 'all';
+    let allowedSiteIds = Array.isArray(req.body?.allowedSiteIds)
       ? req.body.allowedSiteIds.filter((v: unknown): v is string => typeof v === 'string')
       : safeJsonArray(existing.allowed_site_ids_json);
-    const allowedClassificationIds = Array.isArray(req.body?.allowedClassificationIds)
+    let allowedClassificationIds = Array.isArray(req.body?.allowedClassificationIds)
       ? req.body.allowedClassificationIds.filter((v: unknown): v is string => typeof v === 'string')
       : safeJsonArray(existing.allowed_classification_ids_json);
-    const allowedCompanyIds = Array.isArray(req.body?.allowedCompanyIds)
+    let allowedCompanyIds = Array.isArray(req.body?.allowedCompanyIds)
       ? req.body.allowedCompanyIds.filter((v: unknown): v is string => typeof v === 'string')
       : safeJsonArray(existing.allowed_company_ids_json);
-    const allowedSubCompanyIds = Array.isArray(req.body?.allowedSubCompanyIds)
+    let allowedSubCompanyIds = Array.isArray(req.body?.allowedSubCompanyIds)
       ? req.body.allowedSubCompanyIds.filter((v: unknown): v is string => typeof v === 'string')
       : safeJsonArray(existing.allowed_sub_company_ids_json);
 
-    const permissions: UserPermissions = isAdmin
+    if (!actor.isAdmin && !actor.isSuperAdmin && actor.scopeMode === 'restricted') {
+      scopeMode = 'restricted';
+      const actorSiteSet = new Set(actor.allowedSiteIds);
+      const actorClsSet = new Set(actor.allowedClassificationIds);
+      const actorCompSet = new Set(actor.allowedCompanyIds);
+      const actorSubSet = new Set(actor.allowedSubCompanyIds);
+      allowedSiteIds =
+        allowedSiteIds.length > 0
+          ? allowedSiteIds.filter((id: string) => actorSiteSet.has(id))
+          : [...actor.allowedSiteIds];
+      allowedClassificationIds = allowedClassificationIds.filter((id: string) => actorClsSet.has(id));
+      allowedCompanyIds = allowedCompanyIds.filter((id: string) => actorCompSet.has(id));
+      allowedSubCompanyIds = allowedSubCompanyIds.filter((id: string) => actorSubSet.has(id));
+    }
+
+    const rawNormalized = isAdmin
       ? { ...ALL_PERMISSIONS }
       : normalizeUserPermissions(req.body?.permissions || parseUserRow(existing).permissions);
+    const permissions: UserPermissions = isAdmin
+      ? { ...ALL_PERMISSIONS }
+      : clampPermissionsForDelegatedAdmin(actor, rawNormalized);
 
     const newPassword = typeof req.body?.password === 'string' ? req.body.password : '';
     if (newPassword.length > 0 && (newPassword.length < 4 || newPassword.length > MAX_PASSWORD_LENGTH)) {
@@ -5521,7 +6023,7 @@ async function startServer() {
     if (!isActive) {
       db.prepare('DELETE FROM sessions WHERE user_id = ?').run(req.params.id);
     } else if (newPassword.length >= 4) {
-      if (req.user?.id === req.params.id && req.authToken) {
+      if (actor.id === req.params.id && req.authToken) {
         db.prepare('DELETE FROM sessions WHERE user_id = ? AND token != ?').run(req.params.id, req.authToken);
       } else {
         db.prepare('DELETE FROM sessions WHERE user_id = ?').run(req.params.id);
@@ -5530,9 +6032,9 @@ async function startServer() {
 
     const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(req.params.id) as any;
     recordAuditLog({
-      userId: req.user!.id,
-      username: req.user!.username,
-      userFullName: req.user!.fullName,
+      userId: actor.id,
+      username: actor.username,
+      userFullName: actor.fullName,
       action: 'admin.user_update',
       actionLabel: 'Modification d’utilisateur',
       category: 'admin',
@@ -5544,14 +6046,25 @@ async function startServer() {
     res.json({ user: parseUserRow(updated) });
   });
 
-  app.delete('/api/admin/users/:id', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
-    if (req.user!.id === req.params.id) {
+  app.delete('/api/admin/users/:id', requireAuth, requireAdminOrSub('adminUsers'), (req: AuthedRequest, res) => {
+    const actor = req.user!;
+    if (actor.id === req.params.id) {
       res.status(400).json({ error: 'Vous ne pouvez pas supprimer votre propre compte connecté.' });
       return;
     }
     const target = db.prepare('SELECT * FROM users WHERE id = ? AND deleted_at IS NULL').get(req.params.id) as any;
     if (!target) {
       res.status(404).json({ error: 'Utilisateur introuvable.' });
+      return;
+    }
+    if (target.is_super_admin) {
+      res.status(403).json({
+        error: 'Les comptes Super Administrateur doivent être gérés depuis le menu Super Administration.',
+      });
+      return;
+    }
+    if (target.is_admin && !actor.isAdmin && !actor.isSuperAdmin) {
+      res.status(403).json({ error: 'Seul un administrateur peut supprimer un compte administrateur.' });
       return;
     }
     if (target.is_admin) {
@@ -5569,13 +6082,13 @@ async function startServer() {
     db.prepare('DELETE FROM sessions WHERE user_id = ?').run(req.params.id);
     db.prepare('UPDATE users SET deleted_at = ?, deleted_by_name = ?, is_active = 0 WHERE id = ?').run(
       now,
-      req.user!.fullName,
+      actor.fullName,
       req.params.id
     );
     recordAuditLog({
-      userId: req.user!.id,
-      username: req.user!.username,
-      userFullName: req.user!.fullName,
+      userId: actor.id,
+      username: actor.username,
+      userFullName: actor.fullName,
       action: 'admin.user_trash',
       actionLabel: 'Mise à la corbeille d’utilisateur',
       category: 'admin',
@@ -5660,7 +6173,7 @@ async function startServer() {
     return out;
   }
 
-  app.post('/api/admin/reset/challenge', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  app.post('/api/admin/reset/challenge', requireAuth, requireSuperAdmin, (req: AuthedRequest, res) => {
     const now = Date.now();
     pruneExpiredResetChallenges(now);
     const code = generateResetCode();
@@ -5669,12 +6182,12 @@ async function startServer() {
     res.json({ code, expiresAt: new Date(expiresAt).toISOString() });
   });
 
-  app.post('/api/admin/reset/cancel', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  app.post('/api/admin/reset/cancel', requireAuth, requireSuperAdmin, (req: AuthedRequest, res) => {
     deleteResetChallenge(req.user!.id);
     res.json({ ok: true });
   });
 
-  app.post('/api/admin/reset', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  app.post('/api/admin/reset', requireAuth, requireSuperAdmin, (req: AuthedRequest, res) => {
     const userId = req.user!.id;
     const challenge = readResetChallenge(userId);
     const submitted = typeof req.body?.code === 'string' ? req.body.code.trim().toUpperCase() : '';
@@ -5725,8 +6238,8 @@ async function startServer() {
     });
   });
 
-  // ADMIN: White-label customization
-  app.put('/api/admin/brand', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  // SUPER ADMIN: White-label identity & appearance customization
+  app.put('/api/admin/brand', requireAuth, requireSuperAdmin, (req: AuthedRequest, res) => {
     const current = getBrandSettings();
     const appName =
       typeof req.body?.appName === 'string' && req.body.appName.trim() ? req.body.appName.trim().slice(0, 60) : current.appName;
@@ -5760,7 +6273,7 @@ async function startServer() {
     res.json({ brand: getBrandSettings() });
   });
 
-  app.post('/api/admin/brand/upload', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  app.post('/api/admin/brand/upload', requireAuth, requireSuperAdmin, (req: AuthedRequest, res) => {
     brandUpload.single('file')(req, res, (err) => {
       if (err) {
         res.status(400).json({ error: err.message || 'Erreur lors du téléversement du média.' });
@@ -5831,7 +6344,7 @@ async function startServer() {
     });
   });
 
-  app.delete('/api/admin/brand/asset/:kind', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  app.delete('/api/admin/brand/asset/:kind', requireAuth, requireSuperAdmin, (req: AuthedRequest, res) => {
     const rawKind = req.params.kind;
     if (rawKind !== 'logo' && rawKind !== 'favicon') {
       res.status(400).json({ error: 'Type de média invalide (logo ou favicon requis).' });
@@ -5866,7 +6379,7 @@ async function startServer() {
   });
 
   // ADMIN: Customizable document types
-  app.post('/api/admin/document-types', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  app.post('/api/admin/document-types', requireAuth, requireAdminOrSub('adminDocumentTypes'), (req: AuthedRequest, res) => {
     const label = typeof req.body?.label === 'string' ? req.body.label.trim() : '';
     const color = isValidHexColor(req.body?.color) ? req.body.color : '#1D4ED8';
     if (label.length < 2) {
@@ -5903,7 +6416,7 @@ async function startServer() {
     res.status(201).json({ documentTypes: getDocumentTypes() });
   });
 
-  app.patch('/api/admin/document-types/:id', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  app.patch('/api/admin/document-types/:id', requireAuth, requireAdminOrSub('adminDocumentTypes'), (req: AuthedRequest, res) => {
     const existing = db
       .prepare('SELECT id FROM document_types WHERE id = ? AND deleted_at IS NULL')
       .get(req.params.id);
@@ -5943,7 +6456,7 @@ async function startServer() {
     res.json({ documentTypes: getDocumentTypes() });
   });
 
-  app.delete('/api/admin/document-types/:id', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  app.delete('/api/admin/document-types/:id', requireAuth, requireAdminOrSub('adminDocumentTypes'), (req: AuthedRequest, res) => {
     const existing = db
       .prepare('SELECT label FROM document_types WHERE id = ? AND deleted_at IS NULL')
       .get(req.params.id) as { label: string } | undefined;
@@ -5998,7 +6511,7 @@ async function startServer() {
   });
 
   // ADMIN: User activity audit trail (Traçabilité) with server-side pagination & filters
-  app.get('/api/admin/audit-logs', requireAuth, requireAdmin, (req, res) => {
+  app.get('/api/admin/audit-logs', requireAuth, requireAdminOrSub('adminAudit'), (req, res) => {
     const conditions: string[] = [];
     const params: any[] = [];
 
@@ -6068,6 +6581,78 @@ async function startServer() {
       pagination: { page, pageSize, total, totalPages },
     });
   });
+
+  // ADMIN: Export audit logs as formula-safe CSV
+  app.get(
+    '/api/admin/audit-logs/export-csv',
+    requireAuth,
+    requireAdminOrSub('adminAudit'),
+    requireSubPermission('download', 'exportCsv'),
+    (req: AuthedRequest, res) => {
+      const conditions: string[] = [];
+      const params: any[] = [];
+      const { q, category, userId, dateFrom, dateTo } = req.query;
+
+      if (typeof category === 'string' && ['auth', 'document', 'structure', 'share', 'admin'].includes(category)) {
+        conditions.push('category = ?');
+        params.push(category);
+      }
+      if (typeof userId === 'string' && userId.trim()) {
+        conditions.push('user_id = ?');
+        params.push(userId.trim());
+      }
+      if (typeof dateFrom === 'string' && dateFrom) {
+        conditions.push('substr(created_at, 1, 10) >= ?');
+        params.push(dateFrom);
+      }
+      if (typeof dateTo === 'string' && dateTo) {
+        conditions.push('substr(created_at, 1, 10) <= ?');
+        params.push(dateTo);
+      }
+      if (typeof q === 'string' && q.trim()) {
+        const like = `%${q.trim().toLowerCase()}%`;
+        conditions.push(
+          '(lower(user_full_name) LIKE ? OR lower(username) LIKE ? OR lower(action_label) LIKE ? OR lower(target_label) LIKE ? OR lower(details) LIKE ?)'
+        );
+        params.push(like, like, like, like, like);
+      }
+
+      const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+      const rows = db
+        .prepare(`SELECT * FROM audit_logs ${whereClause} ORDER BY created_at DESC LIMIT 5000`)
+        .all(...params) as any[];
+
+      const csvHeaders = ['Date et heure', 'Utilisateur', 'Identifiant', 'Catégorie', 'Action', 'Cible', 'Détails'];
+      const csvRows = rows.map((r) => [
+        String(r.created_at || '').slice(0, 19).replace('T', ' '),
+        r.user_full_name || '',
+        r.username || '',
+        r.category || '',
+        r.action_label || '',
+        r.target_label || '',
+        r.details || '',
+      ]);
+
+      const content = buildSafeCsvContent(csvHeaders, csvRows);
+      const stamp = new Date().toISOString().slice(0, 10);
+      recordAuditLog({
+        userId: req.user!.id,
+        username: req.user!.username,
+        userFullName: req.user!.fullName,
+        action: 'admin.audit_export_csv',
+        actionLabel: 'Export CSV de la traçabilité',
+        category: 'admin',
+        targetType: 'audit_logs',
+        targetLabel: `${csvRows.length} événement(s)`,
+      });
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="tracabilite-arch-${stamp}.csv"`);
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
+      res.send(Buffer.from(content, 'utf8'));
+    }
+  );
 
   // Catalog: Assurances & Centres master directory + Assurance groups + multi-month linking
   app.get('/api/catalog-entities', requireAuth, (req: AuthedRequest, res) => {
@@ -6268,7 +6853,7 @@ async function startServer() {
   app.get(
     '/api/catalog-entities/csv-template',
     requireAuth,
-    requireSubPermission('manageCatalog', 'catalogManage'),
+    requireSubPermission('manageCatalog', 'catalogImportCsv'),
     (req: AuthedRequest, res) => {
       const entityType: CatalogEntityType = req.query.type === 'centre' ? 'centre' : 'assurance';
       const template = buildCatalogCsvTemplate(entityType);
@@ -6281,11 +6866,91 @@ async function startServer() {
     }
   );
 
+  // Export Assurances & Groupes or Centres & Cliniques as formula-safe CSV
+  app.get(
+    '/api/catalog-entities/export-csv',
+    requireAuth,
+    requireSubPermission('manageCatalog', 'catalogExportCsv'),
+    (req: AuthedRequest, res) => {
+      const entityType: CatalogEntityType = req.query.type === 'centre' ? 'centre' : 'assurance';
+      const stamp = new Date().toISOString().slice(0, 10);
+
+      if (entityType === 'centre') {
+        const rows = db
+          .prepare("SELECT name, notes FROM entity_catalog WHERE entity_type = 'centre' AND deleted_at IS NULL ORDER BY lower(name) ASC")
+          .all() as Array<{ name: string; notes: string }>;
+        const content = buildSafeCsvContent(
+          ['centre', 'notes'],
+          rows.map((r) => [r.name, r.notes || ''])
+        );
+        recordAuditLog({
+          userId: req.user!.id,
+          username: req.user!.username,
+          userFullName: req.user!.fullName,
+          action: 'catalog.csv_export',
+          actionLabel: 'Export CSV des centres',
+          category: 'structure',
+          targetType: 'catalog_entity',
+          targetLabel: `${rows.length} centre(s)`,
+        });
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="centres-cliniques-${stamp}.csv"`);
+        res.setHeader('Cache-Control', 'private, no-store');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
+        res.send(Buffer.from(content, 'utf8'));
+        return;
+      }
+
+      const assurances = db
+        .prepare("SELECT id, name, notes FROM entity_catalog WHERE entity_type = 'assurance' AND deleted_at IS NULL ORDER BY lower(name) ASC")
+        .all() as Array<{ id: string; name: string; notes: string }>;
+      const groupRows = db
+        .prepare('SELECT catalog_entity_id, name, notes FROM entity_catalog_groups WHERE deleted_at IS NULL ORDER BY lower(name) ASC')
+        .all() as Array<{ catalog_entity_id: string; name: string; notes: string }>;
+      const groupsByAssurance = new Map<string, Array<{ name: string; notes: string }>>();
+      for (const g of groupRows) {
+        const list = groupsByAssurance.get(g.catalog_entity_id) || [];
+        list.push({ name: g.name, notes: g.notes || '' });
+        groupsByAssurance.set(g.catalog_entity_id, list);
+      }
+
+      const csvRows: Array<Array<string>> = [];
+      for (const ass of assurances) {
+        const groups = groupsByAssurance.get(ass.id) || [];
+        if (groups.length === 0) {
+          csvRows.push([ass.name, ass.notes || '', '', '']);
+        } else {
+          for (const g of groups) {
+            csvRows.push([ass.name, ass.notes || '', g.name, g.notes]);
+          }
+        }
+      }
+      const content = buildSafeCsvContent(['assurance', 'notes_assurance', 'groupe', 'notes_groupe'], csvRows);
+      recordAuditLog({
+        userId: req.user!.id,
+        username: req.user!.username,
+        userFullName: req.user!.fullName,
+        action: 'catalog.csv_export',
+        actionLabel: 'Export CSV des assurances & groupes',
+        category: 'structure',
+        targetType: 'catalog_entity',
+        targetLabel: `${assurances.length} assurance(s)`,
+      });
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="assurances-groupes-${stamp}.csv"`);
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
+      res.send(Buffer.from(content, 'utf8'));
+    }
+  );
+
   // Hardened CSV import for Assurances & Groupes and Centres & Cliniques
   app.post(
     '/api/catalog-entities/import-csv',
     requireAuth,
-    requireSubPermission('manageCatalog', 'catalogManage'),
+    requireSubPermission('manageCatalog', 'catalogImportCsv'),
     (req: AuthedRequest, res) => {
       csvUpload.single('file')(req, res, (uploadErr) => {
         if (uploadErr) {

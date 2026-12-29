@@ -61,6 +61,7 @@ export function SearchView({
     totalPages: 1,
   });
   const [loading, setLoading] = useState(false);
+  const [exportingCsv, setExportingCsv] = useState(false);
 
   // Reset to page 1 when filters or query change
   useEffect(() => {
@@ -207,22 +208,58 @@ export function SearchView({
   };
 
   const canDownload = hasSubPermission(user, 'download', 'downloadFiles');
+  const canExportCsv =
+    hasSubPermission(user, 'download', 'exportCsv') && hasSubPermission(user, 'read', 'readBrowse');
   const canPreview = hasSubPermission(user, 'read', 'readPreview');
+
+  const handleExportCsv = async () => {
+    if (exportingCsv) return;
+    setExportingCsv(true);
+    try {
+      const { blob, filename } = await api.exportDocumentsCsv({ ...filters, q: globalQuery });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename || 'arch-documents.csv';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      onToast('success', 'Export CSV des documents téléchargé.');
+    } catch (err: any) {
+      onToast('error', err?.message || 'Impossible d’exporter les résultats en CSV.');
+    } finally {
+      setExportingCsv(false);
+    }
+  };
 
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <h1 className="font-display text-2xl font-bold text-zinc-950 dark:text-zinc-50 tracking-tight">
-          Recherche & Filtres combinés
+          Recherche &amp; Filtres combinés
         </h1>
-        <button
-          type="button"
-          onClick={resetAll}
-          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md text-xs font-semibold border border-zinc-400 dark:border-zinc-600 text-zinc-900 dark:text-zinc-100 bg-white dark:bg-[#161920] hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer self-start sm:self-auto"
-        >
-          <RotateCcw className="w-3.5 h-3.5" />
-          <span>Réinitialiser les filtres</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          {canExportCsv && (
+            <button
+              type="button"
+              disabled={exportingCsv}
+              onClick={handleExportCsv}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md text-xs font-semibold border border-brand text-brand bg-brand-soft hover:opacity-90 disabled:opacity-50 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>{exportingCsv ? 'Export...' : 'Exporter CSV'}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={resetAll}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md text-xs font-semibold border border-zinc-400 dark:border-zinc-600 text-zinc-900 dark:text-zinc-100 bg-white dark:bg-[#161920] hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>Réinitialiser les filtres</span>
+          </button>
+        </div>
       </div>
 
       {/* Combinable filter matrix */}

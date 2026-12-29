@@ -9,6 +9,7 @@ import {
   Palette,
   Power,
   RotateCcw,
+  ShieldCheck,
   Sun,
   Trash2,
   X,
@@ -31,7 +32,12 @@ import type {
 import { api, setAuthToken, setUnauthorizedHandler } from './lib/api.ts';
 import { exportFullTreeZip } from './lib/documentActions.ts';
 import { formatFooterLegalText, getSuggestedNextYear, TRASH_RETENTION_DAYS } from './lib/format.ts';
-import { hasSubPermission } from './lib/permissions.ts';
+import {
+  canAccessAdminAudit,
+  canAccessAdminStructure,
+  canAccessAdminUsers,
+  hasSubPermission,
+} from './lib/permissions.ts';
 import { applyWhiteLabelTheme } from './lib/theme.ts';
 import { LoginView } from './components/LoginView.tsx';
 import { SidebarTree, type ActiveNavView } from './components/SidebarTree.tsx';
@@ -43,6 +49,7 @@ import { TrashView } from './components/TrashView.tsx';
 import { AdminUsersView } from './components/AdminUsersView.tsx';
 import { AdminBrandView } from './components/AdminBrandView.tsx';
 import { AdminAuditView } from './components/AdminAuditView.tsx';
+import { SuperAdminView } from './components/SuperAdminView.tsx';
 import { DocumentPreviewModal } from './components/DocumentPreviewModal.tsx';
 import { UploadModal } from './components/UploadModal.tsx';
 import { CameraScannerModal } from './components/CameraScannerModal.tsx';
@@ -726,16 +733,37 @@ function ArchApp() {
                         {user.roleLabel} · @{user.username}
                       </p>
                     </div>
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={handleLogout}
-                      title="Déconnexion"
-                      aria-label="Se déconnecter"
-                      className="h-9 w-9 shrink-0 inline-flex items-center justify-center rounded-md text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer"
-                    >
-                      <Power className="w-4 h-4" />
-                    </button>
+                    <div className="flex items-center gap-1 shrink-0">
+                      {user.isSuperAdmin && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setUserMenuOpen(false);
+                            setActiveView({ kind: 'super_admin_users' });
+                          }}
+                          title="Super Administration"
+                          aria-label="Super Administration"
+                          className={`h-9 w-9 shrink-0 inline-flex items-center justify-center rounded-md transition-colors cursor-pointer ${
+                            activeView.kind === 'super_admin_users' || activeView.kind === 'super_admin_brand'
+                              ? 'bg-brand-soft text-brand'
+                              : 'text-brand hover:bg-brand-soft/70'
+                          }`}
+                        >
+                          <ShieldCheck className="w-4 h-4" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={handleLogout}
+                        title="Déconnexion"
+                        aria-label="Se déconnecter"
+                        className="h-9 w-9 shrink-0 inline-flex items-center justify-center rounded-md text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer"
+                      >
+                        <Power className="w-4 h-4" />
+                      </button>
+                    </div>
                   </div>
 
                   {/* Palette de couleurs de personnalisation */}
@@ -963,7 +991,7 @@ function ArchApp() {
             />
           )}
 
-          {activeView.kind === 'admin_users' && user.isAdmin && (
+          {activeView.kind === 'admin_users' && canAccessAdminUsers(user) && (
             <AdminUsersView
               currentUser={user}
               sites={sites}
@@ -973,39 +1001,61 @@ function ArchApp() {
             />
           )}
 
-          {activeView.kind === 'admin_brand' && user.isAdmin && (
+          {activeView.kind === 'admin_brand' && canAccessAdminStructure(user) && (
             <AdminBrandView
-              brand={effectiveBrand}
+              user={user}
               documentTypes={documentTypes}
               sites={sites}
               classifications={classifications}
               tree={tree}
-              onBrandUpdated={(next) => {
-                setBrand(next);
-                setLocalThemeOverride(null);
-              }}
               onDocumentTypesUpdated={(types) => {
                 setDocumentTypes(types);
                 refreshWorkspace();
               }}
               onStructureUpdated={refreshWorkspace}
-              onSystemReset={() => {
-                setSites([]);
-                setClassifications([]);
-                setTree([]);
-                setCatalogEntities([]);
-                setClipboard(null);
-                setUser((prev) =>
-                  prev
-                    ? { ...prev, preferredPrimaryColor: null, preferredSecondaryColor: null }
-                    : prev
-                );
-              }}
               onToast={addToast}
             />
           )}
 
-          {activeView.kind === 'admin_audit' && user.isAdmin && <AdminAuditView onToast={addToast} />}
+          {activeView.kind === 'admin_audit' && canAccessAdminAudit(user) && (
+            <AdminAuditView user={user} onToast={addToast} />
+          )}
+
+          {(activeView.kind === 'super_admin_users' || activeView.kind === 'super_admin_brand') &&
+            user.isSuperAdmin && (
+              <SuperAdminView
+                activeTab={activeView.kind === 'super_admin_brand' ? 'brand' : 'users'}
+                onTabChange={(tab) =>
+                  setActiveView({ kind: tab === 'brand' ? 'super_admin_brand' : 'super_admin_users' })
+                }
+                currentUser={user}
+                brand={effectiveBrand}
+                onCurrentUserUpdated={(updated) => setUser(updated)}
+                onBrandUpdated={(next) => {
+                  setBrand(next);
+                  setLocalThemeOverride(null);
+                }}
+                onDocumentTypesUpdated={(types) => {
+                  setDocumentTypes(types);
+                  refreshWorkspace();
+                }}
+                onStructureUpdated={refreshWorkspace}
+                onSystemReset={() => {
+                  setSites([]);
+                  setClassifications([]);
+                  setTree([]);
+                  setCatalogEntities([]);
+                  setClipboard(null);
+                  setUser((prev) =>
+                    prev
+                      ? { ...prev, preferredPrimaryColor: null, preferredSecondaryColor: null }
+                      : prev
+                  );
+                }}
+                onTrashChanged={refreshWorkspace}
+                onToast={addToast}
+              />
+            )}
         </main>
 
         {/* Fixed white-label footer aligned with sidebar bottom bar */}

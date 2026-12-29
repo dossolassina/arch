@@ -110,6 +110,7 @@ export function CatalogEntitiesView({
   const [csvModalOpen, setCsvModalOpen] = useState(false);
   const [csvFile, setCsvFile] = useState<File | null>(null);
   const [csvImporting, setCsvImporting] = useState(false);
+  const [csvExporting, setCsvExporting] = useState(false);
   const [csvDownloadingTemplate, setCsvDownloadingTemplate] = useState(false);
   const [csvError, setCsvError] = useState<string | null>(null);
   const [csvReport, setCsvReport] = useState<{
@@ -125,6 +126,8 @@ export function CatalogEntitiesView({
   const canManageCatalogEntities = hasSubPermission(user, 'manageCatalog', 'catalogManage');
   const canManageCatalogGroups = hasSubPermission(user, 'manageCatalog', 'catalogGroups');
   const canLinkCatalog = hasSubPermission(user, 'manageCatalog', 'catalogLink');
+  const canImportCatalogCsv = hasSubPermission(user, 'manageCatalog', 'catalogImportCsv');
+  const canExportCatalogCsv = hasSubPermission(user, 'manageCatalog', 'catalogExportCsv');
   const canDeleteCatalog = hasSubPermission(user, 'manageCatalog', 'catalogDelete');
   const canDeleteCatalogGroup = canManageCatalogGroups && canDeleteCatalog;
   const canSelectRows = canLinkCatalog;
@@ -579,6 +582,30 @@ export function CatalogEntitiesView({
     return linkDialogEntities.reduce((sum, item) => sum + (item.groups?.length ?? 0), 0);
   }, [linkDialogEntities, isCentre]);
 
+  const handleExportCsv = async () => {
+    if (csvExporting) return;
+    setCsvExporting(true);
+    try {
+      const { blob, filename } = await api.exportCatalogCsv(mode);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename || (isCentre ? 'export-centres.csv' : 'export-assurances-groupes.csv');
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      onToast(
+        'success',
+        isCentre ? 'Export CSV des centres téléchargé.' : 'Export CSV des assurances et groupes téléchargé.'
+      );
+    } catch (err: any) {
+      onToast('error', err?.message || 'Impossible d’exporter le fichier CSV.');
+    } finally {
+      setCsvExporting(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* Page header */}
@@ -599,7 +626,7 @@ export function CatalogEntitiesView({
           </p>
         </div>
 
-        {(canLinkCatalog || canManageCatalogEntities) && (
+        {(canLinkCatalog || canManageCatalogEntities || canImportCatalogCsv || canExportCatalogCsv) && (
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             {selectedEntities.length > 0 && canLinkCatalog && (
               <button
@@ -611,34 +638,54 @@ export function CatalogEntitiesView({
                 <span>Lier aux mois ({selectedEntities.length})</span>
               </button>
             )}
+            {canExportCatalogCsv && (
+              <button
+                type="button"
+                disabled={csvExporting}
+                onClick={handleExportCsv}
+                title={
+                  isCentre
+                    ? 'Exporter les centres & cliniques (CSV)'
+                    : 'Exporter les assurances & groupes (CSV)'
+                }
+                aria-label={
+                  isCentre
+                    ? 'Exporter la liste des centres et cliniques au format CSV'
+                    : 'Exporter la liste des assurances et groupes au format CSV'
+                }
+                className="h-9 w-9 inline-flex items-center justify-center rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-[#161920] text-zinc-900 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50 cursor-pointer shrink-0"
+              >
+                <Download className="w-4 h-4 text-brand" />
+              </button>
+            )}
+            {canImportCatalogCsv && (
+              <button
+                type="button"
+                onClick={openCsvModal}
+                title={
+                  isCentre
+                    ? 'Importer des centres & cliniques (CSV)'
+                    : 'Importer des assurances & groupes (CSV)'
+                }
+                aria-label={
+                  isCentre
+                    ? 'Importer la liste des centres et cliniques au format CSV'
+                    : 'Importer la liste des assurances et groupes au format CSV'
+                }
+                className="h-9 w-9 inline-flex items-center justify-center rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-[#161920] text-zinc-900 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer shrink-0"
+              >
+                <FileSpreadsheet className="w-4 h-4 text-brand" />
+              </button>
+            )}
             {canManageCatalogEntities && (
-              <>
-                <button
-                  type="button"
-                  onClick={openCsvModal}
-                  title={
-                    isCentre
-                      ? 'Importer des centres & cliniques (CSV)'
-                      : 'Importer des assurances & groupes (CSV)'
-                  }
-                  aria-label={
-                    isCentre
-                      ? 'Importer la liste des centres et cliniques au format CSV'
-                      : 'Importer la liste des assurances et groupes au format CSV'
-                  }
-                  className="h-9 w-9 inline-flex items-center justify-center rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-[#161920] text-zinc-900 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer shrink-0"
-                >
-                  <FileSpreadsheet className="w-4 h-4 text-brand" />
-                </button>
-                <button
-                  type="button"
-                  onClick={openCreateModal}
-                  className="inline-flex items-center gap-2 px-4 py-2 rounded-md text-sm font-semibold text-white bg-brand cursor-pointer whitespace-nowrap"
-                >
-                  <Plus className="w-4 h-4" />
-                  <span>{isCentre ? 'Nouveau centre' : 'Nouvelle assurance'}</span>
-                </button>
-              </>
+              <button
+                type="button"
+                onClick={openCreateModal}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-md text-sm font-semibold text-white bg-brand cursor-pointer whitespace-nowrap"
+              >
+                <Plus className="w-4 h-4" />
+                <span>{isCentre ? 'Nouveau centre' : 'Nouvelle assurance'}</span>
+              </button>
             )}
           </div>
         )}

@@ -24,7 +24,13 @@ import {
   X,
 } from 'lucide-react';
 import type { BrandSettings, GedClassification, GedSite, MonthNode, UserProfile, YearNode } from '../types/ged.ts';
-import { hasSubPermission } from '../lib/permissions.ts';
+import {
+  canAccessAdminAudit,
+  canAccessAdminPanel,
+  canAccessAdminStructure,
+  canAccessAdminUsers,
+  hasSubPermission,
+} from '../lib/permissions.ts';
 import { BrandMark } from './BrandMark.tsx';
 
 export type ActiveNavView =
@@ -36,6 +42,8 @@ export type ActiveNavView =
   | { kind: 'admin_users' }
   | { kind: 'admin_brand' }
   | { kind: 'admin_audit' }
+  | { kind: 'super_admin_users' }
+  | { kind: 'super_admin_brand' }
   | { kind: 'explorer'; level: 'site' | 'root' | 'year' | 'month' | 'company' | 'sub_company'; id?: string };
 
 function normalizeSearchText(value: string): string {
@@ -252,6 +260,10 @@ export function SidebarTree({
       user.scopeMode === 'all' ||
       (user.allowedSiteIds || []).includes(siteId) ||
       (user.allowedClassificationIds || []).includes(clsId));
+  const canSeeAdminPanel = canAccessAdminPanel(user);
+  const canSeeAdminUsers = canAccessAdminUsers(user);
+  const canSeeAdminStructure = canAccessAdminStructure(user);
+  const canSeeAdminAudit = canAccessAdminAudit(user);
   const adminActive =
     activeView.kind === 'admin_users' ||
     activeView.kind === 'admin_brand' ||
@@ -800,7 +812,7 @@ export function SidebarTree({
         ref={adminMenuRef}
         className="relative h-14 px-3 border-t border-zinc-300 dark:border-zinc-800 bg-white dark:bg-[#161920] shrink-0 flex items-center justify-between"
       >
-        {user.isAdmin ? (
+        {canSeeAdminPanel ? (
           <>
             <button
               type="button"
@@ -822,45 +834,51 @@ export function SidebarTree({
                 <p className="px-3 py-1 text-[11px] font-bold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
                   Administration
                 </p>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => handleSelect({ kind: 'admin_users' })}
-                  className={`w-full px-3 py-2 text-left text-[13px] flex items-center gap-2.5 cursor-pointer ${
-                    isSelected('admin_users')
-                      ? 'bg-brand-soft text-brand font-bold'
-                      : 'text-zinc-900 dark:text-zinc-100 font-medium hover:bg-zinc-100 dark:hover:bg-zinc-800'
-                  }`}
-                >
-                  <Users className="w-4 h-4 shrink-0" />
-                  <span>Utilisateurs & Droits</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => handleSelect({ kind: 'admin_brand' })}
-                  className={`w-full px-3 py-2 text-left text-[13px] flex items-center gap-2.5 cursor-pointer ${
-                    isSelected('admin_brand')
-                      ? 'bg-brand-soft text-brand font-bold'
-                      : 'text-zinc-900 dark:text-zinc-100 font-medium hover:bg-zinc-100 dark:hover:bg-zinc-800'
-                  }`}
-                >
-                  <Palette className="w-4 h-4 shrink-0" />
-                  <span>Personnalisation</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => handleSelect({ kind: 'admin_audit' })}
-                  className={`w-full px-3 py-2 text-left text-[13px] flex items-center gap-2.5 cursor-pointer ${
-                    isSelected('admin_audit')
-                      ? 'bg-brand-soft text-brand font-bold'
-                      : 'text-zinc-900 dark:text-zinc-100 font-medium hover:bg-zinc-100 dark:hover:bg-zinc-800'
-                  }`}
-                >
-                  <History className="w-4 h-4 shrink-0" />
-                  <span>Traçabilité</span>
-                </button>
+                {canSeeAdminUsers && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => handleSelect({ kind: 'admin_users' })}
+                    className={`w-full px-3 py-2 text-left text-[13px] flex items-center gap-2.5 cursor-pointer ${
+                      isSelected('admin_users')
+                        ? 'bg-brand-soft text-brand font-bold'
+                        : 'text-zinc-900 dark:text-zinc-100 font-medium hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                    }`}
+                  >
+                    <Users className="w-4 h-4 shrink-0" />
+                    <span>Utilisateurs &amp; Droits</span>
+                  </button>
+                )}
+                {canSeeAdminStructure && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => handleSelect({ kind: 'admin_brand' })}
+                    className={`w-full px-3 py-2 text-left text-[13px] flex items-center gap-2.5 cursor-pointer ${
+                      isSelected('admin_brand')
+                        ? 'bg-brand-soft text-brand font-bold'
+                        : 'text-zinc-900 dark:text-zinc-100 font-medium hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                    }`}
+                  >
+                    <Palette className="w-4 h-4 shrink-0" />
+                    <span>Personnalisation</span>
+                  </button>
+                )}
+                {canSeeAdminAudit && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => handleSelect({ kind: 'admin_audit' })}
+                    className={`w-full px-3 py-2 text-left text-[13px] flex items-center gap-2.5 cursor-pointer ${
+                      isSelected('admin_audit')
+                        ? 'bg-brand-soft text-brand font-bold'
+                        : 'text-zinc-900 dark:text-zinc-100 font-medium hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                    }`}
+                  >
+                    <History className="w-4 h-4 shrink-0" />
+                    <span>Traçabilité</span>
+                  </button>
+                )}
               </div>
             )}
           </>
