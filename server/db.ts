@@ -54,12 +54,27 @@ export const FRENCH_MONTHS_SERVER: ReadonlyArray<{ number: number; label: string
 ];
 const DB_PATH = path.resolve(DATA_DIR, 'arch.db');
 
-fs.mkdirSync(DATA_DIR, { recursive: true });
-fs.mkdirSync(UPLOADS_DIR, { recursive: true });
-fs.mkdirSync(TMP_UPLOADS_DIR, { recursive: true });
-fs.mkdirSync(BRAND_DIR, { recursive: true });
+fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+fs.mkdirSync(UPLOADS_DIR, { recursive: true, mode: 0o700 });
+fs.mkdirSync(TMP_UPLOADS_DIR, { recursive: true, mode: 0o700 });
+fs.mkdirSync(BRAND_DIR, { recursive: true, mode: 0o700 });
+try {
+  fs.chmodSync(DATA_DIR, 0o700);
+  fs.chmodSync(UPLOADS_DIR, 0o700);
+  fs.chmodSync(TMP_UPLOADS_DIR, 0o700);
+  fs.chmodSync(BRAND_DIR, 0o700);
+} catch {
+  // Ignore chmod errors on non-POSIX filesystems
+}
 
 export const db = new Database(DB_PATH);
+try {
+  if (fs.existsSync(DB_PATH)) {
+    fs.chmodSync(DB_PATH, 0o600);
+  }
+} catch {
+  // Ignore chmod errors on non-POSIX filesystems
+}
 db.pragma('journal_mode = WAL');
 db.pragma('busy_timeout = 5000');
 db.pragma('foreign_keys = ON');
@@ -78,6 +93,10 @@ export function verifyPassword(password: string, storedHash: string): boolean {
   const keyBuf = Buffer.from(keyHex, 'hex');
   if (derived.length !== keyBuf.length) return false;
   return crypto.timingSafeEqual(derived, keyBuf);
+}
+
+export function hashSessionToken(rawToken: string): string {
+  return `sha256:${crypto.createHash('sha256').update(rawToken, 'utf8').digest('hex')}`;
 }
 
 export function createId(prefix = ''): string {
@@ -1173,7 +1192,10 @@ export function resetAllApplicationData(
     db.prepare('DELETE FROM audit_logs').run();
 
     if (keepSessionToken) {
-      db.prepare('DELETE FROM sessions WHERE token != ?').run(keepSessionToken);
+      const hashedKeep = keepSessionToken.startsWith('sha256:')
+        ? keepSessionToken
+        : hashSessionToken(keepSessionToken);
+      db.prepare('DELETE FROM sessions WHERE token != ? AND token != ?').run(hashedKeep, keepSessionToken);
     } else {
       db.prepare('DELETE FROM sessions WHERE user_id != ?').run(actor.id);
     }

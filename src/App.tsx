@@ -261,19 +261,26 @@ function ArchApp() {
   const refreshWorkspace = useCallback(async () => {
     setLoadingDash(true);
     try {
-      const [treeRes, dashRes, publicRes, catalogRes] = await Promise.all([
+      const canReadCatalog =
+        Boolean(user?.isAdmin) ||
+        Boolean(user?.permissions?.manageCatalog && (user.permissions.sub ? user.permissions.sub.catalogView : true)) ||
+        Boolean(user?.permissions?.manageEntities);
+      const [treeRes, dashRes, meRes, catalogRes] = await Promise.all([
         api.getTree(),
         api.getDashboard(),
-        api.getPublicBrand(),
-        api.getCatalogEntities(),
+        api.me(),
+        canReadCatalog ? api.getCatalogEntities() : Promise.resolve({ entities: [] }),
       ]);
       setSites(treeRes.sites || []);
       setClassifications(treeRes.classifications || []);
       setTree(treeRes.tree);
       setCatalogEntities(catalogRes.entities || []);
       setStats(dashRes);
-      if (publicRes?.documentTypes) {
-        setDocumentTypes(publicRes.documentTypes);
+      if (meRes?.brand) {
+        setBrand(meRes.brand);
+      }
+      if (meRes?.documentTypes) {
+        setDocumentTypes(meRes.documentTypes);
       }
       setRefreshTick((t) => t + 1);
     } catch (err: any) {
@@ -281,7 +288,7 @@ function ArchApp() {
     } finally {
       setLoadingDash(false);
     }
-  }, [addToast]);
+  }, [addToast, user]);
 
   const handleLogin = async (username: string, password: string) => {
     const res = await api.login(username, password);

@@ -30,7 +30,6 @@ COPY --from=builder /app/dist ./dist
 COPY server.ts ./
 COPY server/ ./server/
 COPY src/types/ ./src/types/
-COPY .env.example .env
 
 ENV PORT=3000
 ENV NODE_ENV=production

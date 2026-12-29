@@ -21,6 +21,7 @@ import {
   FRENCH_MONTHS_SERVER,
   getBrandSettings,
   hashPassword,
+  hashSessionToken,
   initDatabase,
   INTERNAL_COMPANY_NAME,
   moveFileSafely,
@@ -130,7 +131,7 @@ function getSafeContentType(ext: string, fallbackMime: string): string {
 }
 
 function sanitizeDownloadFilename(name: string): string {
-  return name.replace(/["\\\r\n/]/g, '_').trim() || 'document';
+  return name.replace(/[\x00-\x1F\x7F"\\;\r\n/]/g, '_').trim().slice(0, 180) || 'document';
 }
 
 function isValidHexColor(value: unknown): value is string {
@@ -145,7 +146,11 @@ const MAX_METADATA_KEY_LENGTH = 60;
 const MAX_METADATA_VALUE_LENGTH = 500;
 const MAX_DOC_TITLE_LENGTH = 240;
 const MAX_DOC_NOTES_LENGTH = 5000;
+const MAX_PASSWORD_LENGTH = 128;
+const MAX_BATCH_IDS = 200;
 const SHARE_TOKEN_REGEX = /^[a-zA-Z0-9_-]{16,128}$/;
+// Constant pre-computed scrypt hash used to equalize login latency when a username does not exist
+const DUMMY_PASSWORD_HASH = hashPassword('dummy_timing_equalizer_arch_ged_2026');
 
 function isValidShareToken(token: unknown): token is string {
   return typeof token === 'string' && SHARE_TOKEN_REGEX.test(token);
@@ -778,6 +783,7 @@ const csvUpload = multer({
 const SESSION_COOKIE_NAME = 'arch_session';
 const SESSION_TTL_SECONDS = 5 * 60;
 const SESSION_IDLE_TIMEOUT_MS = SESSION_TTL_SECONDS * 1000;
+const SESSION_ABSOLUTE_MAX_MS = 12 * 60 * 60 * 1000;
 
 function normalizeUppercaseEntityName(value: unknown): string {
   return typeof value === 'string' ? value.trim().toLocaleUpperCase('fr-FR') : '';
@@ -872,25 +878,51 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
     }
   }
 
-  const sessionRow = db
+  const hashedToken = hashSessionToken(token);
+  let sessionRow = db
     .prepare(
-      `SELECT s.token, s.expires_at, u.*
+      `SELECT s.token, s.expires_at, s.created_at as session_created_at, u.*
        FROM sessions s
        JOIN users u ON u.id = s.user_id
        WHERE s.token = ? AND u.deleted_at IS NULL`
     )
-    .get(token) as any;
+    .get(hashedToken) as any;
+
+  let storedTokenKey = hashedToken;
+  if (!sessionRow) {
+    // Transparent one-time upgrade for any legacy unhashed session created before SHA-256 session storage
+    const legacyRow = db
+      .prepare(
+        `SELECT s.token, s.expires_at, s.created_at as session_created_at, u.*
+         FROM sessions s
+         JOIN users u ON u.id = s.user_id
+         WHERE s.token = ? AND u.deleted_at IS NULL`
+      )
+      .get(token) as any;
+    if (legacyRow) {
+      db.prepare('UPDATE sessions SET token = ? WHERE token = ?').run(hashedToken, token);
+      sessionRow = legacyRow;
+    }
+  }
 
   if (!sessionRow) {
     if (usingCookieAuth) setSessionCookie(req, res, '', 0);
     res.status(401).json({ error: 'Session invalide ou expirée.' });
     return;
   }
-  if (new Date(sessionRow.expires_at).getTime() <= Date.now()) {
-    db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+
+  const nowMs = Date.now();
+  const createdMs = sessionRow.session_created_at ? new Date(sessionRow.session_created_at).getTime() : nowMs;
+  const isIdleExpired = new Date(sessionRow.expires_at).getTime() <= nowMs;
+  const isAbsoluteExpired = Number.isFinite(createdMs) && nowMs - createdMs >= SESSION_ABSOLUTE_MAX_MS;
+
+  if (isIdleExpired || isAbsoluteExpired) {
+    db.prepare('DELETE FROM sessions WHERE token = ?').run(storedTokenKey);
     if (usingCookieAuth) setSessionCookie(req, res, '', 0);
     res.status(401).json({
-      error: 'Session expirée après 5 minutes d’inactivité. Veuillez vous reconnecter.',
+      error: isAbsoluteExpired
+        ? 'Durée maximale de session atteinte. Veuillez vous reconnecter.'
+        : 'Session expirée après 5 minutes d’inactivité. Veuillez vous reconnecter.',
       code: 'SESSION_EXPIRED',
     });
     return;
@@ -901,15 +933,18 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
     return;
   }
 
-  // Sliding 5-minute inactivity window: extend session expiration on each active request
-  const nextExpiresAt = new Date(Date.now() + SESSION_IDLE_TIMEOUT_MS).toISOString();
-  db.prepare('UPDATE sessions SET expires_at = ? WHERE token = ?').run(nextExpiresAt, token);
+  // Sliding 5-minute inactivity window capped by the absolute 12-hour session ceiling
+  const absoluteCutoffMs = Number.isFinite(createdMs) ? createdMs + SESSION_ABSOLUTE_MAX_MS : nowMs + SESSION_IDLE_TIMEOUT_MS;
+  const nextExpiryMs = Math.min(nowMs + SESSION_IDLE_TIMEOUT_MS, absoluteCutoffMs);
+  const nextExpiresAt = new Date(nextExpiryMs).toISOString();
+  db.prepare('UPDATE sessions SET expires_at = ? WHERE token = ?').run(nextExpiresAt, storedTokenKey);
   if (usingCookieAuth) {
-    setSessionCookie(req, res, token, SESSION_TTL_SECONDS);
+    const remainingSeconds = Math.max(1, Math.ceil((nextExpiryMs - nowMs) / 1000));
+    setSessionCookie(req, res, token, Math.min(SESSION_TTL_SECONDS, remainingSeconds));
   }
 
   req.user = parseUserRow(sessionRow);
-  req.authToken = token;
+  req.authToken = storedTokenKey;
   next();
 }
 
@@ -966,11 +1001,18 @@ async function startServer() {
   app.set('trust proxy', 1);
 
   // Baseline security response headers (no X-Frame-Options because preview runs inside AI Studio iframe)
-  app.use((_req, res, next) => {
+  app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'same-origin');
     res.setHeader('X-DNS-Prefetch-Control', 'off');
     res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), payment=(), camera=(self), usb=(self)');
+    if (isSecureRequest(req)) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    if (req.path.startsWith('/api/')) {
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('Pragma', 'no-cache');
+    }
     next();
   });
 
@@ -983,6 +1025,11 @@ async function startServer() {
   const LOGIN_MAX_TRACKED = 5000;
   const loginFailuresByKey = new Map<string, { count: number; resetAt: number }>();
   const loginFailuresByIp = new Map<string, { count: number; resetAt: number }>();
+
+  // Bounded sliding-window rate limiter for unauthenticated public share endpoints
+  const SHARE_PUBLIC_WINDOW_MS = 5 * 60 * 1000;
+  const SHARE_PUBLIC_MAX_PER_IP = 60;
+  const sharePublicHitsByIp = new Map<string, { count: number; resetAt: number }>();
 
   const pruneLoginMap = (map: Map<string, { count: number; resetAt: number }>, now: number) => {
     if (map.size < LOGIN_MAX_TRACKED) return;
@@ -1015,11 +1062,28 @@ async function startServer() {
     }
   };
 
-  // Public white-label configuration & document types
+  const checkPublicShareRateLimit = (req: Request, res: Response): boolean => {
+    const nowMs = Date.now();
+    const clientIp = String(req.ip || req.socket.remoteAddress || 'unknown').slice(0, 64);
+    pruneLoginMap(sharePublicHitsByIp, nowMs);
+    const entry = sharePublicHitsByIp.get(clientIp);
+    if (!entry || entry.resetAt <= nowMs) {
+      sharePublicHitsByIp.set(clientIp, { count: 1, resetAt: nowMs + SHARE_PUBLIC_WINDOW_MS });
+      return true;
+    }
+    if (entry.count >= SHARE_PUBLIC_MAX_PER_IP) {
+      res.status(429).json({ error: 'Trop de requêtes sur les liens de partage. Veuillez patienter quelques minutes.' });
+      return false;
+    }
+    entry.count += 1;
+    return true;
+  };
+
+  // Public white-label configuration (strips internal document counts for unauthenticated callers)
   app.get('/api/brand/public', (_req, res) => {
     res.json({
       brand: getBrandSettings(),
-      documentTypes: getDocumentTypes(),
+      documentTypes: getDocumentTypes().map((t) => ({ ...t, documentCount: 0 })),
     });
   });
 
@@ -1037,7 +1101,9 @@ async function startServer() {
     }
     res.setHeader('Content-Type', getSafeContentType(ext, 'image/png'));
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
     res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.removeHeader('Pragma');
     res.sendFile(filePath);
   });
 
@@ -1048,6 +1114,10 @@ async function startServer() {
 
     if (!username || !password) {
       res.status(400).json({ error: 'Veuillez renseigner votre identifiant et votre mot de passe.' });
+      return;
+    }
+    if (password.length > MAX_PASSWORD_LENGTH) {
+      res.status(400).json({ error: 'Identifiant ou mot de passe invalide.' });
       return;
     }
 
@@ -1067,7 +1137,10 @@ async function startServer() {
     const row = db
       .prepare('SELECT * FROM users WHERE lower(username) = lower(?) AND deleted_at IS NULL')
       .get(username) as any;
-    if (!row || !verifyPassword(password, row.password_hash)) {
+    const passwordValid = row
+      ? verifyPassword(password, row.password_hash)
+      : (verifyPassword(password, DUMMY_PASSWORD_HASH), false);
+    if (!row || !passwordValid) {
       recordLoginFailure(loginFailuresByKey, attemptKey, nowMs);
       recordLoginFailure(loginFailuresByIp, clientIp, nowMs);
       res.status(401).json({ error: 'Identifiant ou mot de passe incorrect.' });
@@ -1084,10 +1157,11 @@ async function startServer() {
     db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(new Date().toISOString());
 
     const token = crypto.randomBytes(32).toString('hex');
+    const hashedToken = hashSessionToken(token);
     const now = new Date();
     const expiresAt = new Date(now.getTime() + SESSION_IDLE_TIMEOUT_MS).toISOString();
     db.prepare('INSERT INTO sessions (token, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)').run(
-      token,
+      hashedToken,
       row.id,
       expiresAt,
       now.toISOString()
@@ -1563,13 +1637,11 @@ async function startServer() {
       }
     }
 
-    // 10. Soft-deleted Assurances & Centres catalog entries
+    // 10. Soft-deleted Assurances & Centres catalog entries (requires explicit catalog permission or admin)
     if (
       user.isAdmin ||
-      hasSubPermission(user, 'trashManage', 'trashRestore') ||
-      hasSubPermission(user, 'trashManage', 'trashPurge') ||
       hasSubPermission(user, 'manageCatalog', 'catalogDelete') ||
-      hasSubPermission(user, 'manageEntities', 'entityDelete')
+      hasSubPermission(user, 'manageCatalog', 'catalogManage')
     ) {
       const catRows = db
         .prepare('SELECT * FROM entity_catalog WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC')
@@ -3702,18 +3774,60 @@ async function startServer() {
       return;
     }
 
-    const row = db.prepare(`${DOC_SELECT_JOIN} WHERE d.id = ?`).get(req.params.id) as any;
+    const row = db
+      .prepare(
+        `SELECT d.*,
+                dt.label as document_type_label,
+                dt.color as document_type_color,
+                sc.name as sub_company_name,
+                c.id as company_id,
+                c.name as company_name,
+                m.id as month_id,
+                m.label as month_label,
+                y.id as year_id,
+                y.label as year_label,
+                gc.id as classification_id,
+                gc.site_id as site_id,
+                gs.name as site_name,
+                gc.name as classification_name,
+                gc.classification_type as classification_type,
+                sc.deleted_at as sc_deleted_at,
+                c.deleted_at as c_deleted_at,
+                m.deleted_at as m_deleted_at,
+                y.deleted_at as y_deleted_at,
+                gc.deleted_at as gc_deleted_at,
+                gs.deleted_at as gs_deleted_at
+         FROM documents d
+         JOIN document_types dt ON dt.id = d.document_type_id
+         JOIN sub_companies sc ON sc.id = d.sub_company_id
+         JOIN companies c ON c.id = sc.company_id
+         JOIN months m ON m.id = c.month_id
+         JOIN years y ON y.id = m.year_id
+         JOIN ged_classifications gc ON gc.id = y.classification_id
+         JOIN ged_sites gs ON gs.id = gc.site_id
+         WHERE d.id = ?`
+      )
+      .get(req.params.id) as any;
     if (!row) {
       res.status(404).json({ error: 'Document introuvable.' });
       return;
     }
+    const isInTrash = Boolean(
+      row.deleted_at ||
+        row.sc_deleted_at ||
+        row.c_deleted_at ||
+        row.m_deleted_at ||
+        row.y_deleted_at ||
+        row.gc_deleted_at ||
+        row.gs_deleted_at
+    );
     if (
-      row.deleted_at &&
+      isInTrash &&
       !user.isAdmin &&
       !hasSubPermission(user, 'trashManage', 'trashRestore') &&
       !hasSubPermission(user, 'trashManage', 'trashPurge')
     ) {
-      res.status(403).json({ error: 'Ce document est dans la corbeille.' });
+      res.status(403).json({ error: 'Ce document ou son dossier parent est dans la corbeille.' });
       return;
     }
     if (
@@ -3756,7 +3870,7 @@ async function startServer() {
     res.setHeader('Content-Type', contentType);
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'private, no-store');
-    if (isDownload || contentType.startsWith('text/')) {
+    if (isDownload || contentType.startsWith('text/') || ext === '.doc' || ext === '.docx') {
       res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
     }
     res.setHeader(
@@ -3771,7 +3885,9 @@ async function startServer() {
     const user = req.user!;
     const action = req.body?.action === 'copy' ? 'copy' : req.body?.action === 'move' ? 'move' : null;
     const documentIds = Array.isArray(req.body?.documentIds)
-      ? req.body.documentIds.filter((id: unknown): id is string => typeof id === 'string')
+      ? Array.from(
+          new Set(req.body.documentIds.filter((id: unknown): id is string => typeof id === 'string' && id.trim().length > 0))
+        ).slice(0, MAX_BATCH_IDS)
       : [];
     const targetSubCompanyId = typeof req.body?.targetSubCompanyId === 'string' ? req.body.targetSubCompanyId : '';
 
@@ -3914,7 +4030,9 @@ async function startServer() {
   app.post('/api/documents/trash', requireAuth, requireSubPermission('trashManage', 'trashPut'), (req: AuthedRequest, res) => {
     const user = req.user!;
     const documentIds = Array.isArray(req.body?.documentIds)
-      ? req.body.documentIds.filter((id: unknown): id is string => typeof id === 'string')
+      ? Array.from(
+          new Set(req.body.documentIds.filter((id: unknown): id is string => typeof id === 'string' && id.trim().length > 0))
+        ).slice(0, MAX_BATCH_IDS)
       : [];
     if (documentIds.length === 0) {
       res.status(400).json({ error: 'Aucun document sélectionné.' });
@@ -4005,6 +4123,7 @@ async function startServer() {
     const out: Array<{ kind: TrashItemKind; id: string }> = [];
     const seen = new Set<string>();
     const addEntry = (kind: unknown, id: unknown) => {
+      if (out.length >= MAX_BATCH_IDS) return;
       if (typeof kind !== 'string' || typeof id !== 'string') return;
       const trimmedId = id.trim();
       if (!trimmedId || !VALID_TRASH_KINDS.has(kind as TrashItemKind)) return;
@@ -4376,6 +4495,13 @@ async function startServer() {
             });
             count++;
           } else if (item.kind === 'catalog_entity') {
+            if (
+              !user.isAdmin &&
+              !hasSubPermission(user, 'manageCatalog', 'catalogManage') &&
+              !hasSubPermission(user, 'manageCatalog', 'catalogDelete')
+            ) {
+              throw new TrashActionError(403, 'Accès refusé pour restaurer un élément du référentiel.');
+            }
             const row = db
               .prepare('SELECT id, entity_type, name FROM entity_catalog WHERE id = ? AND deleted_at IS NOT NULL')
               .get(item.id) as { id: string; entity_type: string; name: string } | undefined;
@@ -4408,6 +4534,13 @@ async function startServer() {
             });
             count++;
           } else if (item.kind === 'catalog_group') {
+            if (
+              !user.isAdmin &&
+              !hasSubPermission(user, 'manageCatalog', 'catalogGroups') &&
+              !hasSubPermission(user, 'manageCatalog', 'catalogDelete')
+            ) {
+              throw new TrashActionError(403, 'Accès refusé pour restaurer un groupe du référentiel.');
+            }
             const row = db
               .prepare(
                 `SELECT g.id, g.catalog_entity_id, g.name, c.deleted_at as parent_deleted_at
@@ -4614,6 +4747,13 @@ async function startServer() {
             });
             return;
           }
+        }
+      } else if (item.kind === 'catalog_entity' || item.kind === 'catalog_group') {
+        if (!user.isAdmin && !hasSubPermission(user, 'manageCatalog', 'catalogDelete')) {
+          res.status(403).json({
+            error: 'Vous ne disposez pas des droits nécessaires pour purger un élément du référentiel.',
+          });
+          return;
         }
       }
     }
@@ -4839,6 +4979,12 @@ async function startServer() {
         });
         count++;
       } else if (item.kind === 'catalog_entity') {
+        if (!user.isAdmin && !hasSubPermission(user, 'manageCatalog', 'catalogDelete')) {
+          res.status(403).json({
+            error: 'Vous ne disposez pas des droits nécessaires pour purger un élément du référentiel.',
+          });
+          return;
+        }
         const row = db
           .prepare('SELECT id, entity_type, name FROM entity_catalog WHERE id = ? AND deleted_at IS NOT NULL')
           .get(item.id) as { id: string; entity_type: string; name: string } | undefined;
@@ -4860,6 +5006,12 @@ async function startServer() {
         });
         count++;
       } else if (item.kind === 'catalog_group') {
+        if (!user.isAdmin && !hasSubPermission(user, 'manageCatalog', 'catalogDelete')) {
+          res.status(403).json({
+            error: 'Vous ne disposez pas des droits nécessaires pour purger un groupe du référentiel.',
+          });
+          return;
+        }
         const row = db
           .prepare('SELECT id, name FROM entity_catalog_groups WHERE id = ? AND deleted_at IS NOT NULL')
           .get(item.id) as { id: string; name: string } | undefined;
@@ -4908,7 +5060,9 @@ async function startServer() {
 
   // Document Sharing (temporary expirable links)
   app.get('/api/documents/:id/shares', requireAuth, requirePermission('share'), (req: AuthedRequest, res) => {
-    const row = db.prepare(`${DOC_SELECT_JOIN} WHERE d.id = ?`).get(req.params.id) as any;
+    const row = db
+      .prepare(`${DOC_SELECT_JOIN} WHERE d.id = ? AND d.deleted_at IS NULL AND ${ACTIVE_HIERARCHY_WHERE}`)
+      .get(req.params.id) as any;
     if (
       !row ||
       !canAccessHierarchy(req.user!, {
@@ -5048,8 +5202,9 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  // Public Share View (no auth required; validated via unguessable token + expiry + revocation)
+  // Public Share View (no auth required; rate-limited + unguessable token + expiry + revocation + minimized DTO)
   app.get('/api/share/public/:token', (req, res) => {
+    if (!checkPublicShareRateLimit(req, res)) return;
     if (!isValidShareToken(req.params.token)) {
       res.status(404).json({ error: 'Ce lien de partage est invalide ou a été révoqué.' });
       return;
@@ -5074,10 +5229,43 @@ async function startServer() {
       return;
     }
 
+    const mapped = mapDocumentRow(docRow);
+    // Strip internal-only staff notes, tags, metadata, and author IDs from public unauthenticated payload
+    const publicDocument = {
+      id: mapped.id,
+      subCompanyId: '',
+      title: mapped.title,
+      originalFilename: mapped.originalFilename,
+      format: mapped.format,
+      mimeType: mapped.mimeType,
+      sizeBytes: mapped.sizeBytes,
+      documentTypeId: '',
+      documentTypeLabel: mapped.documentTypeLabel,
+      documentTypeColor: mapped.documentTypeColor,
+      tags: [],
+      metadata: {},
+      notes: '',
+      authorId: '',
+      authorName: '',
+      createdAt: mapped.createdAt,
+      deletedAt: null,
+      deletedByName: null,
+      classificationId: '',
+      classificationName: mapped.classificationName,
+      classificationType: mapped.classificationType,
+      yearId: '',
+      yearLabel: mapped.yearLabel,
+      monthId: '',
+      monthLabel: mapped.monthLabel,
+      companyId: '',
+      companyName: mapped.companyName,
+      subCompanyName: mapped.subCompanyName,
+    };
+
     res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.json({
-      document: mapDocumentRow(docRow),
+      document: publicDocument,
       expiresAt: share.expires_at,
       sharedBy: share.created_by_name,
       brand: getBrandSettings(),
@@ -5085,6 +5273,7 @@ async function startServer() {
   });
 
   app.get('/api/share/public/:token/file', (req, res) => {
+    if (!checkPublicShareRateLimit(req, res)) return;
     if (!isValidShareToken(req.params.token)) {
       res.status(404).json({ error: 'Lien invalide ou expiré.' });
       return;
@@ -5126,7 +5315,7 @@ async function startServer() {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('Referrer-Policy', 'no-referrer');
-    if (isDownload || contentType.startsWith('text/')) {
+    if (isDownload || contentType.startsWith('text/') || ext === '.doc' || ext === '.docx') {
       res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
     }
     res.setHeader(
@@ -5174,8 +5363,10 @@ async function startServer() {
       res.status(400).json({ error: 'Le nom complet est requis.' });
       return;
     }
-    if (password.length < 4) {
-      res.status(400).json({ error: 'Le mot de passe doit contenir au moins 4 caractères.' });
+    if (password.length < 4 || password.length > MAX_PASSWORD_LENGTH) {
+      res.status(400).json({
+        error: `Le mot de passe doit contenir entre 4 et ${MAX_PASSWORD_LENGTH} caractères.`,
+      });
       return;
     }
 
@@ -5297,8 +5488,10 @@ async function startServer() {
       : normalizeUserPermissions(req.body?.permissions || parseUserRow(existing).permissions);
 
     const newPassword = typeof req.body?.password === 'string' ? req.body.password : '';
-    if (newPassword.length > 0 && newPassword.length < 4) {
-      res.status(400).json({ error: 'Le mot de passe doit contenir au moins 4 caractères.' });
+    if (newPassword.length > 0 && (newPassword.length < 4 || newPassword.length > MAX_PASSWORD_LENGTH)) {
+      res.status(400).json({
+        error: `Le mot de passe doit contenir entre 4 et ${MAX_PASSWORD_LENGTH} caractères.`,
+      });
       return;
     }
     const passwordHash = newPassword.length >= 4 ? hashPassword(newPassword) : existing.password_hash;
@@ -5878,6 +6071,16 @@ async function startServer() {
 
   // Catalog: Assurances & Centres master directory + Assurance groups + multi-month linking
   app.get('/api/catalog-entities', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    if (
+      !user.isAdmin &&
+      !hasSubPermission(user, 'manageCatalog', 'catalogView') &&
+      !hasSubPermission(user, 'manageEntities', 'entityCreate') &&
+      !user.permissions.manageEntities
+    ) {
+      res.status(403).json({ error: 'Vous ne disposez pas des droits nécessaires pour consulter ce référentiel.' });
+      return;
+    }
     const rawType = typeof req.query.type === 'string' ? req.query.type.trim() : '';
     if (rawType && rawType !== 'assurance' && rawType !== 'centre') {
       res.status(400).json({ error: 'Type de référentiel invalide.' });
@@ -6430,13 +6633,13 @@ async function startServer() {
         ? req.body.monthIds.filter((v: unknown): v is string => typeof v === 'string' && v.trim().length > 0)
         : [];
 
-      const uniqueMonthIds = Array.from(new Set(rawMonthIds.map((m) => m.trim())));
+      const uniqueMonthIds = Array.from(new Set(rawMonthIds.map((m) => m.trim()))).slice(0, MAX_BATCH_IDS);
       if (uniqueMonthIds.length === 0) {
         res.status(400).json({ error: 'Sélectionnez au moins un mois cible.' });
         return;
       }
 
-      const uniqueEntityIds = Array.from(new Set(rawEntityIds.map((e) => e.trim())));
+      const uniqueEntityIds = Array.from(new Set(rawEntityIds.map((e) => e.trim()))).slice(0, MAX_BATCH_IDS);
       if (uniqueEntityIds.length === 0) {
         res.status(400).json({ error: 'Sélectionnez au moins un élément à lier.' });
         return;
@@ -6845,8 +7048,8 @@ async function startServer() {
         ? req.body.companyIds.filter((v: unknown): v is string => typeof v === 'string' && v.trim().length > 0)
         : [];
 
-      const uniqueGroupIds = Array.from(new Set(rawGroupIds.map((g) => g.trim())));
-      const uniqueCompanyIds = Array.from(new Set(rawCompanyIds.map((c) => c.trim())));
+      const uniqueGroupIds = Array.from(new Set(rawGroupIds.map((g) => g.trim()))).slice(0, MAX_BATCH_IDS);
+      const uniqueCompanyIds = Array.from(new Set(rawCompanyIds.map((c) => c.trim()))).slice(0, MAX_BATCH_IDS);
 
       if (uniqueGroupIds.length === 0) {
         res.status(400).json({ error: 'Sélectionnez au moins un groupe à lier.' });
