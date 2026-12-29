@@ -1145,6 +1145,11 @@ function ArchApp() {
           destinationPath={physicalScannerTarget.pathLabel}
           documentTypes={documentTypes}
           onClose={() => setPhysicalScannerTarget(null)}
+          onSwitchToCamera={() => {
+            const target = physicalScannerTarget;
+            setPhysicalScannerTarget(null);
+            setScannerTarget(target);
+          }}
           onSaved={() => {
             setPhysicalScannerTarget(null);
             addToast('success', 'Document numérisé depuis le scanner enregistré avec succès.');

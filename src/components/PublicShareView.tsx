@@ -7,6 +7,7 @@ import { applyWhiteLabelTheme } from '../lib/theme.ts';
 import { formatBreadcrumbPath, formatBytes, formatDateTimeFr, formatFooterLegalText, formatLabel } from '../lib/format.ts';
 import { BrandMark } from './BrandMark.tsx';
 import { PdfCanvasViewer } from './PdfCanvasViewer.tsx';
+import { CrispImageViewer } from './CrispImageViewer.tsx';
 
 interface PublicShareViewProps {
   token: string;
@@ -150,18 +151,23 @@ export function PublicShareView({ token }: PublicShareViewProps) {
             <div className="px-4 py-2 border-b border-zinc-300 dark:border-zinc-700 flex items-center justify-end gap-2 print:hidden">
               <button
                 type="button"
-                onClick={() => setZoom((z) => Math.max(0.5, +(z - 0.2).toFixed(2)))}
+                onClick={() => setZoom((z) => Math.max(0.5, +(z - 0.25).toFixed(2)))}
                 className="p-1.5 rounded border border-zinc-300 dark:border-zinc-700 text-zinc-800 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
                 aria-label="Dézoomer"
               >
                 <ZoomOut className="w-4 h-4" />
               </button>
-              <span className="text-xs font-mono-tabular font-semibold w-12 text-center text-zinc-800 dark:text-zinc-200">
-                {Math.round(zoom * 100)}%
-              </span>
               <button
                 type="button"
-                onClick={() => setZoom((z) => Math.min(2.6, +(z + 0.2).toFixed(2)))}
+                onClick={() => setZoom(1)}
+                title="Réinitialiser le zoom à 100%"
+                className="text-xs font-mono-tabular font-semibold w-12 text-center text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 rounded py-1 cursor-pointer"
+              >
+                {Math.round(zoom * 100)}%
+              </button>
+              <button
+                type="button"
+                onClick={() => setZoom((z) => Math.min(3, +(z + 0.25).toFixed(2)))}
                 className="p-1.5 rounded border border-zinc-300 dark:border-zinc-700 text-zinc-800 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
                 aria-label="Zoomer"
               >
@@ -183,18 +189,13 @@ export function PublicShareView({ token }: PublicShareViewProps) {
           )}
 
           {doc.format === 'image' && (
-            <div className="flex-1 overflow-auto p-6 flex items-center justify-center bg-zinc-200/70 dark:bg-zinc-950">
-              <img
-                src={fileUrl}
-                alt={doc.title}
-                referrerPolicy="no-referrer"
-                style={{
-                  transform: `scale(${zoom}) rotate(${rotation}deg)`,
-                  transition: 'transform 160ms ease',
-                }}
-                className="max-w-full max-h-[68vh] object-contain shadow-sm bg-white border border-zinc-300"
-              />
-            </div>
+            <CrispImageViewer
+              src={fileUrl}
+              alt={doc.title}
+              zoom={zoom}
+              rotation={rotation}
+              minHeightClass="min-h-[500px]"
+            />
           )}
 
           {doc.format === 'text' && (

@@ -29,6 +29,8 @@ export function buildWindowsScannerBridgeScript(): string {
     '  if ([string]::IsNullOrWhiteSpace($Origin)) { return $false }',
     '  if ($Origin -match "^https://[a-zA-Z0-9.-]+(:\\d{1,5})?$") { return $true }',
     '  if ($Origin -match "^http://(localhost|127\\.0\\.0\\.1)(:\\d{1,5})?$") { return $true }',
+    '  if ($Origin -match "^http://(192\\.168\\.\\d{1,3}\\.\\d{1,3}|10\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}|172\\.(1[6-9]|2\\d|3[01])\\.\\d{1,3}\\.\\d{1,3})(:\\d{1,5})?$") { return $true }',
+    '  if ($Origin -match "^chrome-extension://[a-p]{32}$") { return $true }',
     '  return $false',
     '}',
     '',
@@ -394,6 +396,11 @@ def is_allowed_origin(origin: str) -> bool:
     return bool(
         re.match(r"^https://[a-zA-Z0-9.-]+(?::\\d{1,5})?$", origin)
         or re.match(r"^http://(?:localhost|127\\.0\\.0\\.1)(?::\\d{1,5})?$", origin)
+        or re.match(
+            r"^http://(?:192\\.168\\.\\d{1,3}\\.\\d{1,3}|10\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}|172\\.(?:1[6-9]|2\\d|3[01])\\.\\d{1,3}\\.\\d{1,3})(?::\\d{1,5})?$",
+            origin,
+        )
+        or re.match(r"^chrome-extension://[a-p]{32}$", origin)
     )
 
 

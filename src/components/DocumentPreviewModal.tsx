@@ -22,6 +22,7 @@ import { downloadDocument, printDocument } from '../lib/documentActions.ts';
 import { formatBreadcrumbPath, formatBytes, formatDateTimeFr, formatLabel } from '../lib/format.ts';
 import { hasSubPermission } from '../lib/permissions.ts';
 import { PdfCanvasViewer } from './PdfCanvasViewer.tsx';
+import { CrispImageViewer } from './CrispImageViewer.tsx';
 
 interface DocumentPreviewModalProps {
   doc: DocumentRecord;
@@ -233,21 +234,26 @@ export function DocumentPreviewModal({
 
         <div className="flex items-center gap-1.5 shrink-0">
           {(doc.format === 'image' || doc.format === 'pdf') && (
-            <div className="hidden md:flex items-center gap-1 mr-2 pr-2 border-r border-zinc-300 dark:border-zinc-700">
+            <div className="flex items-center gap-1 mr-1 sm:mr-2 pr-1 sm:pr-2 border-r border-zinc-300 dark:border-zinc-700">
               <button
                 type="button"
-                onClick={() => setZoom((z) => Math.max(0.5, +(z - 0.2).toFixed(2)))}
+                onClick={() => setZoom((z) => Math.max(0.5, +(z - 0.25).toFixed(2)))}
                 className="p-1.5 rounded text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
                 title="Dézoomer"
               >
                 <ZoomOut className="w-4 h-4" />
               </button>
-              <span className="text-xs font-mono-tabular font-semibold w-12 text-center text-zinc-800 dark:text-zinc-200">
-                {Math.round(zoom * 100)}%
-              </span>
               <button
                 type="button"
-                onClick={() => setZoom((z) => Math.min(2.6, +(z + 0.2).toFixed(2)))}
+                onClick={() => setZoom(1)}
+                title="Réinitialiser le zoom à 100%"
+                className="text-xs font-mono-tabular font-semibold w-11 text-center text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 rounded py-1 cursor-pointer"
+              >
+                {Math.round(zoom * 100)}%
+              </button>
+              <button
+                type="button"
+                onClick={() => setZoom((z) => Math.min(3, +(z + 0.25).toFixed(2)))}
                 className="p-1.5 rounded text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
                 title="Zoomer"
               >
@@ -369,18 +375,7 @@ export function DocumentPreviewModal({
           ) : doc.format === 'pdf' && pdfBuffer ? (
             <PdfCanvasViewer data={pdfBuffer} zoom={zoom} rotation={rotation} title={doc.title} />
           ) : doc.format === 'image' && imageUrl ? (
-            <div className="flex-1 overflow-auto p-6 flex items-center justify-center">
-              <img
-                src={imageUrl}
-                alt={doc.title}
-                referrerPolicy="no-referrer"
-                style={{
-                  transform: `scale(${zoom}) rotate(${rotation}deg)`,
-                  transition: 'transform 160ms ease',
-                }}
-                className="max-w-full max-h-full object-contain shadow-md bg-white border border-zinc-300"
-              />
-            </div>
+            <CrispImageViewer src={imageUrl} alt={doc.title} zoom={zoom} rotation={rotation} />
           ) : doc.format === 'text' && textContent !== null ? (
             <div className="flex-1 overflow-auto p-4 sm:p-8">
               <div className="max-w-3xl mx-auto p-6 sm:p-10 rounded-lg bg-white dark:bg-zinc-900 border border-zinc-300 dark:border-zinc-700 shadow-xs">

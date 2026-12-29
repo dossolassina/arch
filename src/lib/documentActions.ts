@@ -90,16 +90,14 @@ export async function printDocument(doc: DocumentRecord): Promise<void> {
       const imgs: HTMLImageElement[] = [];
       for (let i = 1; i <= pdf.numPages; i++) {
         const page = await pdf.getPage(i);
-        const viewport = page.getViewport({ scale: 2.0 });
+        const unscaled = page.getViewport({ scale: 1 });
+        const maxDim = Math.max(unscaled.width, unscaled.height, 1);
+        const printScale = Math.min(2.5, 3600 / maxDim);
+        const viewport = page.getViewport({ scale: printScale });
         const canvas = document.createElement('canvas');
-        canvas.width = Math.floor(viewport.width);
-        canvas.height = Math.floor(viewport.height);
-        const ctx = canvas.getContext('2d');
-        if (!ctx) continue;
-
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-        await page.render({ canvasContext: ctx, viewport, canvas }).promise;
+        canvas.width = Math.round(viewport.width);
+        canvas.height = Math.round(viewport.height);
+        await page.render({ canvas, viewport, background: 'rgb(255, 255, 255)' }).promise;
 
         const pageWrap = document.createElement('div');
         pageWrap.className = 'arch-print-page';
