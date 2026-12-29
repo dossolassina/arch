@@ -1,10 +1,14 @@
-import { Fragment, useEffect, useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Calendar,
+  CheckCircle2,
   CheckSquare,
   ChevronDown,
   ChevronRight,
+  Download,
   Edit2,
+  FileSpreadsheet,
   Folder,
   FolderOpen,
   Link2,
@@ -14,6 +18,7 @@ import {
   Square,
   Stethoscope,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import type {
@@ -100,6 +105,23 @@ export function CatalogEntitiesView({
   const [selectedCompanyIds, setSelectedCompanyIds] = useState<string[]>([]);
   const [linkingGroupsBusy, setLinkingGroupsBusy] = useState(false);
 
+  // CSV Import modal state
+  const csvFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [csvModalOpen, setCsvModalOpen] = useState(false);
+  const [csvFile, setCsvFile] = useState<File | null>(null);
+  const [csvImporting, setCsvImporting] = useState(false);
+  const [csvDownloadingTemplate, setCsvDownloadingTemplate] = useState(false);
+  const [csvError, setCsvError] = useState<string | null>(null);
+  const [csvReport, setCsvReport] = useState<{
+    totalRows: number;
+    createdEntities: number;
+    createdGroups: number;
+    skippedDuplicates: number;
+    skippedGroupsNoPermission: number;
+    rejected: Array<{ lineNumber: number; reason: string }>;
+    totalRejected: number;
+  } | null>(null);
+
   const canManageCatalogEntities = hasSubPermission(user, 'manageCatalog', 'catalogManage');
   const canManageCatalogGroups = hasSubPermission(user, 'manageCatalog', 'catalogGroups');
   const canLinkCatalog = hasSubPermission(user, 'manageCatalog', 'catalogLink');
@@ -110,6 +132,10 @@ export function CatalogEntitiesView({
   useEffect(() => {
     setSelectedIds([]);
     setSearchQuery('');
+    setCsvModalOpen(false);
+    setCsvFile(null);
+    setCsvError(null);
+    setCsvReport(null);
   }, [mode]);
 
   useEffect(() => {
@@ -162,6 +188,105 @@ export function CatalogEntitiesView({
     setNameInput('');
     setNotesInput('');
     setFormDialog({ mode: 'create' });
+  };
+
+  const openCsvModal = () => {
+    setCsvFile(null);
+    setCsvError(null);
+    setCsvReport(null);
+    setCsvModalOpen(true);
+  };
+
+  const handleDownloadCsvTemplate = async () => {
+    if (csvDownloadingTemplate) return;
+    setCsvDownloadingTemplate(true);
+    try {
+      const { blob, filename } = await api.downloadCatalogCsvTemplate(mode);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename || (isCentre ? 'modele-centres-cliniques.csv' : 'modele-assurances-groupes.csv');
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      onToast('success', 'Modèle CSV téléchargé.');
+    } catch (err: any) {
+      onToast('error', err?.message || 'Impossible de télécharger le modèle CSV.');
+    } finally {
+      setCsvDownloadingTemplate(false);
+    }
+  };
+
+  const handleSelectCsvFile = (file: File | null) => {
+    setCsvError(null);
+    setCsvReport(null);
+    if (!file) {
+      setCsvFile(null);
+      return;
+    }
+    if (!file.name.toLowerCase().endsWith('.csv')) {
+      setCsvFile(null);
+      setCsvError('Format non autorisé : veuillez sélectionner un fichier .csv.');
+      return;
+    }
+    if (file.size === 0) {
+      setCsvFile(null);
+      setCsvError('Le fichier sélectionné est vide.');
+      return;
+    }
+    if (file.size > 1024 * 1024) {
+      setCsvFile(null);
+      setCsvError('Le fichier dépasse la taille maximale autorisée (1 Mo).');
+      return;
+    }
+    setCsvFile(file);
+  };
+
+  const handleImportCsvSubmit = async () => {
+    if (!csvFile || csvImporting) return;
+    setCsvImporting(true);
+    setCsvError(null);
+    setCsvReport(null);
+    try {
+      const res = await api.importCatalogCsv(mode, csvFile);
+      setCsvReport({
+        totalRows: res.totalRows,
+        createdEntities: res.createdEntities,
+        createdGroups: res.createdGroups,
+        skippedDuplicates: res.skippedDuplicates,
+        skippedGroupsNoPermission: res.skippedGroupsNoPermission,
+        rejected: res.rejected,
+        totalRejected: res.totalRejected,
+      });
+      if (res.createdEntities > 0 || res.createdGroups > 0) {
+        const parts: string[] = [];
+        if (res.createdEntities > 0) {
+          parts.push(
+            isCentre
+              ? `${res.createdEntities} centre${res.createdEntities > 1 ? 's' : ''}`
+              : `${res.createdEntities} assurance${res.createdEntities > 1 ? 's' : ''}`
+          );
+        }
+        if (!isCentre && res.createdGroups > 0) {
+          parts.push(`${res.createdGroups} groupe${res.createdGroups > 1 ? 's' : ''}`);
+        }
+        onToast('success', `Import CSV terminé : ${parts.join(' et ')} ajouté(s).`);
+        await onRefreshAll();
+      } else if (res.totalRejected > 0) {
+        onToast('error', `Aucune ligne importée (${res.totalRejected} ligne(s) rejetée(s)).`);
+      } else {
+        onToast('info', 'Tous les éléments du fichier CSV existent déjà dans la liste.');
+      }
+      setCsvFile(null);
+      if (csvFileInputRef.current) csvFileInputRef.current.value = '';
+    } catch (err: any) {
+      const msg = err?.message || 'Erreur lors de l’importation CSV.';
+      setCsvError(msg);
+      onToast('error', msg);
+    } finally {
+      setCsvImporting(false);
+    }
   };
 
   const openEditModal = (entity: CatalogEntity) => {
@@ -487,14 +612,33 @@ export function CatalogEntitiesView({
               </button>
             )}
             {canManageCatalogEntities && (
-              <button
-                type="button"
-                onClick={openCreateModal}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-md text-sm font-semibold text-white bg-brand cursor-pointer whitespace-nowrap"
-              >
-                <Plus className="w-4 h-4" />
-                <span>{isCentre ? 'Nouveau centre' : 'Nouvelle assurance'}</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={openCsvModal}
+                  title={
+                    isCentre
+                      ? 'Importer des centres & cliniques (CSV)'
+                      : 'Importer des assurances & groupes (CSV)'
+                  }
+                  aria-label={
+                    isCentre
+                      ? 'Importer la liste des centres et cliniques au format CSV'
+                      : 'Importer la liste des assurances et groupes au format CSV'
+                  }
+                  className="h-9 w-9 inline-flex items-center justify-center rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-[#161920] text-zinc-900 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer shrink-0"
+                >
+                  <FileSpreadsheet className="w-4 h-4 text-brand" />
+                </button>
+                <button
+                  type="button"
+                  onClick={openCreateModal}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-md text-sm font-semibold text-white bg-brand cursor-pointer whitespace-nowrap"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>{isCentre ? 'Nouveau centre' : 'Nouvelle assurance'}</span>
+                </button>
+              </>
             )}
           </div>
         )}
@@ -1461,6 +1605,212 @@ export function CatalogEntitiesView({
                   {linkingGroupsBusy ? 'Liaison...' : `Appliquer (${selectedCompanyIds.length})`}
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* CSV Import Modal (Assurances & Groupes / Centres & Cliniques) */}
+      {csvModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-zinc-950/65"
+          role="dialog"
+          aria-modal="true"
+          aria-label={isCentre ? 'Importer des centres au format CSV' : 'Importer des assurances et groupes au format CSV'}
+        >
+          <div className="w-full max-w-lg rounded-lg bg-white dark:bg-[#161920] border border-zinc-300 dark:border-zinc-700 p-6 space-y-5 shadow-xl max-h-[88vh] flex flex-col">
+            <div className="flex items-start justify-between gap-3 shrink-0">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 rounded-md bg-brand-soft text-brand shrink-0">
+                  <FileSpreadsheet className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-display text-base font-bold text-zinc-950 dark:text-zinc-50">
+                    {isCentre ? 'Importer des Centres & Cliniques (CSV)' : 'Importer des Assurances & Groupes (CSV)'}
+                  </h3>
+                  <p className="text-xs font-medium text-zinc-600 dark:text-zinc-400 mt-0.5">
+                    Les noms importés sont normalisés en majuscules et vérifiés contre toute injection.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCsvModalOpen(false)}
+                aria-label="Fermer"
+                className="p-1.5 rounded text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-4 overflow-y-auto flex-1 pr-0.5">
+              {/* Step 1: CSV Template download */}
+              <div className="p-3.5 rounded-md border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900/60 space-y-2.5">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
+                      1. Télécharger le modèle CSV
+                    </p>
+                    <p className="text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mt-0.5">
+                      Séparateur point-virgule (;) ou virgule (,), encodage UTF-8.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={csvDownloadingTemplate}
+                    onClick={handleDownloadCsvTemplate}
+                    className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold border border-brand text-brand bg-white dark:bg-[#161920] hover:bg-brand-soft disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>{csvDownloadingTemplate ? 'Téléchargement...' : 'Modèle CSV'}</span>
+                  </button>
+                </div>
+                <div className="text-[11px] font-mono-tabular text-zinc-700 dark:text-zinc-300 bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded px-2.5 py-1.5 overflow-x-auto">
+                  {isCentre ? 'centre;notes' : 'assurance;notes_assurance;groupe;notes_groupe'}
+                </div>
+              </div>
+
+              {/* Step 2: File picker */}
+              <div className="space-y-2">
+                <label className="block text-xs font-bold text-zinc-900 dark:text-zinc-100">
+                  2. Sélectionner votre fichier CSV
+                </label>
+                <input
+                  ref={csvFileInputRef}
+                  type="file"
+                  accept=".csv,text/csv"
+                  onChange={(e) => handleSelectCsvFile(e.target.files?.[0] || null)}
+                  className="hidden"
+                />
+                <div
+                  onClick={() => csvFileInputRef.current?.click()}
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    handleSelectCsvFile(e.dataTransfer.files?.[0] || null);
+                  }}
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      csvFileInputRef.current?.click();
+                    }
+                  }}
+                  className="p-5 rounded-md border-2 border-dashed border-zinc-300 dark:border-zinc-700 hover:border-brand bg-zinc-50/70 dark:bg-zinc-900/40 text-center space-y-1.5 cursor-pointer transition-colors"
+                >
+                  <Upload className="w-5 h-5 mx-auto text-brand" />
+                  {csvFile ? (
+                    <>
+                      <p className="text-sm font-bold text-zinc-950 dark:text-zinc-50 break-all">{csvFile.name}</p>
+                      <p className="text-xs font-mono-tabular text-zinc-600 dark:text-zinc-400">
+                        {(csvFile.size / 1024).toFixed(1)} Ko · Cliquez pour changer de fichier
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <p className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                        Cliquez ou déposez un fichier .csv ici
+                      </p>
+                      <p className="text-xs text-zinc-600 dark:text-zinc-400">
+                        Max 1 Mo · 1 000 lignes · Formules (=, +, -, @) et balises HTML bloquées
+                      </p>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {csvError && (
+                <div className="p-3 rounded-md bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-800 flex items-start gap-2 text-xs font-medium text-red-800 dark:text-red-300">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{csvError}</span>
+                </div>
+              )}
+
+              {csvReport && (
+                <div className="p-3.5 rounded-md border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900/60 space-y-2.5 text-xs">
+                  <div className="flex items-center gap-2 font-bold text-zinc-900 dark:text-zinc-100">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    <span>Bilan de l’importation ({csvReport.totalRows} ligne{csvReport.totalRows > 1 ? 's' : ''} analysée{csvReport.totalRows > 1 ? 's' : ''})</span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 font-mono-tabular">
+                    <div className="p-2 rounded bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800">
+                      <span className="text-zinc-600 dark:text-zinc-400 block text-[11px]">
+                        {isCentre ? 'Centres ajoutés' : 'Assurances ajoutées'}
+                      </span>
+                      <span className="text-sm font-bold text-emerald-700 dark:text-emerald-400">
+                        {csvReport.createdEntities}
+                      </span>
+                    </div>
+                    {!isCentre && (
+                      <div className="p-2 rounded bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800">
+                        <span className="text-zinc-600 dark:text-zinc-400 block text-[11px]">Groupes ajoutés</span>
+                        <span className="text-sm font-bold text-emerald-700 dark:text-emerald-400">
+                          {csvReport.createdGroups}
+                        </span>
+                      </div>
+                    )}
+                    <div className="p-2 rounded bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800">
+                      <span className="text-zinc-600 dark:text-zinc-400 block text-[11px]">Doublons ignorés</span>
+                      <span className="text-sm font-bold text-zinc-800 dark:text-zinc-200">
+                        {csvReport.skippedDuplicates}
+                      </span>
+                    </div>
+                    <div className="p-2 rounded bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800">
+                      <span className="text-zinc-600 dark:text-zinc-400 block text-[11px]">Lignes rejetées</span>
+                      <span
+                        className={`text-sm font-bold ${
+                          csvReport.totalRejected > 0
+                            ? 'text-red-700 dark:text-red-400'
+                            : 'text-zinc-800 dark:text-zinc-200'
+                        }`}
+                      >
+                        {csvReport.totalRejected}
+                      </span>
+                    </div>
+                  </div>
+
+                  {csvReport.skippedGroupsNoPermission > 0 && (
+                    <p className="text-[11px] font-medium text-amber-800 dark:text-amber-300">
+                      {csvReport.skippedGroupsNoPermission} groupe(s) ignoré(s) faute de permission « Gérer les groupes d’assurance ».
+                    </p>
+                  )}
+
+                  {csvReport.rejected.length > 0 && (
+                    <div className="space-y-1 pt-1">
+                      <p className="text-[11px] font-bold text-red-700 dark:text-red-400">
+                        Détail des lignes rejetées {csvReport.totalRejected > csvReport.rejected.length ? `(50 premières sur ${csvReport.totalRejected})` : ''} :
+                      </p>
+                      <div className="max-h-32 overflow-y-auto rounded border border-red-200 dark:border-red-900/60 bg-white dark:bg-zinc-950 divide-y divide-zinc-200 dark:divide-zinc-800">
+                        {csvReport.rejected.map((rej, idx) => (
+                          <div key={`${rej.lineNumber}-${idx}`} className="px-2.5 py-1.5 text-[11px] text-red-800 dark:text-red-300">
+                            <span className="font-mono-tabular font-bold">Ligne {rej.lineNumber}</span> — {rej.reason}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-zinc-200 dark:border-zinc-800 shrink-0">
+              <button
+                type="button"
+                onClick={() => setCsvModalOpen(false)}
+                className="px-4 py-2 rounded-md text-sm font-semibold border border-zinc-400 dark:border-zinc-600 text-zinc-900 dark:text-zinc-100 cursor-pointer"
+              >
+                Fermer
+              </button>
+              <button
+                type="button"
+                disabled={!csvFile || csvImporting}
+                onClick={handleImportCsvSubmit}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-md text-sm font-semibold text-white bg-brand disabled:opacity-50 cursor-pointer"
+              >
+                <Upload className="w-4 h-4" />
+                <span>{csvImporting ? 'Importation...' : 'Importer le CSV'}</span>
+              </button>
             </div>
           </div>
         </div>

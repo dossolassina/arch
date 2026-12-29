@@ -245,6 +245,27 @@ export const api = {
     apiRequest<{ ok: boolean; retentionDays: number }>(`/api/catalog-entities/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
+  downloadCatalogCsvTemplate: (entityType: CatalogEntityType) =>
+    fetchAuthenticatedBlob(`/api/catalog-entities/csv-template?type=${encodeURIComponent(entityType)}`),
+  importCatalogCsv: (entityType: CatalogEntityType, file: File) => {
+    const form = new FormData();
+    form.append('entityType', entityType);
+    form.append('file', file);
+    return apiRequest<{
+      ok: boolean;
+      entityType: CatalogEntityType;
+      totalRows: number;
+      createdEntities: number;
+      createdGroups: number;
+      skippedDuplicates: number;
+      skippedGroupsNoPermission: number;
+      rejected: Array<{ lineNumber: number; reason: string }>;
+      totalRejected: number;
+    }>('/api/catalog-entities/import-csv', {
+      method: 'POST',
+      body: form,
+    });
+  },
   linkCatalogEntitiesToMonths: (payload: {
     entityType: CatalogEntityType;
     entityIds: string[];

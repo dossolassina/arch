@@ -40,6 +40,13 @@ import {
   verifyPassword,
 } from './server/db.ts';
 import { getBrowserExtensionFiles } from './server/scannerExtension.ts';
+import {
+  buildCatalogCsvTemplate,
+  CSV_MAX_FILE_BYTES,
+  parseAssurancesCsv,
+  parseCentresCsv,
+  type CsvRowRejection,
+} from './server/csvImport.ts';
 import type {
   CatalogAssuranceGroup,
   CatalogEntity,
@@ -733,6 +740,35 @@ const brandUpload = multer({
     const ext = path.extname(file.originalname || '').toLowerCase();
     if (!ALLOWED_BRAND_EXTENSIONS.has(ext)) {
       cb(new Error('Format d’image non autorisé pour le logo/favicon (PNG, JPG, WEBP, ICO uniquement).'));
+      return;
+    }
+    cb(null, true);
+  },
+});
+
+// Memory-only Multer storage for CSV catalog imports (strictly .csv, max 1 MB, never written to disk)
+const ALLOWED_CSV_MIMES = new Set([
+  'text/csv',
+  'application/csv',
+  'application/vnd.ms-excel',
+  'text/plain',
+  'text/x-csv',
+  'application/x-csv',
+  'application/octet-stream',
+]);
+
+const csvUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: CSV_MAX_FILE_BYTES, files: 1, fields: 5 },
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    const mime = String(file.mimetype || '').toLowerCase().split(';')[0].trim();
+    if (ext !== '.csv') {
+      cb(new Error('Format non autorisé : seuls les fichiers .csv sont acceptés.'));
+      return;
+    }
+    if (mime && !ALLOWED_CSV_MIMES.has(mime)) {
+      cb(new Error('Type MIME CSV non autorisé.'));
       return;
     }
     cb(null, true);
@@ -6021,6 +6057,241 @@ async function startServer() {
           linkedMonthCount: 0,
           createdAt,
         } satisfies CatalogEntity,
+      });
+    }
+  );
+
+  // Download hardened CSV template for Assurances & Groupes or Centres & Cliniques
+  app.get(
+    '/api/catalog-entities/csv-template',
+    requireAuth,
+    requireSubPermission('manageCatalog', 'catalogManage'),
+    (req: AuthedRequest, res) => {
+      const entityType: CatalogEntityType = req.query.type === 'centre' ? 'centre' : 'assurance';
+      const template = buildCatalogCsvTemplate(entityType);
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${template.filename}"`);
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
+      res.send(Buffer.from(template.content, 'utf8'));
+    }
+  );
+
+  // Hardened CSV import for Assurances & Groupes and Centres & Cliniques
+  app.post(
+    '/api/catalog-entities/import-csv',
+    requireAuth,
+    requireSubPermission('manageCatalog', 'catalogManage'),
+    (req: AuthedRequest, res) => {
+      csvUpload.single('file')(req, res, (uploadErr) => {
+        if (uploadErr) {
+          let msg = 'Impossible de lire le fichier CSV.';
+          if (uploadErr instanceof multer.MulterError) {
+            if (uploadErr.code === 'LIMIT_FILE_SIZE') {
+              msg = 'Le fichier CSV dépasse la taille maximale autorisée (1 Mo).';
+            } else {
+              msg = 'Requête d’envoi de fichier CSV invalide.';
+            }
+          } else if (uploadErr instanceof Error) {
+            msg = uploadErr.message;
+          }
+          res.status(400).json({ error: msg });
+          return;
+        }
+
+        const entityType: CatalogEntityType | null =
+          req.body?.entityType === 'assurance' || req.body?.entityType === 'centre' ? req.body.entityType : null;
+        if (!entityType) {
+          res.status(400).json({ error: 'Type de référentiel invalide (assurance ou centre).' });
+          return;
+        }
+        const file = req.file;
+        if (!file || !file.buffer || file.buffer.length === 0) {
+          res.status(400).json({ error: 'Aucun fichier CSV n’a été fourni.' });
+          return;
+        }
+
+        const nowIso = new Date().toISOString();
+        const canImportGroups = hasSubPermission(req.user!, 'manageCatalog', 'catalogGroups');
+
+        if (entityType === 'centre') {
+          const parsed = parseCentresCsv(file.buffer);
+          if (parsed.error) {
+            res.status(400).json({ error: parsed.error });
+            return;
+          }
+
+          const rejected: CsvRowRejection[] = [...parsed.rejected];
+          let createdEntities = 0;
+          let skippedDuplicates = 0;
+
+          const existingCentresRows = db
+            .prepare("SELECT id, name FROM entity_catalog WHERE entity_type = 'centre' AND deleted_at IS NULL")
+            .all() as Array<{ id: string; name: string }>;
+          const existingCentresMap = new Map<string, string>(
+            existingCentresRows.map((r) => [r.name.trim().toLocaleLowerCase('fr-FR'), r.id])
+          );
+          const insertCentreStmt = db.prepare(
+            "INSERT INTO entity_catalog (id, entity_type, name, notes, created_at) VALUES (?, 'centre', ?, ?, ?)"
+          );
+
+          const runImport = db.transaction(() => {
+            for (const row of parsed.rows) {
+              if (isReservedEntityName(row.centreName)) {
+                rejected.push({ lineNumber: row.lineNumber, reason: 'Nom réservé par le système.' });
+                continue;
+              }
+              const key = row.centreName.toLocaleLowerCase('fr-FR');
+              if (existingCentresMap.has(key)) {
+                skippedDuplicates++;
+                continue;
+              }
+              const newId = createId('cat_ctr');
+              insertCentreStmt.run(newId, row.centreName, row.centreNotes, nowIso);
+              existingCentresMap.set(key, newId);
+              createdEntities++;
+            }
+          });
+
+          try {
+            runImport();
+          } catch (err) {
+            console.error('CSV centre import transaction failed:', err);
+            res.status(500).json({ error: 'Erreur serveur lors de l’importation CSV des centres.' });
+            return;
+          }
+
+          recordAuditLog({
+            userId: req.user!.id,
+            username: req.user!.username,
+            userFullName: req.user!.fullName,
+            action: 'catalog.csv_import',
+            actionLabel: 'Import CSV des centres',
+            category: 'structure',
+            targetType: 'catalog_entity',
+            targetLabel: `${createdEntities} centre(s) importé(s)`,
+            details: `Lignes analysées : ${parsed.totalDataRows} · Créés : ${createdEntities} · Doublons ignorés : ${skippedDuplicates} · Rejetées : ${rejected.length}`,
+          });
+
+          res.json({
+            ok: true,
+            entityType,
+            totalRows: parsed.totalDataRows,
+            createdEntities,
+            createdGroups: 0,
+            skippedDuplicates,
+            skippedGroupsNoPermission: 0,
+            rejected: rejected.slice(0, 50),
+            totalRejected: rejected.length,
+          });
+          return;
+        }
+
+        // Assurances & Groupes import
+        const parsed = parseAssurancesCsv(file.buffer);
+        if (parsed.error) {
+          res.status(400).json({ error: parsed.error });
+          return;
+        }
+
+        const rejected: CsvRowRejection[] = [...parsed.rejected];
+        let createdEntities = 0;
+        let createdGroups = 0;
+        let skippedDuplicates = 0;
+        let skippedGroupsNoPermission = 0;
+
+        const existingAssurancesRows = db
+          .prepare("SELECT id, name FROM entity_catalog WHERE entity_type = 'assurance' AND deleted_at IS NULL")
+          .all() as Array<{ id: string; name: string }>;
+        const existingAssurancesMap = new Map<string, string>(
+          existingAssurancesRows.map((r) => [r.name.trim().toLocaleLowerCase('fr-FR'), r.id])
+        );
+        const existingGroupsRows = db
+          .prepare('SELECT id, catalog_entity_id, name FROM entity_catalog_groups WHERE deleted_at IS NULL')
+          .all() as Array<{ id: string; catalog_entity_id: string; name: string }>;
+        const existingGroupsSet = new Set<string>(
+          existingGroupsRows.map((g) => `${g.catalog_entity_id}::${g.name.trim().toLocaleLowerCase('fr-FR')}`)
+        );
+        const insertAssuranceStmt = db.prepare(
+          "INSERT INTO entity_catalog (id, entity_type, name, notes, created_at) VALUES (?, 'assurance', ?, ?, ?)"
+        );
+        const insertGroupStmt = db.prepare(
+          'INSERT INTO entity_catalog_groups (id, catalog_entity_id, name, notes, created_at) VALUES (?, ?, ?, ?, ?)'
+        );
+
+        const runImport = db.transaction(() => {
+          for (const row of parsed.rows) {
+            if (isReservedEntityName(row.assuranceName)) {
+              rejected.push({ lineNumber: row.lineNumber, reason: 'Nom d’assurance réservé par le système.' });
+              continue;
+            }
+            if (row.groupName && isReservedEntityName(row.groupName)) {
+              rejected.push({ lineNumber: row.lineNumber, reason: 'Nom de groupe réservé par le système.' });
+              continue;
+            }
+
+            const assKey = row.assuranceName.toLocaleLowerCase('fr-FR');
+            let assuranceId = existingAssurancesMap.get(assKey);
+            let createdThisAssurance = false;
+            if (!assuranceId) {
+              assuranceId = createId('cat_ass');
+              insertAssuranceStmt.run(assuranceId, row.assuranceName, row.assuranceNotes, nowIso);
+              existingAssurancesMap.set(assKey, assuranceId);
+              createdEntities++;
+              createdThisAssurance = true;
+            }
+
+            if (row.groupName) {
+              if (!canImportGroups) {
+                skippedGroupsNoPermission++;
+              } else {
+                const grpKey = `${assuranceId}::${row.groupName.toLocaleLowerCase('fr-FR')}`;
+                if (existingGroupsSet.has(grpKey)) {
+                  if (!createdThisAssurance) skippedDuplicates++;
+                } else {
+                  insertGroupStmt.run(createId('cat_grp'), assuranceId, row.groupName, row.groupNotes, nowIso);
+                  existingGroupsSet.add(grpKey);
+                  createdGroups++;
+                }
+              }
+            } else if (!createdThisAssurance) {
+              skippedDuplicates++;
+            }
+          }
+        });
+
+        try {
+          runImport();
+        } catch (err) {
+          console.error('CSV assurance import transaction failed:', err);
+          res.status(500).json({ error: 'Erreur serveur lors de l’importation CSV des assurances.' });
+          return;
+        }
+
+        recordAuditLog({
+          userId: req.user!.id,
+          username: req.user!.username,
+          userFullName: req.user!.fullName,
+          action: 'catalog.csv_import',
+          actionLabel: 'Import CSV des assurances & groupes',
+          category: 'structure',
+          targetType: 'catalog_entity',
+          targetLabel: `${createdEntities} assurance(s), ${createdGroups} groupe(s)`,
+          details: `Lignes analysées : ${parsed.totalDataRows} · Assurances créées : ${createdEntities} · Groupes créés : ${createdGroups} · Doublons ignorés : ${skippedDuplicates} · Rejetées : ${rejected.length}`,
+        });
+
+        res.json({
+          ok: true,
+          entityType,
+          totalRows: parsed.totalDataRows,
+          createdEntities,
+          createdGroups,
+          skippedDuplicates,
+          skippedGroupsNoPermission,
+          rejected: rejected.slice(0, 50),
+          totalRejected: rejected.length,
+        });
       });
     }
   );
