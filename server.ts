@@ -18,6 +18,7 @@ import {
   deleteUploadFileSafely,
   ensureCatalogEntityExists,
   ensureCatalogGroupExists,
+  fixUtf8Mojibake,
   FRENCH_MONTHS_SERVER,
   getBrandSettings,
   hashPassword,
@@ -131,8 +132,36 @@ function getSafeContentType(ext: string, fallbackMime: string): string {
   }
 }
 
+function normalizeUploadedFilename(rawName: string): string {
+  const repaired = fixUtf8Mojibake(rawName || '')
+    .replace(/[\x00-\x1F\x7F]/g, '')
+    .replace(/[\\/]+/g, ' ')
+    .trim();
+  return repaired || 'document';
+}
+
 function sanitizeDownloadFilename(name: string): string {
-  return name.replace(/[\x00-\x1F\x7F"\\;\r\n/]/g, '_').trim().slice(0, 180) || 'document';
+  return fixUtf8Mojibake(name || '')
+    .replace(/[\x00-\x1F\x7F"\\;\r\n/]/g, '_')
+    .trim()
+    .slice(0, 180) || 'document';
+}
+
+function buildContentDispositionHeader(disposition: 'inline' | 'attachment', rawFilename: string): string {
+  const utf8Name = sanitizeDownloadFilename(rawFilename);
+  const asciiFallback =
+    utf8Name
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^\x20-\x7E]/g, '_')
+      .replace(/["\\;]/g, '_')
+      .replace(/\s+/g, ' ')
+      .trim() || 'document';
+  const encodedUtf8 = encodeURIComponent(utf8Name).replace(
+    /['()*]/g,
+    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`
+  );
+  return `${disposition}; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`;
 }
 
 function isValidHexColor(value: unknown): value is string {
@@ -714,16 +743,19 @@ function getScopedTree(user: UserProfile): YearNode[] {
 
 // Multer staging storage for documents (strict extension check; moved to hierarchical /data/uploads after validation)
 const documentUpload = multer({
+  defParamCharset: 'utf8',
   storage: multer.diskStorage({
     destination: (_req, _file, cb) => cb(null, TMP_UPLOADS_DIR),
     filename: (_req, file, cb) => {
-      const ext = path.extname(file.originalname || '').toLowerCase();
+      const cleanName = normalizeUploadedFilename(file.originalname || '');
+      const ext = path.extname(cleanName).toLowerCase();
       cb(null, `${crypto.randomUUID()}${ext}`);
     },
   }),
   limits: { fileSize: 25 * 1024 * 1024, files: 20 },
   fileFilter: (_req, file, cb) => {
-    const ext = path.extname(file.originalname || '').toLowerCase();
+    const cleanName = normalizeUploadedFilename(file.originalname || '');
+    const ext = path.extname(cleanName).toLowerCase();
     if (!ALLOWED_DOC_EXTENSIONS.has(ext)) {
       cb(new Error('Format de fichier non pris en charge. Formats acceptés : PDF, JPG, PNG, WEBP, TXT, DOC, DOCX.'));
       return;
@@ -734,16 +766,19 @@ const documentUpload = multer({
 
 // Multer storage for brand assets (raster images only)
 const brandUpload = multer({
+  defParamCharset: 'utf8',
   storage: multer.diskStorage({
     destination: (_req, _file, cb) => cb(null, BRAND_DIR),
     filename: (_req, file, cb) => {
-      const ext = path.extname(file.originalname || '').toLowerCase();
+      const cleanName = normalizeUploadedFilename(file.originalname || '');
+      const ext = path.extname(cleanName).toLowerCase();
       cb(null, `${crypto.randomUUID()}${ext}`);
     },
   }),
   limits: { fileSize: 5 * 1024 * 1024, files: 1 },
   fileFilter: (_req, file, cb) => {
-    const ext = path.extname(file.originalname || '').toLowerCase();
+    const cleanName = normalizeUploadedFilename(file.originalname || '');
+    const ext = path.extname(cleanName).toLowerCase();
     if (!ALLOWED_BRAND_EXTENSIONS.has(ext)) {
       cb(new Error('Format d’image non autorisé pour le logo/favicon (PNG, JPG, WEBP, ICO uniquement).'));
       return;
@@ -764,10 +799,12 @@ const ALLOWED_CSV_MIMES = new Set([
 ]);
 
 const csvUpload = multer({
+  defParamCharset: 'utf8',
   storage: multer.memoryStorage(),
   limits: { fileSize: CSV_MAX_FILE_BYTES, files: 1, fields: 5 },
   fileFilter: (_req, file, cb) => {
-    const ext = path.extname(file.originalname || '').toLowerCase();
+    const cleanName = normalizeUploadedFilename(file.originalname || '');
+    const ext = path.extname(cleanName).toLowerCase();
     const mime = String(file.mimetype || '').toLowerCase().split(';')[0].trim();
     if (ext !== '.csv') {
       cb(new Error('Format non autorisé : seuls les fichiers .csv sont acceptés.'));
@@ -3597,27 +3634,58 @@ async function startServer() {
         return;
       }
 
+      // Parse optional client-supplied UTF-8 original filenames array for belt-and-suspenders encoding safety
+      let clientOriginalNames: string[] = [];
+      if (typeof req.body?.originalFileNames === 'string') {
+        try {
+          const parsed = JSON.parse(req.body.originalFileNames);
+          if (Array.isArray(parsed)) {
+            clientOriginalNames = parsed.map((v) => (typeof v === 'string' ? v : ''));
+          }
+        } catch {
+          clientOriginalNames = [];
+        }
+      }
+
       // Validate all file formats & file signatures before moving into the hierarchical /data/uploads tree
-      const preparedMeta: Array<{ file: Express.Multer.File; ext: string; fmt: DocumentFormat }> = [];
-      for (const f of files) {
-        const ext = path.extname(f.originalname || '').toLowerCase();
+      const preparedMeta: Array<{
+        file: Express.Multer.File;
+        originalFilename: string;
+        ext: string;
+        fmt: DocumentFormat;
+      }> = [];
+      for (let i = 0; i < files.length; i++) {
+        const f = files[i];
+        const decodedMulterName = normalizeUploadedFilename(f.originalname || f.filename);
+        const multerExt = path.extname(decodedMulterName).toLowerCase();
+        const clientCandidate = clientOriginalNames[i]
+          ? normalizeUploadedFilename(clientOriginalNames[i])
+          : '';
+        const clientExt = clientCandidate ? path.extname(clientCandidate).toLowerCase() : '';
+        const originalFilename =
+          clientCandidate && clientExt === multerExt ? clientCandidate : decodedMulterName;
+        const ext = path.extname(originalFilename).toLowerCase();
         const fmt = detectDocumentFormat(ext, f.mimetype);
         if (!fmt) {
           cleanupFiles();
-          res.status(400).json({ error: `Format non pris en charge pour ${f.originalname}.` });
+          res.status(400).json({ error: `Format non pris en charge pour ${originalFilename}.` });
           return;
         }
         const stagedPath = resolveConfinedPath(TMP_UPLOADS_DIR, f.filename);
         if (!stagedPath || !validateFileMagicBytes(stagedPath, ext)) {
           cleanupFiles();
-          res.status(400).json({ error: `Le contenu du fichier « ${f.originalname} » ne correspond pas à son extension.` });
+          res.status(400).json({
+            error: `Le contenu du fichier « ${originalFilename} » ne correspond pas à son extension.`,
+          });
           return;
         }
-        preparedMeta.push({ file: f, ext, fmt });
+        preparedMeta.push({ file: f, originalFilename, ext, fmt });
       }
 
       const customTitle =
-        typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, MAX_DOC_TITLE_LENGTH) : '';
+        typeof req.body?.title === 'string'
+          ? fixUtf8Mojibake(req.body.title).trim().slice(0, MAX_DOC_TITLE_LENGTH)
+          : '';
       const notes =
         typeof req.body?.notes === 'string' ? req.body.notes.trim().slice(0, MAX_DOC_NOTES_LENGTH) : '';
       const tags = sanitizeDocumentTags(req.body?.tags);
@@ -3645,9 +3713,9 @@ async function startServer() {
 
       try {
         for (let i = 0; i < preparedMeta.length; i++) {
-          const { file: f, ext, fmt } = preparedMeta[i];
+          const { file: f, originalFilename, ext, fmt } = preparedMeta[i];
           const stagedPath = resolveConfinedPath(TMP_UPLOADS_DIR, f.filename);
-          const allocated = allocateUniqueUploadFilePath(subCompanyId, f.originalname || f.filename, ext);
+          const allocated = allocateUniqueUploadFilePath(subCompanyId, originalFilename || f.filename, ext);
           if (!stagedPath || !fs.existsSync(stagedPath) || !allocated) {
             throw new Error('Chemin de stockage invalide.');
           }
@@ -3655,7 +3723,7 @@ async function startServer() {
           movedRelativePaths.push(allocated.storedRelativePath);
 
           const docId = createId('doc');
-          const baseName = path.basename(f.originalname, ext).slice(0, MAX_DOC_TITLE_LENGTH);
+          const baseName = path.basename(originalFilename, ext).slice(0, MAX_DOC_TITLE_LENGTH);
           const finalTitle = (
             customTitle && preparedMeta.length === 1
               ? customTitle
@@ -3667,7 +3735,7 @@ async function startServer() {
           stagedMoves.push({
             docId,
             finalTitle,
-            originalFilename: f.originalname,
+            originalFilename,
             storedRelativePath: allocated.storedRelativePath,
             fmt,
             contentType: getSafeContentType(ext, f.mimetype),
@@ -4075,7 +4143,6 @@ async function startServer() {
 
     const ext = path.extname(row.original_filename || row.stored_filename).toLowerCase();
     const contentType = getSafeContentType(ext, row.mime_type);
-    const safeName = sanitizeDownloadFilename(row.original_filename);
 
     res.setHeader('Content-Type', contentType);
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -4085,7 +4152,7 @@ async function startServer() {
     }
     res.setHeader(
       'Content-Disposition',
-      `${isDownload ? 'attachment' : 'inline'}; filename="${safeName}"`
+      buildContentDispositionHeader(isDownload ? 'attachment' : 'inline', row.original_filename)
     );
     res.sendFile(filePath);
   });
@@ -5555,7 +5622,7 @@ async function startServer() {
     }
     res.setHeader(
       'Content-Disposition',
-      `${isDownload ? 'attachment' : 'inline'}; filename="${sanitizeDownloadFilename(docRow.original_filename)}"`
+      buildContentDispositionHeader(isDownload ? 'attachment' : 'inline', docRow.original_filename)
     );
     res.sendFile(filePath);
   });

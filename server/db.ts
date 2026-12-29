@@ -390,8 +390,42 @@ export function recordAuditLog(entry: AuditLogInput): void {
 
 const UUID_FILENAME_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[a-z0-9]+$/i;
 
+const MOJIBAKE_UTF8_PATTERN =
+  /(?:[\u00C2-\u00DF][\u0080-\u00BF]|[\u00E0-\u00EF][\u0080-\u00BF]{2}|[\u00F0-\u00F4][\u0080-\u00BF]{3})/;
+
+/**
+ * Repairs UTF-8 strings that were mistakenly decoded as ISO-8859-1 / Latin-1
+ * (e.g. "ReÃ§u de paiement NÂ°..." -> "Reçu de paiement N°...") and normalizes to NFC.
+ */
+export function fixUtf8Mojibake(raw: string): string {
+  const input = String(raw || '');
+  if (!input) return '';
+
+  // Only attempt Latin-1 -> UTF-8 recovery if every code point fits in 0x00..0xFF
+  // and the string contains a valid multi-byte UTF-8 sequence represented as Latin-1 chars.
+  let allLatin1 = true;
+  for (let i = 0; i < input.length; i++) {
+    if (input.charCodeAt(i) > 0xff) {
+      allLatin1 = false;
+      break;
+    }
+  }
+
+  if (allLatin1 && MOJIBAKE_UTF8_PATTERN.test(input)) {
+    const decoded = Buffer.from(input, 'latin1').toString('utf8');
+    if (
+      !decoded.includes('\uFFFD') &&
+      Buffer.from(decoded, 'utf8').toString('latin1') === input
+    ) {
+      return decoded.normalize('NFC');
+    }
+  }
+
+  return input.normalize('NFC');
+}
+
 export function sanitizeFsSegment(raw: string, fallback = 'Sans_nom'): string {
-  const cleaned = String(raw || '')
+  const cleaned = fixUtf8Mojibake(raw)
     .replace(/[\x00-\x1F\x7F]/g, '')
     .replace(/[<>:"/\\|?*]/g, '_')
     .replace(/\s+/g, ' ')
@@ -2215,6 +2249,41 @@ export function initDatabase(): void {
       updatePermsStmt.run(JSON.stringify(upgraded), row.id);
     }
     db.prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('super_admin_and_manager_rbac_v1', '1')").run();
+  }
+
+  // Repair any legacy document titles/filenames or audit labels corrupted by Multer Latin-1 decoding
+  const mojibakeMigration = db
+    .prepare("SELECT value FROM app_meta WHERE key = 'repair_mojibake_filenames_v1'")
+    .get() as { value: string } | undefined;
+  if (!mojibakeMigration) {
+    const docRows = db
+      .prepare('SELECT id, title, original_filename FROM documents')
+      .all() as Array<{ id: string; title: string; original_filename: string }>;
+    const updateDocNames = db.prepare(
+      'UPDATE documents SET title = ?, original_filename = ? WHERE id = ?'
+    );
+    const auditRows = db
+      .prepare('SELECT id, target_label FROM audit_logs')
+      .all() as Array<{ id: string; target_label: string }>;
+    const updateAuditLabel = db.prepare('UPDATE audit_logs SET target_label = ? WHERE id = ?');
+
+    const repairTx = db.transaction(() => {
+      for (const row of docRows) {
+        const fixedTitle = fixUtf8Mojibake(row.title);
+        const fixedOrig = fixUtf8Mojibake(row.original_filename);
+        if (fixedTitle !== row.title || fixedOrig !== row.original_filename) {
+          updateDocNames.run(fixedTitle, fixedOrig, row.id);
+        }
+      }
+      for (const row of auditRows) {
+        const fixedLabel = fixUtf8Mojibake(row.target_label);
+        if (fixedLabel !== row.target_label) {
+          updateAuditLabel.run(fixedLabel, row.id);
+        }
+      }
+      db.prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('repair_mojibake_filenames_v1', '1')").run();
+    });
+    repairTx();
   }
 
   // Synchronize the complete folder hierarchy inside /data/uploads (including migrating legacy flat files)

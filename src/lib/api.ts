@@ -100,8 +100,18 @@ export async function fetchAuthenticatedBlob(
     throw new Error(message);
   }
   const disposition = response.headers.get('Content-Disposition') || '';
-  const filenameMatch = disposition.match(/filename="([^"]+)"/i);
-  const filename = filenameMatch?.[1] || null;
+  const utf8FilenameMatch = disposition.match(/filename\*\s*=\s*UTF-8''([^;]+)/i);
+  const asciiFilenameMatch = disposition.match(/filename="([^"]+)"/i);
+  let filename: string | null = null;
+  if (utf8FilenameMatch?.[1]) {
+    try {
+      filename = decodeURIComponent(utf8FilenameMatch[1].trim());
+    } catch {
+      filename = utf8FilenameMatch[1].trim();
+    }
+  } else if (asciiFilenameMatch?.[1]) {
+    filename = asciiFilenameMatch[1];
+  }
   const blob = await response.blob();
   return { blob, contentType: response.headers.get('Content-Type') || blob.type, filename };
 }
@@ -370,6 +380,10 @@ export const api = {
     }
     if (payload.metadata) form.append('metadata', JSON.stringify(payload.metadata));
     if (payload.notes) form.append('notes', payload.notes);
+    form.append(
+      'originalFileNames',
+      JSON.stringify(payload.files.map((file) => file.name))
+    );
     for (const file of payload.files) {
       form.append('files', file);
     }
