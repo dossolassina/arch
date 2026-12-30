@@ -875,7 +875,7 @@ export function SuperAdminView({
                   Version active
                 </span>
                 <span className="font-mono-tabular text-sm font-bold text-brand">
-                  Version {brand.appVersion}
+                  {brand.appName} v{brand.appVersion}
                 </span>
               </div>
             </div>
@@ -1073,7 +1073,7 @@ export function SuperAdminView({
                             <div className="space-y-1 min-w-0">
                               <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
                                 <span className="font-mono-tabular text-sm font-bold text-zinc-950 dark:text-zinc-50">
-                                  Version {entry.version}
+                                  {brand.appName} v{entry.version}
                                 </span>
                                 <span className="text-xs font-semibold text-zinc-600 dark:text-zinc-400">
                                   {RELEASE_TYPE_LABELS[entry.releaseType]}

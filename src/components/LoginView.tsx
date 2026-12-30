@@ -133,7 +133,7 @@ export function LoginView({ brand, onLogin }: LoginViewProps) {
           {formatFooterLegalText(brand.footerLegalText)}
         </span>
         <span className="font-semibold font-mono-tabular text-zinc-900 dark:text-zinc-100">
-          Version {brand.appVersion}
+          {brand.appName} v{brand.appVersion}
         </span>
       </footer>
     </div>

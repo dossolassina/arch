@@ -1070,7 +1070,7 @@ function ArchApp() {
         <footer className="sticky bottom-0 z-20 min-h-14 sm:h-14 px-4 sm:px-6 py-2 sm:py-0 border-t border-zinc-300 dark:border-zinc-800 bg-white dark:bg-[#161920] text-xs font-medium text-zinc-700 dark:text-zinc-300 flex flex-col sm:flex-row items-center justify-between gap-1 sm:gap-2 shrink-0">
           <span className="font-mono-tabular">{formatFooterLegalText(effectiveBrand.footerLegalText)}</span>
           <span className="font-semibold font-mono-tabular text-zinc-900 dark:text-zinc-100">
-            Version {effectiveBrand.appVersion}
+            {effectiveBrand.appName} v{effectiveBrand.appVersion}
           </span>
         </footer>
       </div>
