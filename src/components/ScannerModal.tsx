@@ -70,7 +70,7 @@ interface PreUploadPreviewState {
   pageId?: string;
 }
 
-const EXPECTED_EXTENSION_VERSION = '1.1.0';
+const EXPECTED_EXTENSION_VERSION = '1.1.2';
 const LOCAL_BRIDGE_URL = 'http://127.0.0.1:8787';
 const SAVED_LAN_HOST_KEY = 'ged_scanner_lan_host';
 const DEFAULT_LOCAL_ESCL_ORIGINS = ['http://127.0.0.1:8080', 'http://localhost:8080'];
@@ -1002,6 +1002,7 @@ export function ScannerModal({
             endpoint: selected.endpoint,
             resolution,
             colorMode,
+            inputSource: selected.hasAdf ? inputSource : 'Platen',
           }
         );
         if (!res.ok || !res.data?.dataBase64) {
@@ -1016,25 +1017,89 @@ export function ScannerModal({
         });
         await appendAcquiredBlobs([base64ToBlob(result.dataBase64, result.mimeType || 'image/png')]);
       } else if (selected.source === 'escl' && selected.endpoint) {
-        const esclColor =
-          colorMode === 'Color' ? 'RGB24' : colorMode === 'Gray' ? 'Grayscale8' : 'BlackAndWhite1';
+        const activeSource = selected.hasAdf ? inputSource : 'Platen';
+        let capsXml = '';
+        try {
+          const capRes = await fetch(`${selected.endpoint}/eSCL/ScannerCapabilities`, {
+            method: 'GET',
+            signal: AbortSignal.timeout(4000),
+          });
+          if (capRes.ok) capsXml = await capRes.text();
+        } catch {
+          // fallback to defaults
+        }
+
+        const versionMatch = capsXml.match(/<(?:[a-zA-Z0-9_-]+:)?Version>([^<]+)<\/(?:[a-zA-Z0-9_-]+:)?Version>/i);
+        const capVersion = versionMatch ? versionMatch[1].trim() : '2.0';
+        const pwgNsMatch = capsXml.match(/xmlns:pwg=["']([^"']+)["']/i);
+        const pwgNs = pwgNsMatch ? pwgNsMatch[1].trim() : 'http://www.pwg.org/schemas/2010/12/sm';
+        const sectionTag = activeSource === 'Feeder' ? 'AdfSimplexInputCaps' : 'PlatenInputCaps';
+        const sectionMatch = capsXml.match(
+          new RegExp(`<(?:[a-zA-Z0-9_-]+:)?${sectionTag}[^>]*>([\\s\\S]*?)<\\/(?:[a-zA-Z0-9_-]+:)?${sectionTag}>`, 'i')
+        );
+        const capSection = sectionMatch ? sectionMatch[1] : capsXml;
+        const maxWMatch = capSection.match(/<(?:[a-zA-Z0-9_-]+:)?MaxWidth>(\d+)<\//i);
+        const maxHMatch = capSection.match(/<(?:[a-zA-Z0-9_-]+:)?MaxHeight>(\d+)<\//i);
+        const scanWidth = Math.min(2480, maxWMatch ? Number(maxWMatch[1]) : 2480);
+        const scanHeight = Math.min(3507, maxHMatch ? Number(maxHMatch[1]) : 3507);
+        const resMatches = Array.from(
+          capSection.matchAll(/<(?:[a-zA-Z0-9_-]+:)?XResolution>(\d+)<\//gi),
+          (m) => Number(m[1])
+        ).filter((n) => Number.isFinite(n) && n >= 75);
+        const effectiveRes =
+          resMatches.length > 0 && !resMatches.includes(resolution)
+            ? resMatches.filter((r) => r <= resolution).sort((a, b) => b - a)[0] || resMatches[0]
+            : resolution;
+        // Never pair 1-bit BlackAndWhite1 with image/jpeg (HP M428fdw returns HTTP 409)
+        const jpegColor =
+          colorMode === 'Color' ? 'RGB24' : 'Grayscale8';
+
         const xmlBodies = [
           `<?xml version="1.0" encoding="UTF-8"?>
-<scan:ScanSettings xmlns:scan="http://schemas.hp.com/imaging/escl/2011/05/03" xmlns:pwg="http://www.pwg.org/schemas/2010/12/pwg">
-  <pwg:Version>2.0</pwg:Version>
-  <scan:Intent>Document</scan:Intent>
+<scan:ScanSettings xmlns:pwg="${pwgNs}" xmlns:scan="http://schemas.hp.com/imaging/escl/2011/05/03">
+  <pwg:Version>${capVersion}</pwg:Version>
+  <pwg:ScanRegions>
+    <pwg:ScanRegion>
+      <pwg:Height>${scanHeight}</pwg:Height>
+      <pwg:ContentRegionUnits>escl:ThreeHundredthsOfInches</pwg:ContentRegionUnits>
+      <pwg:Width>${scanWidth}</pwg:Width>
+      <pwg:XOffset>0</pwg:XOffset>
+      <pwg:YOffset>0</pwg:YOffset>
+    </pwg:ScanRegion>
+  </pwg:ScanRegions>
+  <pwg:InputSource>${activeSource}</pwg:InputSource>
   <pwg:DocumentFormat>image/jpeg</pwg:DocumentFormat>
-  <scan:ColorMode>${esclColor}</scan:ColorMode>
-  <scan:XResolution>${resolution}</scan:XResolution>
-  <scan:YResolution>${resolution}</scan:YResolution>
+  <scan:ColorMode>${jpegColor}</scan:ColorMode>
+  <scan:XResolution>${effectiveRes}</scan:XResolution>
+  <scan:YResolution>${effectiveRes}</scan:YResolution>
 </scan:ScanSettings>`,
           `<?xml version="1.0" encoding="UTF-8"?>
-<scan:ScanSettings xmlns:scan="http://schemas.hp.com/imaging/escl/2011/05/03" xmlns:pwg="http://www.pwg.org/schemas/2010/12/pwg">
+<scan:ScanSettings xmlns:pwg="${pwgNs}" xmlns:scan="http://schemas.hp.com/imaging/escl/2011/05/03">
   <pwg:Version>2.0</pwg:Version>
+  <pwg:ScanRegions>
+    <pwg:ScanRegion>
+      <pwg:Height>${scanHeight}</pwg:Height>
+      <pwg:ContentRegionUnits>escl:ThreeHundredthsOfInches</pwg:ContentRegionUnits>
+      <pwg:Width>${scanWidth}</pwg:Width>
+      <pwg:XOffset>0</pwg:XOffset>
+      <pwg:YOffset>0</pwg:YOffset>
+    </pwg:ScanRegion>
+  </pwg:ScanRegions>
+  <pwg:InputSource>${activeSource}</pwg:InputSource>
   <pwg:DocumentFormat>image/jpeg</pwg:DocumentFormat>
-  <scan:ColorMode>${esclColor}</scan:ColorMode>
-  <scan:XResolution>${resolution}</scan:XResolution>
-  <scan:YResolution>${resolution}</scan:YResolution>
+  <scan:DocumentFormatExt>image/jpeg</scan:DocumentFormatExt>
+  <scan:ColorMode>${jpegColor}</scan:ColorMode>
+  <scan:XResolution>${effectiveRes}</scan:XResolution>
+  <scan:YResolution>${effectiveRes}</scan:YResolution>
+</scan:ScanSettings>`,
+          `<?xml version="1.0" encoding="UTF-8"?>
+<scan:ScanSettings xmlns:pwg="${pwgNs}" xmlns:scan="http://schemas.hp.com/imaging/escl/2011/05/03">
+  <pwg:Version>2.0</pwg:Version>
+  <pwg:InputSource>${activeSource}</pwg:InputSource>
+  <pwg:DocumentFormat>image/jpeg</pwg:DocumentFormat>
+  <scan:ColorMode>RGB24</scan:ColorMode>
+  <scan:XResolution>300</scan:XResolution>
+  <scan:YResolution>300</scan:YResolution>
 </scan:ScanSettings>`,
         ];
 
@@ -1042,15 +1107,21 @@ export function ScannerModal({
         for (const body of xmlBodies) {
           jobRes = await fetch(`${selected.endpoint}/eSCL/ScanJobs`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/xml' },
+            headers: { 'Content-Type': 'text/xml' },
             body,
             signal: AbortSignal.timeout(15000),
           });
           if (jobRes.ok) break;
+          if (![400, 409, 415, 500].includes(jobRes.status)) break;
         }
 
         if (!jobRes || !jobRes.ok) {
-          throw new Error('Le scanner eSCL a refusé la commande de numérisation.');
+          const code = jobRes?.status ?? 0;
+          throw new Error(
+            code === 409
+              ? 'Le scanner a refusé la numérisation (code 409). Vérifiez la source (Vitre/ADF), la feuille placée et l’activation de Webscan sur l’imprimante.'
+              : `Le scanner eSCL a refusé la commande de numérisation (code ${code}).`
+          );
         }
 
         const locationHeader = jobRes.headers.get('Location');
@@ -1063,24 +1134,29 @@ export function ScannerModal({
           throw new Error('Origine de tâche eSCL non autorisée.');
         }
 
+        const cleanJobUrl = resolvedJobUrl.toString().replace(/\/$/, '');
         let docRes: Response | null = null;
-        for (let retry = 0; retry < 10; retry++) {
-          docRes = await fetch(`${resolvedJobUrl.toString().replace(/\/$/, '')}/NextDocument`, {
-            method: 'GET',
-            signal: AbortSignal.timeout(45000),
-          });
-          if (docRes.status === 503 && retry < 9) {
-            await sleep(800);
-            continue;
+        try {
+          for (let retry = 0; retry < 12; retry++) {
+            docRes = await fetch(`${cleanJobUrl}/NextDocument`, {
+              method: 'GET',
+              signal: AbortSignal.timeout(45000),
+            });
+            if (docRes.status === 503 && retry < 11) {
+              await sleep(800);
+              continue;
+            }
+            break;
           }
-          break;
-        }
 
-        if (!docRes || !docRes.ok) {
-          throw new Error('Impossible de récupérer la page numérisée depuis le scanner.');
+          if (!docRes || !docRes.ok) {
+            throw new Error('Impossible de récupérer la page numérisée depuis le scanner.');
+          }
+          const docBlob = await docRes.blob();
+          await appendAcquiredBlobs([docBlob]);
+        } finally {
+          fetch(cleanJobUrl, { method: 'DELETE', signal: AbortSignal.timeout(3000) }).catch(() => {});
         }
-        const docBlob = await docRes.blob();
-        await appendAcquiredBlobs([docBlob]);
       } else if (selected.source === 'usb' && selected.usbDevice) {
         try {
           if (!selected.usbDevice.opened) {
@@ -1324,7 +1400,7 @@ export function ScannerModal({
             <div className="p-3 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-xs text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
               <span>
                 Ancienne version d’Arch Scan détectée (v{extVersion}). Mettez à jour vers v
-                {EXPECTED_EXTENSION_VERSION} pour corriger la détection réseau et HTTPS.
+                {EXPECTED_EXTENSION_VERSION} pour corriger la compatibilité HP (erreur 409), le réseau et HTTPS.
               </span>
               <button
                 type="button"

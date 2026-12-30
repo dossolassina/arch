@@ -259,47 +259,87 @@ export function buildWindowsScannerBridgeScript(appOrigin?: string): string {
     '}',
     '',
     'function Invoke-EsclScan {',
-    '  param([string]$Endpoint, [int]$Resolution, [string]$ColorMode)',
+    '  param([string]$Endpoint, [int]$Resolution, [string]$ColorMode, [string]$InputSource = "Platen")',
     '  if (-not (Test-AllowedLanUrl -RawUrl $Endpoint)) { throw "Adresse scanner non autorisee." }',
     '  if ($Resolution -ne 150 -and $Resolution -ne 300 -and $Resolution -ne 600) { $Resolution = 300 }',
+    '  $sourceVal = if ($InputSource -eq "Feeder") { "Feeder" } else { "Platen" }',
     '  $esclColor = "RGB24"',
-    '  if ($ColorMode -eq "Gray") { $esclColor = "Grayscale8" } elseif ($ColorMode -eq "Lineart") { $esclColor = "BlackAndWhite1" }',
+    '  if ($ColorMode -eq "Gray" -or $ColorMode -eq "Lineart") { $esclColor = "Grayscale8" }',
     '  $endpointUri = New-Object System.Uri($Endpoint)',
     '  $cleanEndpoint = $endpointUri.GetLeftPart([System.UriPartial]::Authority)',
-    '  $xmlBody = "<?xml version=`"1.0`" encoding=`"UTF-8`"?><scan:ScanSettings xmlns:scan=`"http://schemas.hp.com/imaging/escl/2011/05/03`" xmlns:pwg=`"http://www.pwg.org/schemas/2010/12/pwg`"><pwg:Version>2.0</pwg:Version><scan:Intent>Document</scan:Intent><pwg:DocumentFormat>image/jpeg</pwg:DocumentFormat><scan:ColorMode>$esclColor</scan:ColorMode><scan:XResolution>$Resolution</scan:XResolution><scan:YResolution>$Resolution</scan:YResolution></scan:ScanSettings>"',
-    '  $jobReq = [System.Net.HttpWebRequest]::Create("$cleanEndpoint/eSCL/ScanJobs")',
-    '  $jobReq.Method = "POST"',
-    '  $jobReq.AllowAutoRedirect = $false',
-    '  $jobReq.ContentType = "application/xml"',
-    '  $jobReq.Timeout = 15000',
-    '  $postBytes = [System.Text.Encoding]::UTF8.GetBytes($xmlBody)',
-    '  $jobReq.ContentLength = $postBytes.Length',
-    '  $reqStream = $jobReq.GetRequestStream()',
-    '  $reqStream.Write($postBytes, 0, $postBytes.Length)',
-    '  $reqStream.Close()',
-    '  $jobResp = $jobReq.GetResponse()',
-    '  $location = $jobResp.Headers["Location"]',
-    '  $jobResp.Close()',
-    '  if ([string]::IsNullOrWhiteSpace($location)) { throw "En-tete Location eSCL absent." }',
+    '  $capVersion = "2.0"',
+    '  $scanWidth = if ($sourceVal -eq "Feeder") { 2480 } else { 2550 }',
+    '  $scanHeight = 3507',
+    '  $effectiveRes = $Resolution',
+    '  try {',
+    '    $capReq = [System.Net.HttpWebRequest]::Create("$cleanEndpoint/eSCL/ScannerCapabilities")',
+    '    $capReq.Method = "GET"',
+    '    $capReq.AllowAutoRedirect = $false',
+    '    $capReq.Timeout = 4000',
+    '    $capResp = $capReq.GetResponse()',
+    '    $capReader = New-Object System.IO.StreamReader($capResp.GetResponseStream(), [System.Text.Encoding]::UTF8)',
+    '    $capXml = $capReader.ReadToEnd()',
+    '    $capReader.Close(); $capResp.Close()',
+    '    if ($capXml -match "<(?:[a-zA-Z0-9_-]+:)?Version>([^<]+)</(?:[a-zA-Z0-9_-]+:)?Version>") { $capVersion = $matches[1].Trim() }',
+    '    $secTag = if ($sourceVal -eq "Feeder") { "AdfSimplexInputCaps" } else { "PlatenInputCaps" }',
+    '    $secXml = $capXml',
+    '    if ($capXml -match "(?s)<(?:[a-zA-Z0-9_-]+:)?$secTag[^>]*>(.*?)</(?:[a-zA-Z0-9_-]+:)?$secTag>") { $secXml = $matches[1] }',
+    '    if ($secXml -match "<(?:[a-zA-Z0-9_-]+:)?MaxWidth>(\\d+)</") { $mw = [int]$matches[1]; if ($mw -gt 0 -and $mw -lt $scanWidth) { $scanWidth = $mw } }',
+    '    if ($secXml -match "<(?:[a-zA-Z0-9_-]+:)?MaxHeight>(\\d+)</") { $mh = [int]$matches[1]; if ($mh -gt 0 -and $mh -lt $scanHeight) { $scanHeight = $mh } }',
+    '    if ($sourceVal -eq "Feeder" -and $effectiveRes -gt 300 -and $secXml -notmatch "<(?:[a-zA-Z0-9_-]+:)?XResolution>600</") { $effectiveRes = 300 }',
+    '  } catch {}',
+    '  $xmlAttempts = @(',
+    '    "<?xml version=`"1.0`" encoding=`"UTF-8`"?><scan:ScanSettings xmlns:pwg=`"http://www.pwg.org/schemas/2010/12/sm`" xmlns:scan=`"http://schemas.hp.com/imaging/escl/2011/05/03`"><pwg:Version>$capVersion</pwg:Version><pwg:ScanRegions><pwg:ScanRegion><pwg:Height>$scanHeight</pwg:Height><pwg:ContentRegionUnits>escl:ThreeHundredthsOfInches</pwg:ContentRegionUnits><pwg:Width>$scanWidth</pwg:Width><pwg:XOffset>0</pwg:XOffset><pwg:YOffset>0</pwg:YOffset></pwg:ScanRegion></pwg:ScanRegions><pwg:InputSource>$sourceVal</pwg:InputSource><pwg:DocumentFormat>image/jpeg</pwg:DocumentFormat><scan:ColorMode>$esclColor</scan:ColorMode><scan:XResolution>$effectiveRes</scan:XResolution><scan:YResolution>$effectiveRes</scan:YResolution></scan:ScanSettings>",',
+    '    "<?xml version=`"1.0`" encoding=`"UTF-8`"?><scan:ScanSettings xmlns:pwg=`"http://www.pwg.org/schemas/2010/12/sm`" xmlns:scan=`"http://schemas.hp.com/imaging/escl/2011/05/03`"><pwg:Version>2.0</pwg:Version><pwg:ScanRegions><pwg:ScanRegion><pwg:Height>$scanHeight</pwg:Height><pwg:ContentRegionUnits>escl:ThreeHundredthsOfInches</pwg:ContentRegionUnits><pwg:Width>$scanWidth</pwg:Width><pwg:XOffset>0</pwg:XOffset><pwg:YOffset>0</pwg:YOffset></pwg:ScanRegion></pwg:ScanRegions><pwg:InputSource>$sourceVal</pwg:InputSource><pwg:DocumentFormat>image/jpeg</pwg:DocumentFormat><scan:DocumentFormatExt>image/jpeg</scan:DocumentFormatExt><scan:ColorMode>$esclColor</scan:ColorMode><scan:XResolution>$effectiveRes</scan:XResolution><scan:YResolution>$effectiveRes</scan:YResolution></scan:ScanSettings>",',
+    '    "<?xml version=`"1.0`" encoding=`"UTF-8`"?><scan:ScanSettings xmlns:pwg=`"http://www.pwg.org/schemas/2010/12/sm`" xmlns:scan=`"http://schemas.hp.com/imaging/escl/2011/05/03`"><pwg:Version>2.0</pwg:Version><pwg:InputSource>$sourceVal</pwg:InputSource><pwg:DocumentFormat>image/jpeg</pwg:DocumentFormat><scan:ColorMode>RGB24</scan:ColorMode><scan:XResolution>300</scan:XResolution><scan:YResolution>300</scan:YResolution></scan:ScanSettings>"',
+    '  )',
+    '  $location = ""',
+    '  $lastJobErr = $null',
+    '  foreach ($xmlBody in $xmlAttempts) {',
+    '    try {',
+    '      $jobReq = [System.Net.HttpWebRequest]::Create("$cleanEndpoint/eSCL/ScanJobs")',
+    '      $jobReq.Method = "POST"',
+    '      $jobReq.AllowAutoRedirect = $false',
+    '      $jobReq.ContentType = "text/xml"',
+    '      $jobReq.Timeout = 15000',
+    '      $postBytes = [System.Text.Encoding]::UTF8.GetBytes($xmlBody)',
+    '      $jobReq.ContentLength = $postBytes.Length',
+    '      $reqStream = $jobReq.GetRequestStream()',
+    '      $reqStream.Write($postBytes, 0, $postBytes.Length)',
+    '      $reqStream.Close()',
+    '      $jobResp = $jobReq.GetResponse()',
+    '      $location = $jobResp.Headers["Location"]',
+    '      $jobResp.Close()',
+    '      if (-not [string]::IsNullOrWhiteSpace($location)) { $lastJobErr = $null; break }',
+    '    } catch {',
+    '      $lastJobErr = $_.Exception.Message',
+    '    }',
+    '  }',
+    '  if ([string]::IsNullOrWhiteSpace($location)) { throw $(if ($lastJobErr) { $lastJobErr } else { "En-tete Location eSCL absent." }) }',
     '  $jobUri = New-Object System.Uri($endpointUri, $location)',
     '  if ($jobUri.Authority -ne $endpointUri.Authority) { throw "Origine de tache eSCL invalide." }',
-    '  $docUrl = $jobUri.AbsoluteUri.TrimEnd("/") + "/NextDocument"',
-    '  $docReq = [System.Net.HttpWebRequest]::Create($docUrl)',
-    '  $docReq.Method = "GET"',
-    '  $docReq.AllowAutoRedirect = $false',
-    '  $docReq.Timeout = 45000',
-    '  $docResp = $docReq.GetResponse()',
-    '  $mime = if ($docResp.ContentType) { ($docResp.ContentType -split ";")[0].Trim().ToLower() } else { "image/jpeg" }',
-    '  if (-not ($mime.StartsWith("image/") -or $mime -eq "application/pdf")) { $docResp.Close(); throw "Type de fichier inattendu." }',
-    '  $docMs = New-Object System.IO.MemoryStream',
-    '  $buf = New-Object byte[] 16384',
-    '  $ds = $docResp.GetResponseStream()',
-    '  while (($n = $ds.Read($buf, 0, $buf.Length)) -gt 0) {',
-    '    if (($docMs.Length + $n) -gt $MAX_SCAN_BYTES) { $docResp.Close(); throw "Document scanne trop volumineux." }',
-    '    $docMs.Write($buf, 0, $n)',
+    '  $cleanJobUrl = $jobUri.AbsoluteUri.TrimEnd("/")',
+    '  $docUrl = $cleanJobUrl + "/NextDocument"',
+    '  try {',
+    '    $docReq = [System.Net.HttpWebRequest]::Create($docUrl)',
+    '    $docReq.Method = "GET"',
+    '    $docReq.AllowAutoRedirect = $false',
+    '    $docReq.Timeout = 45000',
+    '    $docResp = $docReq.GetResponse()',
+    '    $mime = if ($docResp.ContentType) { ($docResp.ContentType -split ";")[0].Trim().ToLower() } else { "image/jpeg" }',
+    '    if (-not ($mime.StartsWith("image/") -or $mime -eq "application/pdf")) { $docResp.Close(); throw "Type de fichier inattendu." }',
+    '    $docMs = New-Object System.IO.MemoryStream',
+    '    $buf = New-Object byte[] 16384',
+    '    $ds = $docResp.GetResponseStream()',
+    '    while (($n = $ds.Read($buf, 0, $buf.Length)) -gt 0) {',
+    '      if (($docMs.Length + $n) -gt $MAX_SCAN_BYTES) { $docResp.Close(); throw "Document scanne trop volumineux." }',
+    '      $docMs.Write($buf, 0, $n)',
+    '    }',
+    '    $docResp.Close()',
+    '    return @{ mimeType = $mime; dataBase64 = [Convert]::ToBase64String($docMs.ToArray()) }',
+    '  } finally {',
+    '    try { $delReq = [System.Net.HttpWebRequest]::Create($cleanJobUrl); $delReq.Method = "DELETE"; $delReq.Timeout = 3000; $delResp = $delReq.GetResponse(); $delResp.Close() } catch {}',
     '  }',
-    '  $docResp.Close()',
-    '  return @{ mimeType = $mime; dataBase64 = [Convert]::ToBase64String($docMs.ToArray()) }',
     '}',
     '',
     '$listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 8787)',
@@ -356,7 +396,8 @@ export function buildWindowsScannerBridgeScript(appOrigin?: string): string {
     '      Send-Json -Stream $stream -StatusCode 200 -StatusText "OK" -Data $res -AllowOrigin $allowOrigin',
     '    } elseif ($req.Method -eq "POST" -and $path -eq "/escl-scan") {',
     '      $payload = $req.Body | ConvertFrom-Json',
-    '      $res = Invoke-EsclScan -Endpoint ([string]$payload.endpoint) -Resolution ([int]$payload.resolution) -ColorMode ([string]$payload.colorMode)',
+    '      $srcVal = if ($payload.inputSource -eq "Feeder") { "Feeder" } else { "Platen" }',
+    '      $res = Invoke-EsclScan -Endpoint ([string]$payload.endpoint) -Resolution ([int]$payload.resolution) -ColorMode ([string]$payload.colorMode) -InputSource $srcVal',
     '      Send-Json -Stream $stream -StatusCode 200 -StatusText "OK" -Data $res -AllowOrigin $allowOrigin',
     '    } else {',
     '      Send-Json -Stream $stream -StatusCode 404 -StatusText "Not Found" -Data @{ error = "Route introuvable." } -AllowOrigin $allowOrigin',
@@ -513,50 +554,126 @@ def probe_escl_host(host_input: str):
     return {"found": False}
 
 
-def run_escl_scan(endpoint: str, resolution: int, color_mode: str):
+def run_escl_scan(endpoint: str, resolution: int, color_mode: str, input_source: str = "Platen"):
     if not is_allowed_lan_url(endpoint):
         raise RuntimeError("Adresse scanner non autorisee.")
     parsed_ep = urllib.parse.urlparse(endpoint)
     clean_ep = f"{parsed_ep.scheme}://{parsed_ep.netloc}"
     res_val = resolution if resolution in (150, 300, 600) else 300
-    escl_color = "RGB24"
-    if color_mode == "Gray":
-        escl_color = "Grayscale8"
-    elif color_mode == "Lineart":
-        escl_color = "BlackAndWhite1"
+    source_val = "Feeder" if input_source == "Feeder" else "Platen"
+    escl_color = "Grayscale8" if color_mode in ("Gray", "Lineart") else "RGB24"
 
-    xml_body = f"""<?xml version="1.0" encoding="UTF-8"?>
-<scan:ScanSettings xmlns:scan="http://schemas.hp.com/imaging/escl/2011/05/03" xmlns:pwg="http://www.pwg.org/schemas/2010/12/pwg">
-  <pwg:Version>2.0</pwg:Version>
-  <scan:Intent>Document</scan:Intent>
+    cap_version = "2.0"
+    scan_width = 2480 if source_val == "Feeder" else 2550
+    scan_height = 3507
+    try:
+        cap_req = urllib.request.Request(f"{clean_ep}/eSCL/ScannerCapabilities", method="GET")
+        with URL_OPENER.open(cap_req, timeout=4) as cap_resp:
+            cap_text = read_limited(cap_resp, MAX_XML_BYTES).decode("utf-8", errors="ignore")
+        ver_m = re.search(r"<(?:[a-zA-Z0-9_-]+:)?Version>([^<]+)</", cap_text, re.I)
+        if ver_m:
+            cap_version = ver_m.group(1).strip()
+        sec_tag = "AdfSimplexInputCaps" if source_val == "Feeder" else "PlatenInputCaps"
+        sec_m = re.search(rf"<(?:[a-zA-Z0-9_-]+:)?{sec_tag}[^>]*>(.*?)</(?:[a-zA-Z0-9_-]+:)?{sec_tag}>", cap_text, re.I | re.S)
+        sec_xml = sec_m.group(1) if sec_m else cap_text
+        mw_m = re.search(r"<(?:[a-zA-Z0-9_-]+:)?MaxWidth>(\\d+)</", sec_xml, re.I)
+        mh_m = re.search(r"<(?:[a-zA-Z0-9_-]+:)?MaxHeight>(\\d+)</", sec_xml, re.I)
+        if mw_m and int(mw_m.group(1)) > 0:
+            scan_width = min(scan_width, int(mw_m.group(1)))
+        if mh_m and int(mh_m.group(1)) > 0:
+            scan_height = min(scan_height, int(mh_m.group(1)))
+        if source_val == "Feeder" and res_val > 300 and not re.search(r"<(?:[a-zA-Z0-9_-]+:)?XResolution>600</", sec_xml, re.I):
+            res_val = 300
+    except Exception:
+        pass
+
+    xml_attempts = [
+        f"""<?xml version="1.0" encoding="UTF-8"?>
+<scan:ScanSettings xmlns:pwg="http://www.pwg.org/schemas/2010/12/sm" xmlns:scan="http://schemas.hp.com/imaging/escl/2011/05/03">
+  <pwg:Version>{cap_version}</pwg:Version>
+  <pwg:ScanRegions>
+    <pwg:ScanRegion>
+      <pwg:Height>{scan_height}</pwg:Height>
+      <pwg:ContentRegionUnits>escl:ThreeHundredthsOfInches</pwg:ContentRegionUnits>
+      <pwg:Width>{scan_width}</pwg:Width>
+      <pwg:XOffset>0</pwg:XOffset>
+      <pwg:YOffset>0</pwg:YOffset>
+    </pwg:ScanRegion>
+  </pwg:ScanRegions>
+  <pwg:InputSource>{source_val}</pwg:InputSource>
   <pwg:DocumentFormat>image/jpeg</pwg:DocumentFormat>
   <scan:ColorMode>{escl_color}</scan:ColorMode>
   <scan:XResolution>{int(res_val)}</scan:XResolution>
   <scan:YResolution>{int(res_val)}</scan:YResolution>
-</scan:ScanSettings>""".encode("utf-8")
+</scan:ScanSettings>""".encode("utf-8"),
+        f"""<?xml version="1.0" encoding="UTF-8"?>
+<scan:ScanSettings xmlns:pwg="http://www.pwg.org/schemas/2010/12/sm" xmlns:scan="http://schemas.hp.com/imaging/escl/2011/05/03">
+  <pwg:Version>2.0</pwg:Version>
+  <pwg:ScanRegions>
+    <pwg:ScanRegion>
+      <pwg:Height>{scan_height}</pwg:Height>
+      <pwg:ContentRegionUnits>escl:ThreeHundredthsOfInches</pwg:ContentRegionUnits>
+      <pwg:Width>{scan_width}</pwg:Width>
+      <pwg:XOffset>0</pwg:XOffset>
+      <pwg:YOffset>0</pwg:YOffset>
+    </pwg:ScanRegion>
+  </pwg:ScanRegions>
+  <pwg:InputSource>{source_val}</pwg:InputSource>
+  <pwg:DocumentFormat>image/jpeg</pwg:DocumentFormat>
+  <scan:DocumentFormatExt>image/jpeg</scan:DocumentFormatExt>
+  <scan:ColorMode>{escl_color}</scan:ColorMode>
+  <scan:XResolution>{int(res_val)}</scan:XResolution>
+  <scan:YResolution>{int(res_val)}</scan:YResolution>
+</scan:ScanSettings>""".encode("utf-8"),
+        f"""<?xml version="1.0" encoding="UTF-8"?>
+<scan:ScanSettings xmlns:pwg="http://www.pwg.org/schemas/2010/12/sm" xmlns:scan="http://schemas.hp.com/imaging/escl/2011/05/03">
+  <pwg:Version>2.0</pwg:Version>
+  <pwg:InputSource>{source_val}</pwg:InputSource>
+  <pwg:DocumentFormat>image/jpeg</pwg:DocumentFormat>
+  <scan:ColorMode>RGB24</scan:ColorMode>
+  <scan:XResolution>300</scan:XResolution>
+  <scan:YResolution>300</scan:YResolution>
+</scan:ScanSettings>""".encode("utf-8"),
+    ]
 
-    req = urllib.request.Request(
-        f"{clean_ep}/eSCL/ScanJobs",
-        data=xml_body,
-        headers={"Content-Type": "application/xml"},
-        method="POST",
-    )
-    with URL_OPENER.open(req, timeout=15) as resp:
-        location = resp.headers.get("Location")
+    location = None
+    last_err = None
+    for xml_body in xml_attempts:
+        try:
+            req = urllib.request.Request(
+                f"{clean_ep}/eSCL/ScanJobs",
+                data=xml_body,
+                headers={"Content-Type": "text/xml"},
+                method="POST",
+            )
+            with URL_OPENER.open(req, timeout=15) as resp:
+                location = resp.headers.get("Location")
+            if location:
+                last_err = None
+                break
+        except Exception as exc:
+            last_err = exc
     if not location:
-        raise RuntimeError("En-tete Location eSCL absent.")
+        raise RuntimeError(str(last_err) if last_err else "En-tete Location eSCL absent.")
 
-    job_url = urllib.parse.urljoin(clean_ep + "/", location).rstrip("/") + "/NextDocument"
+    base_job_url = urllib.parse.urljoin(clean_ep + "/", location).rstrip("/")
+    job_url = base_job_url + "/NextDocument"
     parsed_job = urllib.parse.urlparse(job_url)
     if (parsed_job.scheme, parsed_job.netloc) != (parsed_ep.scheme, parsed_ep.netloc):
         raise RuntimeError("Origine de tache eSCL invalide.")
 
-    with URL_OPENER.open(urllib.request.Request(job_url, method="GET"), timeout=45) as doc:
-        mime = (doc.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip().lower()
-        if not (mime.startswith("image/") or mime == "application/pdf"):
-            raise RuntimeError("Type de fichier inattendu.")
-        data = read_limited(doc, MAX_SCAN_BYTES)
-    return {"mimeType": mime, "dataBase64": base64.b64encode(data).decode("ascii")}
+    try:
+        with URL_OPENER.open(urllib.request.Request(job_url, method="GET"), timeout=45) as doc:
+            mime = (doc.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip().lower()
+            if not (mime.startswith("image/") or mime == "application/pdf"):
+                raise RuntimeError("Type de fichier inattendu.")
+            data = read_limited(doc, MAX_SCAN_BYTES)
+        return {"mimeType": mime, "dataBase64": base64.b64encode(data).decode("ascii")}
+    finally:
+        try:
+            URL_OPENER.open(urllib.request.Request(base_job_url, method="DELETE"), timeout=3).close()
+        except Exception:
+            pass
 
 
 class BridgeHandler(BaseHTTPRequestHandler):
@@ -656,10 +773,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 endpoint = str(payload.get("endpoint") or "").strip()
                 res = int(payload.get("resolution") or 300)
                 mode = str(payload.get("colorMode") or "Color")
+                src = "Feeder" if str(payload.get("inputSource") or "") == "Feeder" else "Platen"
                 if not is_allowed_lan_url(endpoint):
                     self.send_json(400, {"error": "Adresse eSCL invalide ou non autorisee."}, allow_origin)
                     return
-                self.send_json(200, run_escl_scan(endpoint, res, mode), allow_origin)
+                self.send_json(200, run_escl_scan(endpoint, res, mode, src), allow_origin)
             else:
                 self.send_json(404, {"error": "Route introuvable."}, allow_origin)
         except Exception as exc:

@@ -1,4 +1,4 @@
-export const SCANNER_EXTENSION_VERSION = '1.1.0';
+export const SCANNER_EXTENSION_VERSION = '1.1.2';
 
 export function getBrowserExtensionFiles(_allowedOrigin?: string): Array<{ name: string; content: string }> {
   const manifest = {
@@ -320,35 +320,472 @@ async function handleDiscoverSubnet(subnetPrefix) {
   return { ok: true, devices: found };
 }
 
+function extractXmlTag(xml, tagName) {
+  const re = new RegExp('<(?:[a-zA-Z0-9_-]+:)?' + tagName + '(?:\\\\s[^>]*)?>([^<]+)</(?:[a-zA-Z0-9_-]+:)?' + tagName + '>', 'i');
+  const m = String(xml || '').match(re);
+  return m ? m[1].trim() : '';
+}
+
+function extractXmlBlock(xml, tagName) {
+  const re = new RegExp('<(?:[a-zA-Z0-9_-]+:)?' + tagName + '(?:\\\\s[^>]*)?>([\\\\s\\\\S]*?)</(?:[a-zA-Z0-9_-]+:)?' + tagName + '>', 'i');
+  const m = String(xml || '').match(re);
+  return m ? m[1] : '';
+}
+
+function extractAllXmlTags(xml, tagName) {
+  const re = new RegExp('<(?:[a-zA-Z0-9_-]+:)?' + tagName + '(?:\\\\s[^>]*)?>([^<]+)</(?:[a-zA-Z0-9_-]+:)?' + tagName + '>', 'gi');
+  const values = [];
+  const seen = new Set();
+  let m;
+  const src = String(xml || '');
+  while ((m = re.exec(src)) !== null) {
+    const val = m[1].trim();
+    if (val && !seen.has(val)) {
+      seen.add(val);
+      values.push(val);
+    }
+  }
+  return values;
+}
+
+function clampInt(val, min, max) {
+  let n = Math.round(val);
+  if (Number.isFinite(min) && min > 0 && n < min) n = min;
+  if (Number.isFinite(max) && max > 0 && n > max) n = max;
+  return n;
+}
+
+function parseSourceCaps(capsXml, inputSource) {
+  const version = extractXmlTag(capsXml, 'Version') || '2.0';
+  const pwgNsMatch = String(capsXml || '').match(/xmlns:pwg=["']([^"']+)["']/i);
+  const scanNsMatch = String(capsXml || '').match(/xmlns:scan=["']([^"']+)["']/i);
+  const pwgNs = pwgNsMatch ? pwgNsMatch[1].trim() : 'http://www.pwg.org/schemas/2010/12/sm';
+  const scanNs = scanNsMatch ? scanNsMatch[1].trim() : 'http://schemas.hp.com/imaging/escl/2011/05/03';
+
+  let section = '';
+  if (inputSource === 'Feeder') {
+    section = extractXmlBlock(capsXml, 'AdfSimplexInputCaps') || extractXmlBlock(capsXml, 'Adf') || capsXml;
+  } else {
+    section = extractXmlBlock(capsXml, 'PlatenInputCaps') || extractXmlBlock(capsXml, 'Platen') || capsXml;
+  }
+
+  const minWidth = Number.parseInt(extractXmlTag(section, 'MinWidth'), 10) || 300;
+  const maxWidth = Number.parseInt(extractXmlTag(section, 'MaxWidth'), 10) || 2480;
+  const minHeight = Number.parseInt(extractXmlTag(section, 'MinHeight'), 10) || 300;
+  const maxHeight = Number.parseInt(extractXmlTag(section, 'MaxHeight'), 10) || 3507;
+
+  const colorModes = extractAllXmlTags(section, 'ColorMode');
+  const formats = [
+    ...extractAllXmlTags(section, 'DocumentFormat'),
+    ...extractAllXmlTags(section, 'DocumentFormatExt'),
+  ].filter((v, idx, arr) => arr.indexOf(v) === idx);
+  const intents = extractAllXmlTags(section, 'Intent');
+  const resolutions = extractAllXmlTags(section, 'XResolution')
+    .map((v) => Number.parseInt(v, 10))
+    .filter((n) => Number.isFinite(n) && n >= 75 && n <= 2400)
+    .sort((a, b) => a - b);
+
+  // Target A4 full page (2480x3507 in 1/300" units), clamped strictly within scanner limits
+  const width = clampInt(Math.min(2480, maxWidth), minWidth, maxWidth);
+  const height = clampInt(Math.min(3507, maxHeight), minHeight, maxHeight);
+
+  return {
+    version,
+    pwgNs,
+    scanNs,
+    minWidth,
+    maxWidth,
+    minHeight,
+    maxHeight,
+    width,
+    height,
+    colorModes,
+    formats,
+    intents,
+    resolutions,
+  };
+}
+
+function pickSupportedResolution(requested, supportedList) {
+  const req = Number.isFinite(requested) && requested > 0 ? requested : 300;
+  if (!supportedList || supportedList.length === 0) {
+    return req === 150 || req === 600 ? req : 300;
+  }
+  if (supportedList.includes(req)) return req;
+  // Prefer highest supported resolution <= requested (e.g. 600 requested on 300-max HP ADF -> 300)
+  const lowerOrEqual = supportedList.filter((r) => r <= req);
+  if (lowerOrEqual.length > 0) return lowerOrEqual[lowerOrEqual.length - 1];
+  return supportedList[0];
+}
+
+function pickCompatibleColorAndFormat(requestedColorMode, caps, preferredFormat) {
+  const desiredColor =
+    requestedColorMode === 'Gray'
+      ? 'Grayscale8'
+      : requestedColorMode === 'Lineart'
+        ? 'BlackAndWhite1'
+        : 'RGB24';
+
+  const supportedColors = caps && caps.colorModes && caps.colorModes.length > 0 ? caps.colorModes : [];
+  const supportedFormats = caps && caps.formats && caps.formats.length > 0 ? caps.formats : [];
+
+  let format = preferredFormat || 'image/jpeg';
+  if (supportedFormats.length > 0 && !supportedFormats.includes(format)) {
+    if (supportedFormats.includes('image/jpeg')) format = 'image/jpeg';
+    else if (supportedFormats.includes('application/pdf')) format = 'application/pdf';
+    else format = supportedFormats[0];
+  }
+
+  let color = desiredColor;
+  if (supportedColors.length > 0 && !supportedColors.includes(color)) {
+    if (color === 'BlackAndWhite1' && supportedColors.includes('Grayscale8')) {
+      color = 'Grayscale8';
+    } else if (supportedColors.includes('RGB24')) {
+      color = 'RGB24';
+    } else if (supportedColors.includes('Grayscale8')) {
+      color = 'Grayscale8';
+    } else {
+      color = supportedColors[0];
+    }
+  }
+
+  // JPEG cannot encode 1-bit BlackAndWhite1; HP LaserJet Pro M428fdw returns HTTP 409 for that combo.
+  if (color === 'BlackAndWhite1' && format === 'image/jpeg') {
+    if (supportedFormats.includes('application/pdf') && preferredFormat === 'application/pdf') {
+      format = 'application/pdf';
+    } else if (supportedColors.length === 0 || supportedColors.includes('Grayscale8')) {
+      color = 'Grayscale8';
+    } else if (supportedColors.includes('RGB24')) {
+      color = 'RGB24';
+    } else if (supportedFormats.includes('application/pdf')) {
+      format = 'application/pdf';
+    }
+  }
+
+  return { color, format };
+}
+
+async function fetchScannerCapabilitiesXml(endpoint) {
+  try {
+    const { res, finalUrl } = await fetchLan(
+      endpoint + '/eSCL/ScannerCapabilities',
+      { method: 'GET', signal: AbortSignal.timeout(4000) },
+      2
+    );
+    if (!res.ok) return { xml: '', finalOrigin: endpoint };
+    const xml = await res.text();
+    if (!xml || xml.length > MAX_XML_BYTES) return { xml: '', finalOrigin: endpoint };
+    return { xml, finalOrigin: new URL(finalUrl).origin };
+  } catch {
+    return { xml: '', finalOrigin: endpoint };
+  }
+}
+
+async function fetchScannerStatusInfo(endpoint) {
+  try {
+    const { res } = await fetchLan(
+      endpoint + '/eSCL/ScannerStatus',
+      { method: 'GET', signal: AbortSignal.timeout(3500) },
+      2
+    );
+    if (!res.ok) return null;
+    const xml = await res.text();
+    if (!xml || xml.length > MAX_XML_BYTES) return null;
+    return {
+      state: extractXmlTag(xml, 'State'),
+      adfState: extractXmlTag(xml, 'AdfState'),
+    };
+  } catch {
+    return null;
+  }
+}
+
 function buildScanSettingsXml(opts) {
-  const esclColor =
-    opts.colorMode === 'Gray' ? 'Grayscale8' : opts.colorMode === 'Lineart' ? 'BlackAndWhite1' : 'RGB24';
-  const resVal = opts.resolution === 150 || opts.resolution === 600 ? opts.resolution : 300;
+  const version = opts.version || '2.0';
+  const pwgNs = opts.pwgNs || 'http://www.pwg.org/schemas/2010/12/sm';
+  const scanNs = opts.scanNs || 'http://schemas.hp.com/imaging/escl/2011/05/03';
   const format = opts.format || 'image/jpeg';
-  const sourceLine = opts.includeInputSource
-    ? '<scan:InputSource>' + (opts.inputSource === 'Feeder' ? 'Feeder' : 'Platen') + '</scan:InputSource>'
+  const esclColor = opts.esclColor || 'RGB24';
+  const resVal = Number.isFinite(opts.resolution) && opts.resolution > 0 ? Math.round(opts.resolution) : 300;
+
+  const intentLine = opts.intent ? '<scan:Intent>' + opts.intent + '</scan:Intent>' : '';
+  const regionsLine = opts.includeRegions
+    ? '<pwg:ScanRegions>' +
+      '<pwg:ScanRegion>' +
+      '<pwg:Height>' + opts.height + '</pwg:Height>' +
+      '<pwg:ContentRegionUnits>escl:ThreeHundredthsOfInches</pwg:ContentRegionUnits>' +
+      '<pwg:Width>' + opts.width + '</pwg:Width>' +
+      '<pwg:XOffset>0</pwg:XOffset>' +
+      '<pwg:YOffset>0</pwg:YOffset>' +
+      '</pwg:ScanRegion>' +
+      '</pwg:ScanRegions>'
     : '';
-  const intentLine = opts.includeIntent ? '<scan:Intent>Document</scan:Intent>' : '';
+  // Note: InputSource MUST be in the pwg: namespace (http://www.pwg.org/schemas/2010/12/sm).
+  const sourceLine = opts.includeInputSource
+    ? '<pwg:InputSource>' + (opts.inputSource === 'Feeder' ? 'Feeder' : 'Platen') + '</pwg:InputSource>'
+    : '';
+  const formatExtLine = opts.includeFormatExt
+    ? '<scan:DocumentFormatExt>' + format + '</scan:DocumentFormatExt>'
+    : '';
+  const duplexLine =
+    opts.includeDuplex && opts.inputSource === 'Feeder' ? '<scan:Duplex>false</scan:Duplex>' : '';
+
   return (
     '<?xml version="1.0" encoding="UTF-8"?>' +
-    '<scan:ScanSettings xmlns:scan="http://schemas.hp.com/imaging/escl/2011/05/03" xmlns:pwg="http://www.pwg.org/schemas/2010/12/pwg">' +
-    '<pwg:Version>2.0</pwg:Version>' +
-    sourceLine +
+    '<scan:ScanSettings xmlns:pwg="' + pwgNs + '" xmlns:scan="' + scanNs + '">' +
+    '<pwg:Version>' + version + '</pwg:Version>' +
     intentLine +
-    '<pwg:DocumentFormat>' +
-    format +
-    '</pwg:DocumentFormat>' +
-    '<scan:ColorMode>' +
-    esclColor +
-    '</scan:ColorMode>' +
-    '<scan:XResolution>' +
-    resVal +
-    '</scan:XResolution>' +
-    '<scan:YResolution>' +
-    resVal +
-    '</scan:YResolution>' +
+    regionsLine +
+    sourceLine +
+    '<pwg:DocumentFormat>' + format + '</pwg:DocumentFormat>' +
+    formatExtLine +
+    '<scan:ColorMode>' + esclColor + '</scan:ColorMode>' +
+    '<scan:XResolution>' + resVal + '</scan:XResolution>' +
+    '<scan:YResolution>' + resVal + '</scan:YResolution>' +
+    duplexLine +
     '</scan:ScanSettings>'
   );
+}
+
+async function cancelEsclJobQuietly(baseJobUrl) {
+  try {
+    await fetchLan(
+      baseJobUrl,
+      { method: 'DELETE', signal: AbortSignal.timeout(4000) },
+      1
+    );
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
+async function tryCreateEsclJob(endpoint, requestedResolution, requestedColorMode, inputSource) {
+  const capRes = await fetchScannerCapabilitiesXml(endpoint);
+  const activeEndpoint = capRes.finalOrigin || endpoint;
+  const caps = parseSourceCaps(capRes.xml, inputSource);
+
+  // Check scanner readiness before posting a job (wait briefly if Processing, fail fast on empty ADF / jam)
+  let statusInfo = await fetchScannerStatusInfo(activeEndpoint);
+  if (statusInfo && statusInfo.state === 'Processing') {
+    for (let waitTry = 0; waitTry < 4; waitTry++) {
+      await sleep(900);
+      statusInfo = await fetchScannerStatusInfo(activeEndpoint);
+      if (!statusInfo || statusInfo.state !== 'Processing') break;
+    }
+  }
+
+  if (statusInfo) {
+    const adf = String(statusInfo.adfState || '');
+    if (inputSource === 'Feeder') {
+      if (/Empty/i.test(adf)) {
+        return {
+          earlyError:
+            'Le chargeur automatique (ADF) est vide. Placez une feuille dans le chargeur supérieur ou sélectionnez « Vitre (à plat) ».',
+        };
+      }
+      if (/Jam/i.test(adf)) {
+        return {
+          earlyError: 'Bourrage papier détecté dans le chargeur (ADF). Dégagez le papier puis réessayez.',
+        };
+      }
+      if (/DoorOpen|CoverOpen/i.test(adf)) {
+        return {
+          earlyError: 'Le capot du scanner ou du chargeur est ouvert. Refermez-le puis réessayez.',
+        };
+      }
+    }
+    if (/Stopped/i.test(String(statusInfo.state || ''))) {
+      return {
+        earlyError: 'Le scanner est en pause ou en erreur. Vérifiez l’écran de l’imprimante puis réessayez.',
+      };
+    }
+  }
+
+  const resVal = pickSupportedResolution(requestedResolution, caps.resolutions);
+  const primary = pickCompatibleColorAndFormat(requestedColorMode, caps, 'image/jpeg');
+  const pdfPair = pickCompatibleColorAndFormat(requestedColorMode, caps, 'application/pdf');
+  const safeRes = pickSupportedResolution(300, caps.resolutions);
+  const safePair = pickCompatibleColorAndFormat('Color', caps, 'image/jpeg');
+  const supportedIntent =
+    caps.intents.includes('Document')
+      ? 'Document'
+      : caps.intents.includes('TextAndGraphic')
+        ? 'TextAndGraphic'
+        : caps.intents[0] || 'Document';
+
+  const shortVerMatch = String(caps.version || '').match(/^\\d+\\.\\d/);
+  const shortVersion = shortVerMatch ? shortVerMatch[0] : '2.0';
+
+  const attempts = [
+    // 1. Exact Mopria / HP M428fdw profile: official pwg:/sm namespace + capability version + ScanRegions + pwg:InputSource
+    {
+      version: caps.version,
+      pwgNs: caps.pwgNs,
+      scanNs: caps.scanNs,
+      contentType: 'text/xml',
+      resolution: resVal,
+      esclColor: primary.color,
+      format: primary.format,
+      inputSource,
+      includeInputSource: true,
+      includeRegions: true,
+      width: caps.width,
+      height: caps.height,
+      intent: '',
+      includeFormatExt: false,
+      includeDuplex: false,
+    },
+    // 2. Short version (e.g. 2.6) + DocumentFormatExt + Duplex=false for Feeder
+    {
+      version: shortVersion,
+      pwgNs: caps.pwgNs,
+      scanNs: caps.scanNs,
+      contentType: 'text/xml',
+      resolution: resVal,
+      esclColor: primary.color,
+      format: primary.format,
+      inputSource,
+      includeInputSource: true,
+      includeRegions: true,
+      width: caps.width,
+      height: caps.height,
+      intent: '',
+      includeFormatExt: true,
+      includeDuplex: inputSource === 'Feeder',
+    },
+    // 3. Version 2.0 + supported Intent + text/xml
+    {
+      version: '2.0',
+      pwgNs: caps.pwgNs,
+      scanNs: caps.scanNs,
+      contentType: 'text/xml',
+      resolution: resVal,
+      esclColor: primary.color,
+      format: primary.format,
+      inputSource,
+      includeInputSource: true,
+      includeRegions: true,
+      width: caps.width,
+      height: caps.height,
+      intent: supportedIntent,
+      includeFormatExt: true,
+      includeDuplex: inputSource === 'Feeder',
+    },
+    // 4. HP Webscan PDF format clone (application/pdf + DocumentFormatExt)
+    {
+      version: shortVersion,
+      pwgNs: caps.pwgNs,
+      scanNs: caps.scanNs,
+      contentType: 'text/xml',
+      resolution: resVal,
+      esclColor: pdfPair.color,
+      format: pdfPair.format,
+      inputSource,
+      includeInputSource: true,
+      includeRegions: true,
+      width: caps.width,
+      height: caps.height,
+      intent: supportedIntent,
+      includeFormatExt: true,
+      includeDuplex: inputSource === 'Feeder',
+    },
+    // 5. Fallback without ScanRegions (older Canon/Epson/Brother models)
+    {
+      version: '2.0',
+      pwgNs: caps.pwgNs,
+      scanNs: caps.scanNs,
+      contentType: 'application/xml',
+      resolution: resVal,
+      esclColor: primary.color,
+      format: primary.format,
+      inputSource,
+      includeInputSource: true,
+      includeRegions: false,
+      width: caps.width,
+      height: caps.height,
+      intent: '',
+      includeFormatExt: false,
+      includeDuplex: false,
+    },
+    // 6. Safe universal 300 DPI RGB24 JPEG with ScanRegions + pwg:InputSource
+    {
+      version: '2.0',
+      pwgNs: 'http://www.pwg.org/schemas/2010/12/sm',
+      scanNs: 'http://schemas.hp.com/imaging/escl/2011/05/03',
+      contentType: 'text/xml',
+      resolution: safeRes,
+      esclColor: safePair.color,
+      format: safePair.format,
+      inputSource,
+      includeInputSource: true,
+      includeRegions: true,
+      width: caps.width,
+      height: caps.height,
+      intent: '',
+      includeFormatExt: false,
+      includeDuplex: false,
+    },
+    // 7. Minimal fallback without InputSource or Regions
+    {
+      version: '2.0',
+      pwgNs: 'http://www.pwg.org/schemas/2010/12/sm',
+      scanNs: 'http://schemas.hp.com/imaging/escl/2011/05/03',
+      contentType: 'text/xml',
+      resolution: safeRes,
+      esclColor: safePair.color,
+      format: safePair.format,
+      inputSource,
+      includeInputSource: false,
+      includeRegions: false,
+      width: caps.width,
+      height: caps.height,
+      intent: '',
+      includeFormatExt: false,
+      includeDuplex: false,
+    },
+  ];
+
+  let jobRes = null;
+  let finalJobPostUrl = activeEndpoint + '/eSCL/ScanJobs';
+  let lastError = null;
+  let lastErrorBody = '';
+  const seenKeys = new Set();
+
+  for (const cfg of attempts) {
+    const bodyXml = buildScanSettingsXml(cfg);
+    const dedupKey = (cfg.contentType || 'text/xml') + '|' + bodyXml;
+    if (seenKeys.has(dedupKey)) continue;
+    seenKeys.add(dedupKey);
+
+    try {
+      const result = await fetchLan(
+        activeEndpoint + '/eSCL/ScanJobs',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': cfg.contentType || 'text/xml' },
+          body: bodyXml,
+          signal: AbortSignal.timeout(15000),
+        },
+        2
+      );
+      jobRes = result.res;
+      finalJobPostUrl = result.finalUrl;
+      if (jobRes.ok) break;
+      try {
+        const rawErr = await jobRes.text();
+        const plain = String(rawErr || '').replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ').trim();
+        if (plain) lastErrorBody = plain.slice(0, 140);
+      } catch {
+        // ignore body read errors
+      }
+      if (![400, 409, 415, 500].includes(jobRes.status)) break;
+    } catch (err) {
+      lastError = err;
+      break;
+    }
+  }
+
+  return { jobRes, finalJobPostUrl, lastError, lastErrorBody, activeEndpoint, statusInfo, caps };
 }
 
 async function handleScanEscl(payload) {
@@ -361,39 +798,42 @@ async function handleScanEscl(payload) {
   const colorMode = String(payload.colorMode || 'Color');
   const inputSource = payload.inputSource === 'Feeder' ? 'Feeder' : 'Platen';
 
-  const attempts = [
-    { resolution, colorMode, inputSource, includeInputSource: true, includeIntent: true, format: 'image/jpeg' },
-    { resolution, colorMode, inputSource, includeInputSource: false, includeIntent: true, format: 'image/jpeg' },
-    { resolution, colorMode, inputSource, includeInputSource: false, includeIntent: false, format: 'image/jpeg' },
-    { resolution, colorMode, inputSource, includeInputSource: false, includeIntent: false, format: 'application/pdf' },
-    { resolution: 300, colorMode: 'Color', inputSource: 'Platen', includeInputSource: false, includeIntent: false, format: 'image/jpeg' },
-  ];
+  let attemptResult = await tryCreateEsclJob(endpoint, resolution, colorMode, inputSource);
+  if (attemptResult.earlyError) {
+    return { ok: false, error: attemptResult.earlyError };
+  }
 
-  let jobRes = null;
-  let finalJobPostUrl = endpoint + '/eSCL/ScanJobs';
-  let lastError = null;
-
-  for (const cfg of attempts) {
+  // Some HP LaserJet Pro M428fdw firmware allows HTTP GET Capabilities but rejects HTTP POST ScanJobs (403/409/426) unless HTTPS is used.
+  if (
+    !attemptResult.lastError &&
+    attemptResult.jobRes &&
+    !attemptResult.jobRes.ok &&
+    [403, 409, 426].includes(attemptResult.jobRes.status) &&
+    endpoint.toLowerCase().startsWith('http://')
+  ) {
     try {
-      const result = await fetchLan(
-        endpoint + '/eSCL/ScanJobs',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/xml' },
-          body: buildScanSettingsXml(cfg),
-          signal: AbortSignal.timeout(15000),
-        },
-        2
-      );
-      jobRes = result.res;
-      finalJobPostUrl = result.finalUrl;
-      if (jobRes.ok) break;
-      if (![400, 409, 415, 500].includes(jobRes.status)) break;
-    } catch (err) {
-      lastError = err;
-      break;
+      const u = new URL(endpoint);
+      const httpsOrigin = 'https://' + u.hostname;
+      if (isAllowedLanUrl(httpsOrigin)) {
+        const httpsTry = await tryCreateEsclJob(httpsOrigin, resolution, colorMode, inputSource);
+        if (httpsTry.earlyError) {
+          return { ok: false, error: httpsTry.earlyError };
+        }
+        if (httpsTry.jobRes && httpsTry.jobRes.ok) {
+          attemptResult = httpsTry;
+        } else if (httpsTry.lastError && httpsTry.lastError.possibleCertError && httpsTry.lastError.httpsUrl) {
+          // Keep original 409 if HTTPS cert isn't trusted yet, or prompt cert approval when 403/426
+          if (attemptResult.jobRes.status === 403 || attemptResult.jobRes.status === 426) {
+            attemptResult = httpsTry;
+          }
+        }
+      }
+    } catch {
+      // keep initial HTTP attempt result
     }
   }
+
+  const { jobRes, finalJobPostUrl, lastError, lastErrorBody, activeEndpoint } = attemptResult;
 
   if (lastError) {
     if (lastError.possibleCertError && lastError.httpsUrl) {
@@ -412,13 +852,29 @@ async function handleScanEscl(payload) {
 
   if (!jobRes || !jobRes.ok) {
     const code = jobRes ? jobRes.status : 0;
-    const hint =
-      code === 503
-        ? 'Le scanner est occupé ou en veille. Réessayez dans quelques secondes.'
-        : 'Vérifiez qu’une feuille est bien placée et que le scanner est prêt.';
+    const latestStatus = await fetchScannerStatusInfo(activeEndpoint || endpoint);
+    let hint = 'Vérifiez qu’une feuille est bien placée et que le scanner est prêt.';
+    if (code === 503 || (latestStatus && latestStatus.state === 'Processing')) {
+      hint = 'Le scanner est occupé ou une tâche précédente est en cours. Patientez quelques secondes puis réessayez.';
+    } else if (code === 409) {
+      if (inputSource === 'Feeder' && latestStatus && /Empty/i.test(String(latestStatus.adfState || ''))) {
+        hint = 'Le chargeur automatique (ADF) est vide. Placez une feuille dans le chargeur ou choisissez « Vitre (à plat) ».';
+      } else {
+        hint =
+          'Vérifiez la source choisie (Vitre ou Chargeur ADF), qu’aucune numérisation n’est déjà en cours, et que « Numérisation Web / Webscan » est activé dans l’interface web de l’imprimante HP.';
+      }
+    } else if (code === 403) {
+      hint =
+        'Accès refusé par l’imprimante. Activez « Numérisation Web / Webscan » dans les paramètres de sécurité de l’imprimante.';
+    }
+    const diagParts = [];
+    if (latestStatus && latestStatus.state) diagParts.push('État: ' + latestStatus.state);
+    if (latestStatus && latestStatus.adfState) diagParts.push('ADF: ' + latestStatus.adfState);
+    if (lastErrorBody) diagParts.push('Réponse: ' + lastErrorBody);
+    const diagSuffix = diagParts.length > 0 ? ' [' + diagParts.join(' · ') + ']' : '';
     return {
       ok: false,
-      error: 'Le scanner a refusé la numérisation (code ' + code + '). ' + hint,
+      error: 'Le scanner a refusé la numérisation (code ' + code + '). ' + hint + diagSuffix,
     };
   }
 
@@ -428,7 +884,7 @@ async function handleScanEscl(payload) {
   }
 
   const resolvedJobUrl = new URL(locationHeader, finalJobPostUrl);
-  const expectedUrl = new URL(endpoint);
+  const expectedUrl = new URL(activeEndpoint || endpoint);
   if (
     !isAllowedLanUrl(resolvedJobUrl.toString()) ||
     resolvedJobUrl.hostname.toLowerCase() !== expectedUrl.hostname.toLowerCase()
@@ -440,53 +896,58 @@ async function handleScanEscl(payload) {
   const pages = [];
   const maxPages = inputSource === 'Feeder' ? 30 : 1;
 
-  for (let i = 0; i < maxPages; i++) {
-    let docRes = null;
-    for (let retry = 0; retry < 12; retry++) {
-      const fetchResult = await fetchLan(
-        baseJobUrl + '/NextDocument',
-        {
-          method: 'GET',
-          signal: AbortSignal.timeout(45000),
-        },
-        2
-      );
-      docRes = fetchResult.res;
-      if (docRes.status === 503 && retry < 11) {
-        await sleep(800);
-        continue;
+  try {
+    for (let i = 0; i < maxPages; i++) {
+      let docRes = null;
+      for (let retry = 0; retry < 15; retry++) {
+        const fetchResult = await fetchLan(
+          baseJobUrl + '/NextDocument',
+          {
+            method: 'GET',
+            signal: AbortSignal.timeout(45000),
+          },
+          2
+        );
+        docRes = fetchResult.res;
+        if (docRes.status === 503 && retry < 14) {
+          await sleep(800);
+          continue;
+        }
+        break;
       }
-      break;
-    }
 
-    if (!docRes || docRes.status === 404 || docRes.status === 204) {
-      break;
+      if (!docRes || docRes.status === 404 || docRes.status === 204) {
+        break;
+      }
+      if (!docRes.ok) {
+        if (pages.length > 0) break;
+        return {
+          ok: false,
+          error: 'Impossible de récupérer l’image numérisée (code ' + docRes.status + ').',
+        };
+      }
+      const contentType = (docRes.headers.get('Content-Type') || 'image/jpeg').split(';')[0].trim();
+      if (!isAllowedScanMime(contentType)) {
+        return { ok: false, error: 'Type de fichier inattendu renvoyé par le scanner (' + contentType + ').' };
+      }
+      const lenHeader = Number(docRes.headers.get('Content-Length') || '0');
+      if (Number.isFinite(lenHeader) && lenHeader > MAX_SCAN_BYTES) {
+        return { ok: false, error: 'Image numérisée trop volumineuse (> 25 Mo).' };
+      }
+      const buf = await docRes.arrayBuffer();
+      if (buf.byteLength > MAX_SCAN_BYTES) {
+        return { ok: false, error: 'Image numérisée trop volumineuse (> 25 Mo).' };
+      }
+      if (buf.byteLength > 0) {
+        pages.push({
+          mimeType: contentType,
+          dataBase64: arrayBufferToBase64(buf),
+        });
+      }
     }
-    if (!docRes.ok) {
-      if (pages.length > 0) break;
-      return {
-        ok: false,
-        error: 'Impossible de récupérer l’image numérisée (code ' + docRes.status + ').',
-      };
-    }
-    const contentType = (docRes.headers.get('Content-Type') || 'image/jpeg').split(';')[0].trim();
-    if (!isAllowedScanMime(contentType)) {
-      return { ok: false, error: 'Type de fichier inattendu renvoyé par le scanner (' + contentType + ').' };
-    }
-    const lenHeader = Number(docRes.headers.get('Content-Length') || '0');
-    if (Number.isFinite(lenHeader) && lenHeader > MAX_SCAN_BYTES) {
-      return { ok: false, error: 'Image numérisée trop volumineuse (> 25 Mo).' };
-    }
-    const buf = await docRes.arrayBuffer();
-    if (buf.byteLength > MAX_SCAN_BYTES) {
-      return { ok: false, error: 'Image numérisée trop volumineuse (> 25 Mo).' };
-    }
-    if (buf.byteLength > 0) {
-      pages.push({
-        mimeType: contentType,
-        dataBase64: arrayBufferToBase64(buf),
-      });
-    }
+  } finally {
+    // Always release the eSCL job on HP M428fdw so subsequent scans never receive HTTP 409 / 503
+    await cancelEsclJobQuietly(baseJobUrl);
   }
 
   if (pages.length === 0) {
