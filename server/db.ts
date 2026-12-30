@@ -3,7 +3,7 @@ import Database from 'better-sqlite3';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { BrandSettings, UserPermissions, UserProfile, UserSubPermissions } from '../src/types/ged.ts';
+import type { AppVersionEntry, BrandSettings, UserPermissions, UserProfile, UserSubPermissions } from '../src/types/ged.ts';
 import { buildDemoPdfBuffer, buildDemoScanPngBuffer } from './demoFiles.ts';
 
 function resolveConfiguredDirectory(envValue: string | undefined, fallbackDir: string, varName: string): string {
@@ -1068,6 +1068,8 @@ export function getBrandSettings(): BrandSettings {
       primaryColor: '#1D4ED8',
       secondaryColor: '#0F172A',
       themeMode: 'light',
+      appVersion: '1.0.0',
+      portalSubtitle: 'Portail d’archivage documentaire',
       welcomeMessage:
         'Accédez à votre espace sécurisé de gestion électronique de documents et d’archivage multi-classeurs.',
       footerLegalText: `© ${currentYear} Arch — Gestion Électronique de Documents. Tous droits réservés.`,
@@ -1080,9 +1082,33 @@ export function getBrandSettings(): BrandSettings {
     primaryColor: row.primary_color,
     secondaryColor: row.secondary_color,
     themeMode: row.theme_mode === 'dark' ? 'dark' : 'light',
+    appVersion: typeof row.app_version === 'string' && row.app_version.trim() ? row.app_version.trim() : '1.0.0',
+    portalSubtitle:
+      typeof row.portal_subtitle === 'string' ? row.portal_subtitle : 'Portail d’archivage documentaire',
     welcomeMessage: row.welcome_message,
     footerLegalText: syncCopyrightYear(row.footer_legal_text),
   };
+}
+
+export function getAppVersions(): AppVersionEntry[] {
+  const rows = db
+    .prepare(
+      `SELECT id, version, release_type, title, notes, is_current, created_by_name, released_at
+       FROM app_versions
+       ORDER BY is_current DESC, released_at DESC, rowid DESC`
+    )
+    .all() as any[];
+
+  return rows.map((row) => ({
+    id: row.id,
+    version: row.version,
+    releaseType: row.release_type === 'major' || row.release_type === 'patch' ? row.release_type : 'minor',
+    title: row.title || '',
+    notes: row.notes || '',
+    isCurrent: Boolean(row.is_current),
+    createdByName: row.created_by_name || 'Système',
+    releasedAt: row.released_at,
+  }));
 }
 
 function clearDirectoryTreeSafely(baseDir: string, currentDir: string = baseDir): void {
@@ -1290,14 +1316,30 @@ export function resetAllApplicationData(
       `INSERT OR REPLACE INTO brand_settings (
         id, app_name, logo_filename, favicon_filename,
         primary_color, secondary_color, theme_mode,
-        welcome_message, footer_legal_text
-      ) VALUES (1, ?, NULL, NULL, ?, ?, 'light', ?, ?)`
+        app_version, portal_subtitle, welcome_message, footer_legal_text
+      ) VALUES (1, ?, NULL, NULL, ?, ?, 'light', ?, ?, ?, ?)`
     ).run(
       'Arch',
       '#16428B',
       '#101216',
+      '1.0.0',
+      'Portail d’archivage documentaire',
       'Accédez à votre espace sécurisé de gestion électronique de documents et d’archivage multi-classeurs.',
       `© ${currentYear} Arch — Gestion Électronique de Documents. Tous droits réservés.`
+    );
+
+    db.prepare('DELETE FROM app_versions').run();
+    db.prepare(
+      `INSERT INTO app_versions (
+        id, version, release_type, title, notes, is_current, created_by_name, released_at
+      ) VALUES (?, ?, 'major', ?, ?, 1, ?, ?)`
+    ).run(
+      'ver_initial',
+      '1.0.0',
+      'Version initiale',
+      'Mise en service initiale de la plateforme.',
+      actor.fullName,
+      new Date().toISOString()
     );
 
     db.prepare('DELETE FROM entity_catalog_groups').run();
@@ -1364,8 +1406,21 @@ export function initDatabase(): void {
       primary_color TEXT NOT NULL,
       secondary_color TEXT NOT NULL,
       theme_mode TEXT NOT NULL DEFAULT 'light',
+      app_version TEXT NOT NULL DEFAULT '1.0.0',
+      portal_subtitle TEXT NOT NULL DEFAULT 'Portail d’archivage documentaire',
       welcome_message TEXT NOT NULL,
       footer_legal_text TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS app_versions (
+      id TEXT PRIMARY KEY,
+      version TEXT NOT NULL UNIQUE,
+      release_type TEXT NOT NULL DEFAULT 'minor',
+      title TEXT NOT NULL DEFAULT '',
+      notes TEXT NOT NULL DEFAULT '',
+      is_current INTEGER NOT NULL DEFAULT 0,
+      created_by_name TEXT NOT NULL DEFAULT 'Système',
+      released_at TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS document_types (
@@ -1909,18 +1964,33 @@ export function initDatabase(): void {
     CREATE INDEX IF NOT EXISTS idx_entity_catalog_groups_deleted ON entity_catalog_groups(deleted_at);
   `);
 
+  // Ensure portal_subtitle and app_version columns exist on existing databases
+  const brandCols = db.prepare('PRAGMA table_info(brand_settings)').all() as Array<{ name: string }>;
+  if (!brandCols.some((c) => c.name === 'portal_subtitle')) {
+    db.exec(
+      "ALTER TABLE brand_settings ADD COLUMN portal_subtitle TEXT NOT NULL DEFAULT 'Portail d’archivage documentaire'"
+    );
+  }
+  if (!brandCols.some((c) => c.name === 'app_version')) {
+    db.exec("ALTER TABLE brand_settings ADD COLUMN app_version TEXT NOT NULL DEFAULT '1.0.0'");
+  }
+
   // Seed white-label defaults
-  const brandRow = db.prepare('SELECT id FROM brand_settings WHERE id = 1').get();
+  const brandRow = db.prepare('SELECT id, app_version FROM brand_settings WHERE id = 1').get() as
+    | { id: number; app_version?: string }
+    | undefined;
   if (!brandRow) {
     db.prepare(
       `INSERT INTO brand_settings (
         id, app_name, logo_filename, favicon_filename, primary_color, secondary_color,
-        theme_mode, welcome_message, footer_legal_text
-      ) VALUES (1, ?, NULL, NULL, ?, ?, 'light', ?, ?)`
+        theme_mode, app_version, portal_subtitle, welcome_message, footer_legal_text
+      ) VALUES (1, ?, NULL, NULL, ?, ?, 'light', ?, ?, ?, ?)`
     ).run(
       'Arch',
       '#16428B',
       '#101216',
+      '1.0.0',
+      'Portail d’archivage documentaire',
       'Accédez à votre espace sécurisé de gestion électronique de documents et d’archivage multi-classeurs.',
       `© ${new Date().getFullYear()} Arch — Gestion Électronique de Documents. Tous droits réservés.`
     );
@@ -1928,6 +1998,25 @@ export function initDatabase(): void {
     db.prepare(
       "UPDATE brand_settings SET welcome_message = REPLACE(welcome_message, 'multi-filiales', 'multi-classeurs') WHERE welcome_message LIKE '%multi-filiales%'"
     ).run();
+  }
+
+  // Seed initial version history entry if empty
+  const versionCount = (db.prepare('SELECT COUNT(*) as c FROM app_versions').get() as any).c;
+  if (versionCount === 0) {
+    const initialVer =
+      brandRow && typeof brandRow.app_version === 'string' && brandRow.app_version.trim()
+        ? brandRow.app_version.trim()
+        : '1.0.0';
+    db.prepare(
+      `INSERT INTO app_versions (
+        id, version, release_type, title, notes, is_current, created_by_name, released_at
+      ) VALUES ('ver_initial', ?, 'major', ?, ?, 1, 'Système', ?)`
+    ).run(
+      initialVer,
+      'Version initiale',
+      'Mise en service initiale de la plateforme.',
+      new Date().toISOString()
+    );
   }
 
   // Seed mandatory default document types

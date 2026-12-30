@@ -20,6 +20,7 @@ import {
   ensureCatalogGroupExists,
   fixUtf8Mojibake,
   FRENCH_MONTHS_SERVER,
+  getAppVersions,
   getBrandSettings,
   hashPassword,
   hashSessionToken,
@@ -6524,6 +6525,10 @@ async function startServer() {
     const primaryColor = isValidHexColor(req.body?.primaryColor) ? req.body.primaryColor : current.primaryColor;
     const secondaryColor = isValidHexColor(req.body?.secondaryColor) ? req.body.secondaryColor : current.secondaryColor;
     const themeMode = req.body?.themeMode === 'dark' ? 'dark' : 'light';
+    const portalSubtitle =
+      typeof req.body?.portalSubtitle === 'string'
+        ? req.body.portalSubtitle.trim().slice(0, 120)
+        : current.portalSubtitle;
     const welcomeMessage =
       typeof req.body?.welcomeMessage === 'string' ? req.body.welcomeMessage.trim().slice(0, 400) : current.welcomeMessage;
     const footerLegalText =
@@ -6532,9 +6537,9 @@ async function startServer() {
     db.prepare(
       `UPDATE brand_settings SET
         app_name = ?, primary_color = ?, secondary_color = ?, theme_mode = ?,
-        welcome_message = ?, footer_legal_text = ?
+        portal_subtitle = ?, welcome_message = ?, footer_legal_text = ?
        WHERE id = 1`
-    ).run(appName, primaryColor, secondaryColor, themeMode, welcomeMessage, footerLegalText);
+    ).run(appName, primaryColor, secondaryColor, themeMode, portalSubtitle, welcomeMessage, footerLegalText);
 
     recordAuditLog({
       userId: req.user!.id,
@@ -6654,6 +6659,203 @@ async function startServer() {
       targetLabel: kind === 'favicon' ? 'Favicon' : 'Logo',
     });
     res.json({ brand: getBrandSettings() });
+  });
+
+  // SUPER ADMIN: Application versioning module
+  const isValidSemVer = (value: unknown): value is string =>
+    typeof value === 'string' &&
+    value.trim().length > 0 &&
+    value.trim().length <= 32 &&
+    /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(value.trim());
+
+  app.get('/api/admin/versions', requireAuth, requireSuperAdmin, (_req: AuthedRequest, res) => {
+    const brand = getBrandSettings();
+    res.json({ currentVersion: brand.appVersion, versions: getAppVersions() });
+  });
+
+  app.post('/api/admin/versions', requireAuth, requireSuperAdmin, (req: AuthedRequest, res) => {
+    const rawVersion = typeof req.body?.version === 'string' ? req.body.version.trim().replace(/^v/i, '') : '';
+    if (!isValidSemVer(rawVersion)) {
+      res.status(400).json({
+        error: 'Format de version invalide. Utilisez le format sémantique (ex : 1.0.1, 1.2.0 ou 2.0.0-beta.1).',
+      });
+      return;
+    }
+
+    const releaseType =
+      req.body?.releaseType === 'major' || req.body?.releaseType === 'patch' ? req.body.releaseType : 'minor';
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 120) : '';
+    const notes = typeof req.body?.notes === 'string' ? req.body.notes.trim().slice(0, 1000) : '';
+    const setAsCurrent = req.body?.setAsCurrent !== false;
+
+    const existing = db.prepare('SELECT id FROM app_versions WHERE lower(version) = lower(?)').get(rawVersion);
+    if (existing) {
+      res.status(409).json({ error: `La version ${rawVersion} existe déjà dans l’historique.` });
+      return;
+    }
+
+    const id = createId('ver');
+    const releasedAt = new Date().toISOString();
+
+    const publishTx = db.transaction(() => {
+      if (setAsCurrent) {
+        db.prepare('UPDATE app_versions SET is_current = 0').run();
+      }
+      db.prepare(
+        `INSERT INTO app_versions (
+          id, version, release_type, title, notes, is_current, created_by_name, released_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(id, rawVersion, releaseType, title, notes, setAsCurrent ? 1 : 0, req.user!.fullName, releasedAt);
+
+      if (setAsCurrent) {
+        db.prepare('UPDATE brand_settings SET app_version = ? WHERE id = 1').run(rawVersion);
+      }
+    });
+
+    publishTx();
+
+    recordAuditLog({
+      userId: req.user!.id,
+      username: req.user!.username,
+      userFullName: req.user!.fullName,
+      action: 'admin.version_publish',
+      actionLabel: 'Publication de version',
+      category: 'admin',
+      targetType: 'version',
+      targetId: id,
+      targetLabel: `Version ${rawVersion}`,
+      details: title || `Type : ${releaseType}`,
+    });
+
+    res.status(201).json({ brand: getBrandSettings(), versions: getAppVersions() });
+  });
+
+  app.patch('/api/admin/versions/:id', requireAuth, requireSuperAdmin, (req: AuthedRequest, res) => {
+    const id = String(req.params.id || '');
+    const existing = db
+      .prepare('SELECT id, version, release_type, title, notes, is_current FROM app_versions WHERE id = ?')
+      .get(id) as any;
+    if (!existing) {
+      res.status(404).json({ error: 'Version introuvable.' });
+      return;
+    }
+
+    const nextVersion =
+      typeof req.body?.version === 'string' ? req.body.version.trim().replace(/^v/i, '') : existing.version;
+    if (!isValidSemVer(nextVersion)) {
+      res.status(400).json({
+        error: 'Format de version invalide. Utilisez le format sémantique (ex : 1.0.1, 1.2.0 ou 2.0.0-beta.1).',
+      });
+      return;
+    }
+
+    const duplicate = db
+      .prepare('SELECT id FROM app_versions WHERE lower(version) = lower(?) AND id != ?')
+      .get(nextVersion, id);
+    if (duplicate) {
+      res.status(409).json({ error: `La version ${nextVersion} existe déjà.` });
+      return;
+    }
+
+    const releaseType =
+      req.body?.releaseType === 'major' || req.body?.releaseType === 'minor' || req.body?.releaseType === 'patch'
+        ? req.body.releaseType
+        : existing.release_type;
+    const title =
+      typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 120) : existing.title || '';
+    const notes =
+      typeof req.body?.notes === 'string' ? req.body.notes.trim().slice(0, 1000) : existing.notes || '';
+
+    const updateTx = db.transaction(() => {
+      db.prepare('UPDATE app_versions SET version = ?, release_type = ?, title = ?, notes = ? WHERE id = ?').run(
+        nextVersion,
+        releaseType,
+        title,
+        notes,
+        id
+      );
+      if (existing.is_current) {
+        db.prepare('UPDATE brand_settings SET app_version = ? WHERE id = 1').run(nextVersion);
+      }
+    });
+
+    updateTx();
+
+    recordAuditLog({
+      userId: req.user!.id,
+      username: req.user!.username,
+      userFullName: req.user!.fullName,
+      action: 'admin.version_update',
+      actionLabel: 'Modification de version',
+      category: 'admin',
+      targetType: 'version',
+      targetId: id,
+      targetLabel: `Version ${nextVersion}`,
+      details: title || undefined,
+    });
+
+    res.json({ brand: getBrandSettings(), versions: getAppVersions() });
+  });
+
+  app.post('/api/admin/versions/:id/activate', requireAuth, requireSuperAdmin, (req: AuthedRequest, res) => {
+    const id = String(req.params.id || '');
+    const target = db.prepare('SELECT id, version, title FROM app_versions WHERE id = ?').get(id) as any;
+    if (!target) {
+      res.status(404).json({ error: 'Version introuvable.' });
+      return;
+    }
+
+    const activateTx = db.transaction(() => {
+      db.prepare('UPDATE app_versions SET is_current = 0').run();
+      db.prepare('UPDATE app_versions SET is_current = 1 WHERE id = ?').run(id);
+      db.prepare('UPDATE brand_settings SET app_version = ? WHERE id = 1').run(target.version);
+    });
+
+    activateTx();
+
+    recordAuditLog({
+      userId: req.user!.id,
+      username: req.user!.username,
+      userFullName: req.user!.fullName,
+      action: 'admin.version_activate',
+      actionLabel: 'Activation de version',
+      category: 'admin',
+      targetType: 'version',
+      targetId: id,
+      targetLabel: `Version ${target.version}`,
+      details: target.title || undefined,
+    });
+
+    res.json({ brand: getBrandSettings(), versions: getAppVersions() });
+  });
+
+  app.delete('/api/admin/versions/:id', requireAuth, requireSuperAdmin, (req: AuthedRequest, res) => {
+    const id = String(req.params.id || '');
+    const target = db.prepare('SELECT id, version, is_current FROM app_versions WHERE id = ?').get(id) as any;
+    if (!target) {
+      res.status(404).json({ error: 'Version introuvable.' });
+      return;
+    }
+    if (target.is_current) {
+      res.status(400).json({ error: 'Impossible de supprimer la version actuellement active.' });
+      return;
+    }
+
+    db.prepare('DELETE FROM app_versions WHERE id = ?').run(id);
+
+    recordAuditLog({
+      userId: req.user!.id,
+      username: req.user!.username,
+      userFullName: req.user!.fullName,
+      action: 'admin.version_delete',
+      actionLabel: 'Suppression de version',
+      category: 'admin',
+      targetType: 'version',
+      targetId: id,
+      targetLabel: `Version ${target.version}`,
+    });
+
+    res.json({ versions: getAppVersions() });
   });
 
   // ADMIN: Customizable document types

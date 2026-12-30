@@ -1,4 +1,6 @@
 import type {
+  AppVersionEntry,
+  AppVersionReleaseType,
   AuditCategory,
   AuditLogRecord,
   BrandSettings,
@@ -579,6 +581,46 @@ export const api = {
 
   deleteBrandAsset: (kind: 'logo' | 'favicon') =>
     apiRequest<{ brand: BrandSettings }>(`/api/admin/brand/asset/${kind}`, { method: 'DELETE' }),
+
+  // Super Admin: Application versioning
+  getAppVersions: () =>
+    apiRequest<{ currentVersion: string; versions: AppVersionEntry[] }>('/api/admin/versions'),
+
+  publishAppVersion: (payload: {
+    version: string;
+    releaseType: AppVersionReleaseType;
+    title: string;
+    notes: string;
+    setAsCurrent?: boolean;
+  }) =>
+    apiRequest<{ brand: BrandSettings; versions: AppVersionEntry[] }>('/api/admin/versions', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateAppVersion: (
+    id: string,
+    payload: {
+      version?: string;
+      releaseType?: AppVersionReleaseType;
+      title?: string;
+      notes?: string;
+    }
+  ) =>
+    apiRequest<{ brand: BrandSettings; versions: AppVersionEntry[] }>(`/api/admin/versions/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  activateAppVersion: (id: string) =>
+    apiRequest<{ brand: BrandSettings; versions: AppVersionEntry[] }>(`/api/admin/versions/${id}/activate`, {
+      method: 'POST',
+    }),
+
+  deleteAppVersion: (id: string) =>
+    apiRequest<{ versions: AppVersionEntry[] }>(`/api/admin/versions/${id}`, {
+      method: 'DELETE',
+    }),
 
   createDocumentType: (label: string, color: string) =>
     apiRequest<{ documentTypes: DocumentTypeItem[] }>('/api/admin/document-types', {

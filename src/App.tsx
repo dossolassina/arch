@@ -67,6 +67,8 @@ const DEFAULT_BRAND: BrandSettings = {
   primaryColor: '#1D4ED8',
   secondaryColor: '#0F172A',
   themeMode: 'light',
+  appVersion: '1.0.0',
+  portalSubtitle: 'Portail d’archivage documentaire',
   welcomeMessage:
     'Accédez à votre espace sécurisé de gestion électronique de documents et d’archivage multi-classeurs.',
   footerLegalText: `© ${new Date().getFullYear()} Arch — Gestion Électronique de Documents. Tous droits réservés.`,
@@ -1067,7 +1069,9 @@ function ArchApp() {
         {/* Fixed white-label footer aligned with sidebar bottom bar */}
         <footer className="sticky bottom-0 z-20 min-h-14 sm:h-14 px-4 sm:px-6 py-2 sm:py-0 border-t border-zinc-300 dark:border-zinc-800 bg-white dark:bg-[#161920] text-xs font-medium text-zinc-700 dark:text-zinc-300 flex flex-col sm:flex-row items-center justify-between gap-1 sm:gap-2 shrink-0">
           <span className="font-mono-tabular">{formatFooterLegalText(effectiveBrand.footerLegalText)}</span>
-          <span className="font-semibold text-zinc-900 dark:text-zinc-100">{effectiveBrand.appName}</span>
+          <span className="font-semibold font-mono-tabular text-zinc-900 dark:text-zinc-100">
+            Version {effectiveBrand.appVersion}
+          </span>
         </footer>
       </div>
 

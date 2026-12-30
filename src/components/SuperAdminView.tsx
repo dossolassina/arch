@@ -1,19 +1,45 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
+  CheckCircle2,
   Crown,
   Edit2,
   Palette,
+  Plus,
   RotateCcw,
   Save,
+  Tag,
   Trash2,
   Upload,
   UserPlus,
   X,
 } from 'lucide-react';
-import type { BrandSettings, DocumentTypeItem, UserProfile } from '../types/ged.ts';
+import type {
+  AppVersionEntry,
+  AppVersionReleaseType,
+  BrandSettings,
+  DocumentTypeItem,
+  UserProfile,
+} from '../types/ged.ts';
 import { api } from '../lib/api.ts';
 import { formatDateFr, formatFooterLegalText } from '../lib/format.ts';
+
+function computeNextSemVer(currentVersion: string, bump: AppVersionReleaseType): string {
+  const clean = (currentVersion || '1.0.0').trim().replace(/^v/i, '').split('-')[0];
+  const parts = clean.split('.').map((n) => Number.parseInt(n, 10));
+  const major = Number.isFinite(parts[0]) && parts[0] >= 0 ? parts[0] : 1;
+  const minor = Number.isFinite(parts[1]) && parts[1] >= 0 ? parts[1] : 0;
+  const patch = Number.isFinite(parts[2]) && parts[2] >= 0 ? parts[2] : 0;
+  if (bump === 'major') return `${major + 1}.0.0`;
+  if (bump === 'minor') return `${major}.${minor + 1}.0`;
+  return `${major}.${minor}.${patch + 1}`;
+}
+
+const RELEASE_TYPE_LABELS: Record<AppVersionReleaseType, string> = {
+  major: 'Majeure',
+  minor: 'Mineure',
+  patch: 'Correctif',
+};
 
 interface SuperAdminViewProps {
   activeTab: 'users' | 'brand';
@@ -60,9 +86,27 @@ export function SuperAdminView({
   const logoInputRef = useRef<HTMLInputElement | null>(null);
   const faviconInputRef = useRef<HTMLInputElement | null>(null);
   const [appName, setAppName] = useState(brand.appName);
+  const [portalSubtitle, setPortalSubtitle] = useState(brand.portalSubtitle);
   const [welcomeMessage, setWelcomeMessage] = useState(brand.welcomeMessage);
   const [footerLegalText, setFooterLegalText] = useState(() => formatFooterLegalText(brand.footerLegalText));
   const [savingBrand, setSavingBrand] = useState(false);
+
+  // Versioning module state
+  const [versions, setVersions] = useState<AppVersionEntry[]>([]);
+  const [loadingVersions, setLoadingVersions] = useState(false);
+  const [newVersion, setNewVersion] = useState(() => computeNextSemVer(brand.appVersion, 'patch'));
+  const [newReleaseType, setNewReleaseType] = useState<AppVersionReleaseType>('patch');
+  const [newVersionTitle, setNewVersionTitle] = useState('');
+  const [newVersionNotes, setNewVersionNotes] = useState('');
+  const [publishingVersion, setPublishingVersion] = useState(false);
+  const [editingVersionId, setEditingVersionId] = useState<string | null>(null);
+  const [editVersionStr, setEditVersionStr] = useState('');
+  const [editReleaseType, setEditReleaseType] = useState<AppVersionReleaseType>('minor');
+  const [editVersionTitle, setEditVersionTitle] = useState('');
+  const [editVersionNotes, setEditVersionNotes] = useState('');
+  const [savingVersionEdit, setSavingVersionEdit] = useState(false);
+  const [activatingVersionId, setActivatingVersionId] = useState<string | null>(null);
+  const [deletingVersionId, setDeletingVersionId] = useState<string | null>(null);
 
   // Full data reset modal state (10-char alphanumeric code + 30s cancellable countdown)
   const [resetModalOpen, setResetModalOpen] = useState(false);
@@ -90,9 +134,10 @@ export function SuperAdminView({
 
   useEffect(() => {
     setAppName(brand.appName);
+    setPortalSubtitle(brand.portalSubtitle);
     setWelcomeMessage(brand.welcomeMessage);
     setFooterLegalText(formatFooterLegalText(brand.footerLegalText));
-  }, [brand.appName, brand.welcomeMessage, brand.footerLegalText]);
+  }, [brand.appName, brand.portalSubtitle, brand.welcomeMessage, brand.footerLegalText]);
 
   const loadSuperAdmins = useCallback(() => {
     setLoadingUsers(true);
@@ -103,11 +148,24 @@ export function SuperAdminView({
       .finally(() => setLoadingUsers(false));
   }, [onToast]);
 
+  const loadAppVersions = useCallback(() => {
+    setLoadingVersions(true);
+    api
+      .getAppVersions()
+      .then((res) => {
+        setVersions(res.versions);
+      })
+      .catch((err: any) => onToast('error', err?.message || 'Erreur de chargement de l’historique des versions.'))
+      .finally(() => setLoadingVersions(false));
+  }, [onToast]);
+
   useEffect(() => {
     if (activeTab === 'users') {
       loadSuperAdmins();
+    } else if (activeTab === 'brand') {
+      loadAppVersions();
     }
-  }, [activeTab, loadSuperAdmins]);
+  }, [activeTab, loadSuperAdmins, loadAppVersions]);
 
   const activeSuperAdminCount = superAdmins.filter((u) => u.isActive).length;
 
@@ -190,9 +248,11 @@ export function SuperAdminView({
         primaryColor: brand.primaryColor,
         secondaryColor: brand.secondaryColor,
         themeMode: brand.themeMode,
+        portalSubtitle,
         welcomeMessage,
         footerLegalText: normalizedFooter,
       });
+      setPortalSubtitle(res.brand.portalSubtitle);
       setFooterLegalText(formatFooterLegalText(res.brand.footerLegalText));
       onBrandUpdated(res.brand);
       onToast('success', 'Paramètres de marque blanche appliqués en temps réel.');
@@ -220,6 +280,102 @@ export function SuperAdminView({
       onToast('info', kind === 'logo' ? 'Logo réinitialisé par défaut.' : 'Favicon réinitialisé.');
     } catch (err: any) {
       onToast('error', err?.message || 'Réinitialisation impossible.');
+    }
+  };
+
+  // Versioning module handlers
+  const handleQuickBump = (bump: AppVersionReleaseType) => {
+    setNewReleaseType(bump);
+    setNewVersion(computeNextSemVer(brand.appVersion, bump));
+  };
+
+  const handlePublishVersion = async (e: FormEvent) => {
+    e.preventDefault();
+    const cleaned = newVersion.trim().replace(/^v/i, '');
+    if (!cleaned) {
+      onToast('error', 'Veuillez saisir un numéro de version.');
+      return;
+    }
+    setPublishingVersion(true);
+    try {
+      const res = await api.publishAppVersion({
+        version: cleaned,
+        releaseType: newReleaseType,
+        title: newVersionTitle.trim(),
+        notes: newVersionNotes.trim(),
+        setAsCurrent: true,
+      });
+      setVersions(res.versions);
+      onBrandUpdated(res.brand);
+      setNewVersion(computeNextSemVer(res.brand.appVersion, newReleaseType));
+      setNewVersionTitle('');
+      setNewVersionNotes('');
+      onToast('success', `Version ${res.brand.appVersion} publiée et affichée dans le pied de page.`);
+    } catch (err: any) {
+      onToast('error', err?.message || 'Impossible de publier cette version.');
+    } finally {
+      setPublishingVersion(false);
+    }
+  };
+
+  const handleActivateVersion = async (entry: AppVersionEntry) => {
+    setActivatingVersionId(entry.id);
+    try {
+      const res = await api.activateAppVersion(entry.id);
+      setVersions(res.versions);
+      onBrandUpdated(res.brand);
+      setNewVersion(computeNextSemVer(res.brand.appVersion, newReleaseType));
+      onToast('success', `Version ${res.brand.appVersion} activée.`);
+    } catch (err: any) {
+      onToast('error', err?.message || 'Activation impossible.');
+    } finally {
+      setActivatingVersionId(null);
+    }
+  };
+
+  const startEditVersion = (entry: AppVersionEntry) => {
+    setEditingVersionId(entry.id);
+    setEditVersionStr(entry.version);
+    setEditReleaseType(entry.releaseType);
+    setEditVersionTitle(entry.title);
+    setEditVersionNotes(entry.notes);
+  };
+
+  const handleSaveVersionEdit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editingVersionId) return;
+    setSavingVersionEdit(true);
+    try {
+      const res = await api.updateAppVersion(editingVersionId, {
+        version: editVersionStr.trim().replace(/^v/i, ''),
+        releaseType: editReleaseType,
+        title: editVersionTitle.trim(),
+        notes: editVersionNotes.trim(),
+      });
+      setVersions(res.versions);
+      onBrandUpdated(res.brand);
+      setEditingVersionId(null);
+      onToast('success', 'Version mise à jour.');
+    } catch (err: any) {
+      onToast('error', err?.message || 'Modification impossible.');
+    } finally {
+      setSavingVersionEdit(false);
+    }
+  };
+
+  const handleDeleteVersion = async (entry: AppVersionEntry) => {
+    setDeletingVersionId(entry.id);
+    try {
+      const res = await api.deleteAppVersion(entry.id);
+      setVersions(res.versions);
+      if (editingVersionId === entry.id) {
+        setEditingVersionId(null);
+      }
+      onToast('info', `Version ${entry.version} supprimée de l’historique.`);
+    } catch (err: any) {
+      onToast('error', err?.message || 'Suppression impossible.');
+    } finally {
+      setDeletingVersionId(null);
     }
   };
 
@@ -290,8 +446,11 @@ export function SuperAdminView({
         const res = await api.executeSystemReset(resetChallengeCode);
         const cbs = resetCallbacksRef.current;
         setAppName(res.brand.appName);
+        setPortalSubtitle(res.brand.portalSubtitle);
         setWelcomeMessage(res.brand.welcomeMessage);
         setFooterLegalText(formatFooterLegalText(res.brand.footerLegalText));
+        setNewVersion(computeNextSemVer(res.brand.appVersion, 'patch'));
+        loadAppVersions();
         cbs.onBrandUpdated(res.brand);
         cbs.onDocumentTypesUpdated(res.documentTypes);
         if (cbs.onSystemReset) {
@@ -647,6 +806,20 @@ export function SuperAdminView({
               <div className="space-y-4 pt-3 border-t border-zinc-200 dark:border-zinc-800">
                 <div className="space-y-1.5">
                   <label className="block text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+                    Phrase d’en-tête (page de connexion)
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={120}
+                    value={portalSubtitle}
+                    onChange={(e) => setPortalSubtitle(e.target.value)}
+                    placeholder="Portail d’archivage documentaire"
+                    className="w-full px-3.5 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-semibold text-zinc-800 dark:text-zinc-200">
                     Message d’accueil (page de connexion)
                   </label>
                   <textarea
@@ -682,6 +855,291 @@ export function SuperAdminView({
               </button>
             </div>
           </form>
+
+          {/* Module de versionning */}
+          <section className="max-w-3xl p-6 rounded-lg bg-white dark:bg-[#161920] border border-zinc-300 dark:border-zinc-700 space-y-6">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <Tag className="w-4 h-4 text-brand shrink-0" />
+                <div>
+                  <h3 className="font-display text-base font-bold text-zinc-950 dark:text-zinc-50">
+                    Module de versionning
+                  </h3>
+                  <p className="text-xs text-zinc-600 dark:text-zinc-400">
+                    Gérez la version affichée dans le pied de page et l’historique des évolutions.
+                  </p>
+                </div>
+              </div>
+              <div className="text-right">
+                <span className="block text-[11px] font-semibold uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
+                  Version active
+                </span>
+                <span className="font-mono-tabular text-sm font-bold text-brand">
+                  Version {brand.appVersion}
+                </span>
+              </div>
+            </div>
+
+            <form
+              onSubmit={handlePublishVersion}
+              className="space-y-4 pt-4 border-t border-zinc-200 dark:border-zinc-800"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
+                  Publier une nouvelle version
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => handleQuickBump('patch')}
+                    className="px-2.5 py-1 rounded-md text-xs font-semibold font-mono-tabular border border-zinc-300 dark:border-zinc-700 text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                  >
+                    + Correctif ({computeNextSemVer(brand.appVersion, 'patch')})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleQuickBump('minor')}
+                    className="px-2.5 py-1 rounded-md text-xs font-semibold font-mono-tabular border border-zinc-300 dark:border-zinc-700 text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                  >
+                    + Mineure ({computeNextSemVer(brand.appVersion, 'minor')})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleQuickBump('major')}
+                    className="px-2.5 py-1 rounded-md text-xs font-semibold font-mono-tabular border border-zinc-300 dark:border-zinc-700 text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                  >
+                    + Majeure ({computeNextSemVer(brand.appVersion, 'major')})
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+                    Numéro de version (SemVer)
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    maxLength={32}
+                    value={newVersion}
+                    onChange={(e) => setNewVersion(e.target.value)}
+                    placeholder="1.0.1"
+                    className="w-full px-3.5 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm font-mono-tabular font-medium text-zinc-950 dark:text-zinc-50"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+                    Type d’évolution
+                  </label>
+                  <select
+                    value={newReleaseType}
+                    onChange={(e) => setNewReleaseType(e.target.value as AppVersionReleaseType)}
+                    className="w-full px-3.5 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
+                  >
+                    <option value="patch">Correctif (Patch)</option>
+                    <option value="minor">Évolution (Mineure)</option>
+                    <option value="major">Version majeure</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+                  Intitulé de la version (optionnel)
+                </label>
+                <input
+                  type="text"
+                  maxLength={120}
+                  value={newVersionTitle}
+                  onChange={(e) => setNewVersionTitle(e.target.value)}
+                  placeholder="Ex. : Amélioration de la prévisualisation PDF"
+                  className="w-full px-3.5 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+                  Notes de version (optionnel)
+                </label>
+                <textarea
+                  rows={2}
+                  maxLength={1000}
+                  value={newVersionNotes}
+                  onChange={(e) => setNewVersionNotes(e.target.value)}
+                  placeholder="Décrivez les changements apportés par cette version..."
+                  className="w-full px-3.5 py-2 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
+                />
+              </div>
+
+              <div className="flex justify-end">
+                <button
+                  type="submit"
+                  disabled={publishingVersion}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-md text-sm font-semibold text-white bg-brand disabled:opacity-50 cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>{publishingVersion ? 'Publication...' : 'Publier et activer la version'}</span>
+                </button>
+              </div>
+            </form>
+
+            {/* Historique des versions */}
+            <div className="space-y-3 pt-4 border-t border-zinc-200 dark:border-zinc-800">
+              <div className="flex items-center justify-between">
+                <h4 className="text-xs font-bold uppercase tracking-wide text-zinc-700 dark:text-zinc-300">
+                  Historique des versions ({versions.length})
+                </h4>
+              </div>
+
+              {loadingVersions ? (
+                <p className="text-xs text-zinc-600 dark:text-zinc-400 py-3">
+                  Chargement de l’historique des versions...
+                </p>
+              ) : versions.length === 0 ? (
+                <p className="text-xs text-zinc-600 dark:text-zinc-400 py-3">
+                  Aucune version enregistrée.
+                </p>
+              ) : (
+                <div className="divide-y divide-zinc-200 dark:divide-zinc-800 rounded-md border border-zinc-300 dark:border-zinc-700 overflow-hidden">
+                  {versions.map((entry) => {
+                    const isEditing = editingVersionId === entry.id;
+                    return (
+                      <div
+                        key={entry.id}
+                        className={`p-4 ${
+                          entry.isCurrent
+                            ? 'bg-zinc-50/90 dark:bg-zinc-900/50'
+                            : 'bg-white dark:bg-[#161920]'
+                        }`}
+                      >
+                        {isEditing ? (
+                          <form onSubmit={handleSaveVersionEdit} className="space-y-3">
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                              <input
+                                type="text"
+                                required
+                                maxLength={32}
+                                value={editVersionStr}
+                                onChange={(e) => setEditVersionStr(e.target.value)}
+                                className="px-3 py-1.5 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm font-mono-tabular text-zinc-950 dark:text-zinc-50"
+                              />
+                              <select
+                                value={editReleaseType}
+                                onChange={(e) => setEditReleaseType(e.target.value as AppVersionReleaseType)}
+                                className="px-3 py-1.5 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
+                              >
+                                <option value="patch">Correctif (Patch)</option>
+                                <option value="minor">Évolution (Mineure)</option>
+                                <option value="major">Version majeure</option>
+                              </select>
+                            </div>
+                            <input
+                              type="text"
+                              maxLength={120}
+                              value={editVersionTitle}
+                              onChange={(e) => setEditVersionTitle(e.target.value)}
+                              placeholder="Intitulé de la version"
+                              className="w-full px-3 py-1.5 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
+                            />
+                            <textarea
+                              rows={2}
+                              maxLength={1000}
+                              value={editVersionNotes}
+                              onChange={(e) => setEditVersionNotes(e.target.value)}
+                              placeholder="Notes de version"
+                              className="w-full px-3 py-1.5 rounded-md border border-zinc-400 dark:border-zinc-600 bg-white dark:bg-zinc-950 text-sm text-zinc-950 dark:text-zinc-50"
+                            />
+                            <div className="flex justify-end gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setEditingVersionId(null)}
+                                className="px-3 py-1.5 rounded-md text-xs font-semibold border border-zinc-300 dark:border-zinc-700 text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                              >
+                                Annuler
+                              </button>
+                              <button
+                                type="submit"
+                                disabled={savingVersionEdit}
+                                className="px-3 py-1.5 rounded-md text-xs font-semibold text-white bg-brand disabled:opacity-50 cursor-pointer"
+                              >
+                                {savingVersionEdit ? 'Enregistrement...' : 'Enregistrer'}
+                              </button>
+                            </div>
+                          </form>
+                        ) : (
+                          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                            <div className="space-y-1 min-w-0">
+                              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                                <span className="font-mono-tabular text-sm font-bold text-zinc-950 dark:text-zinc-50">
+                                  Version {entry.version}
+                                </span>
+                                <span className="text-xs font-semibold text-zinc-600 dark:text-zinc-400">
+                                  {RELEASE_TYPE_LABELS[entry.releaseType]}
+                                </span>
+                                {entry.isCurrent && (
+                                  <span className="inline-flex items-center gap-1 text-xs font-bold text-brand">
+                                    <CheckCircle2 className="w-3.5 h-3.5" />
+                                    <span>Active</span>
+                                  </span>
+                                )}
+                              </div>
+                              {entry.title && (
+                                <p className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
+                                  {entry.title}
+                                </p>
+                              )}
+                              {entry.notes && (
+                                <p className="text-xs text-zinc-700 dark:text-zinc-300 whitespace-pre-line">
+                                  {entry.notes}
+                                </p>
+                              )}
+                              <p className="text-[11px] font-mono-tabular text-zinc-500 dark:text-zinc-400">
+                                {formatDateFr(entry.releasedAt)} · {entry.createdByName}
+                              </p>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {!entry.isCurrent && (
+                                <button
+                                  type="button"
+                                  disabled={activatingVersionId === entry.id}
+                                  onClick={() => handleActivateVersion(entry)}
+                                  className="px-2.5 py-1.5 rounded-md text-xs font-semibold border border-zinc-400 dark:border-zinc-600 text-zinc-900 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
+                                >
+                                  {activatingVersionId === entry.id ? 'Activation...' : 'Activer'}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => startEditVersion(entry)}
+                                title="Modifier cette version"
+                                className="p-1.5 rounded text-zinc-700 dark:text-zinc-200 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 cursor-pointer"
+                              >
+                                <Edit2 className="w-4 h-4" />
+                              </button>
+                              {!entry.isCurrent && (
+                                <button
+                                  type="button"
+                                  disabled={deletingVersionId === entry.id}
+                                  onClick={() => handleDeleteVersion(entry)}
+                                  title="Supprimer de l’historique"
+                                  className="p-1.5 rounded text-red-600 dark:text-red-400 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-50 cursor-pointer"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </section>
         </div>
       )}
 

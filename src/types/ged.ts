@@ -85,8 +85,23 @@ export interface BrandSettings {
   primaryColor: string;
   secondaryColor: string;
   themeMode: 'light' | 'dark';
+  appVersion: string;
+  portalSubtitle: string;
   welcomeMessage: string;
   footerLegalText: string;
+}
+
+export type AppVersionReleaseType = 'major' | 'minor' | 'patch';
+
+export interface AppVersionEntry {
+  id: string;
+  version: string;
+  releaseType: AppVersionReleaseType;
+  title: string;
+  notes: string;
+  isCurrent: boolean;
+  createdByName: string;
+  releasedAt: string;
 }
 
 export interface DocumentTypeItem {

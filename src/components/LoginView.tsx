@@ -35,7 +35,7 @@ export function LoginView({ brand, onLogin }: LoginViewProps) {
       <header className="h-16 px-6 bg-white dark:bg-[#161920] border-b border-zinc-300 dark:border-zinc-800 flex items-center justify-between">
         <BrandMark brand={brand} size="md" />
         <span className="text-[13px] font-medium text-zinc-700 dark:text-zinc-300 hidden sm:inline">
-          Portail d’archivage documentaire
+          {brand.portalSubtitle}
         </span>
       </header>
 
@@ -128,8 +128,13 @@ export function LoginView({ brand, onLogin }: LoginViewProps) {
         </div>
       </main>
 
-      <footer className="sticky bottom-0 z-20 min-h-14 sm:h-14 px-6 py-2 sm:py-0 flex items-center justify-center text-center text-xs font-mono-tabular font-medium text-zinc-700 dark:text-zinc-300 border-t border-zinc-300 dark:border-zinc-800 bg-white dark:bg-[#161920] shrink-0">
-        {formatFooterLegalText(brand.footerLegalText)}
+      <footer className="sticky bottom-0 z-20 min-h-14 sm:h-14 px-4 sm:px-6 py-2 sm:py-0 border-t border-zinc-300 dark:border-zinc-800 bg-white dark:bg-[#161920] text-xs font-medium text-zinc-700 dark:text-zinc-300 flex flex-col sm:flex-row items-center justify-between gap-1 sm:gap-2 shrink-0">
+        <span className="font-mono-tabular text-center sm:text-left">
+          {formatFooterLegalText(brand.footerLegalText)}
+        </span>
+        <span className="font-semibold font-mono-tabular text-zinc-900 dark:text-zinc-100">
+          Version {brand.appVersion}
+        </span>
       </footer>
     </div>
   );
